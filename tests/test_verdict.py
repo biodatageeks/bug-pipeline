@@ -254,3 +254,49 @@ def test_verdict_without_run_for_a_bug_is_none():
 def test_types_are_frozen():
     with pytest.raises(Exception):
         Run("release", "present", "").status = "absent"
+
+
+@pytest.mark.parametrize("value", ["1.0", "3.0", "50.0", "1e0"])
+def test_float_repeat_is_refused(value):
+    with pytest.raises(InvalidAnswer):
+        parse_read(read().replace('"repeat": 1', f'"repeat": {value}'))
+
+
+def test_repeat_is_a_real_int():
+    assert type(parse_read(read(repeat=2)).repeat) is int
+
+
+@pytest.mark.parametrize("value", ["12.0", "1e1"])
+def test_float_duplicate_of_is_refused(value):
+    raw = judge(outcome="duplicate", size=None, repos=[], duplicate_of=0).replace('"duplicate_of": 0', f'"duplicate_of": {value}')
+    with pytest.raises(InvalidAnswer):
+        parse_judge(raw, RUNS)
+
+
+def test_duplicate_run_targets_are_a_caller_error():
+    runs = [Run("release", "present", ""), Run("master", "present", ""), Run("master", "absent", "")]
+    with pytest.raises(ValueError) as e:
+        parse_judge(judge(), runs)
+    assert not isinstance(e.value, InvalidAnswer)
+
+
+@pytest.mark.parametrize("text", ["\ud800", "a\udfffb"])
+def test_lone_surrogates_are_refused(text):
+    # json.dumps escapes them as \ud800, which json.loads turns back into a lone surrogate
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(script=text))
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(missing=[text]))
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(cause=text), RUNS)
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(missing=[text]), RUNS)
+
+
+def test_a_valid_surrogate_pair_is_accepted():
+    assert parse_read(read(script="\U0001f600")).script == "\U0001f600"
+
+
+def test_too_thin_without_anything_missing_is_refused():
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(kind="too_thin", script="", missing=[]))

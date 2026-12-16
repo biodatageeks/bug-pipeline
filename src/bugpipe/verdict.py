@@ -77,18 +77,31 @@ def _load(raw: str, schema_name: str) -> dict[str, Any]:
 
 
 def _refuse_secrets(field: str, text: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidAnswer(f"{field} contains an unpaired surrogate") from None
     lowered = text.lower()
     if any(token in lowered for token in FORBIDDEN_TOKENS):
         raise InvalidAnswer(f"{field} contains something that looks like a token")
 
 
+def _require_int(field: str, value: Any) -> None:
+    # jsonschema accepts 1.0 as an integer; only real ints may pass.
+    if value is not None and type(value) is not int:
+        raise InvalidAnswer(f"{field} must be a whole number written as an integer")
+
+
 def parse_read(raw: str) -> ReadResult:
     data = _load(raw, "read.json")
+    _require_int("repeat", data["repeat"])
     _refuse_secrets("script", data["script"])
     for item in data["missing"]:
         _refuse_secrets("missing", item)
     if data["kind"] == "bug" and not data["script"].strip():
         raise InvalidAnswer("script is empty for a bug report")
+    if data["kind"] == "too_thin" and not data["missing"]:
+        raise InvalidAnswer("missing is empty for a too_thin report")
     return ReadResult(
         kind=data["kind"],
         script=data["script"],
@@ -98,7 +111,11 @@ def parse_read(raw: str) -> ReadResult:
 
 
 def parse_judge(raw: str, runs: list[Run]) -> Verdict:
+    targets = [r.target for r in runs]
+    if len(set(targets)) != len(targets):
+        raise ValueError("each run target may appear at most once")
     data = _load(raw, "judge.json")
+    _require_int("duplicate_of", data["duplicate_of"])
     _refuse_secrets("cause", data["cause"])
     for item in data["missing"]:
         _refuse_secrets("missing", item)
