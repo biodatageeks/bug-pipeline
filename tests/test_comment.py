@@ -1,0 +1,282 @@
+import re
+
+import pytest
+
+from bugpipe.comment import MARKER, render
+from bugpipe.verdict import ReadResult, Run, Verdict
+
+URL = "https://github.com/biodatageeks/bug-pipeline/actions/runs/1"
+READ = ReadResult("bug", "import polars_bio as pb\npb.go()", 1, ())
+RUNS = [
+    Run("release", "present", "boom"),
+    Run("master", "present", "boom"),
+    Run("upstream", "present", "boom"),
+]
+ZWSP = "​"
+OUTCOMES = [
+    "reproduced",
+    "fixed_on_master",
+    "fixed_upstream",
+    "not_reproduced",
+    "intended",
+    "duplicate",
+    "needs_private_or_large_data",
+    "other_os",
+    "not_a_bug",
+]
+
+
+def verdict(**kw):
+    base = dict(
+        outcome="reproduced",
+        size="S",
+        repos=("formats",),
+        cause="x",
+        missing=(),
+        duplicate_of=None,
+    )
+    return Verdict(**(base | kw))
+
+
+def outside_fences(body):
+    """The comment with the code fences cut out."""
+    return re.sub(r"(`{3,}).*?\1", "", body, flags=re.S)
+
+
+def test_quoted_text_is_inert():
+    body = render(verdict(cause="ping @mwiewior <img src=x> ``` end"), RUNS, READ, URL)
+    assert body.startswith(MARKER)
+    assert "@mwiewior" not in body and "<img" not in body
+
+
+def test_needs_info_lists_what_is_missing():
+    body = render(verdict(outcome="not_reproduced", missing=("the input file",)), RUNS, READ, URL)
+    assert "the input file" in body
+
+
+def test_long_output_is_cut():
+    body = render(verdict(), [Run("master", "present", "y" * 100_000)], READ, URL)
+    assert len(body) < 20_000
+
+
+# --- plain text outside fences ---
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[click](http://evil.example)",
+        "![x](http://evil.example/a.png)",
+        "# heading",
+        "**bold** _it_ ~~gone~~",
+        "<script>alert(1)</script>",
+        "&lt; and &amp;",
+        "<!-- hidden -->",
+        "$x$ math",
+    ],
+)
+def test_no_formatting_survives(text):
+    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL))
+    cause_line = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
+    cause_line = cause_line.removeprefix("**Likely cause:** ")
+    for raw in ("<", ">", "](", "**", "~~"):
+        assert raw not in cause_line
+
+
+def test_existing_entities_are_not_decoded():
+    body = render(verdict(cause="&lt;b&gt;"), RUNS, READ, URL)
+    assert "&amp;lt;b&amp;gt;" in body
+
+
+def test_automatic_links_are_broken():
+    text = "see http://a.example https://b.example HTTPS://C.example www.d.example ftp://e.example"
+    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL))
+    cause = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
+    assert not re.search(r"(?i)(https?|ftp)://|www\.", cause)
+
+
+def test_issue_references_and_mentions_are_broken():
+    body = render(
+        verdict(cause="fixes #123 and owner/repo#45, cc @a and a@b.example", missing=("see #9",)),
+        RUNS,
+        READ,
+        URL,
+    )
+    text = outside_fences(body)
+    assert not re.search(r"#\d", text.replace(URL, ""))
+    assert not re.search(r"@\w", text)
+
+
+def test_newlines_cannot_break_out_of_the_paragraph():
+    body = render(
+        verdict(cause="a\n\n# Title\n\n- item\r\n--- > quote\x0b```\nb"), RUNS, READ, URL
+    )
+    cause = [l for l in body.splitlines() if l.startswith("**Likely cause")]
+    assert len(cause) == 1
+    idx = body.splitlines().index(cause[0])
+    nxt = body.splitlines()[idx + 1]
+    assert nxt == ""  # the paragraph ended on one line
+
+
+def test_newlines_cannot_break_out_of_a_list_item():
+    body = render(
+        verdict(outcome="not_reproduced", missing=("a\n\n# Title\n- fake", "b")), RUNS, READ, URL
+    )
+    items = [l for l in body.splitlines() if l.startswith("- ")]
+    assert len(items) == 2
+    assert not any(l.startswith("#") for l in body.splitlines())
+
+
+def test_control_and_bidi_characters_removed_from_plain_text():
+    body = render(verdict(cause="a\x00b\x1b[31mc‮d"), RUNS, READ, URL)
+    assert "\x00" not in body and "\x1b" not in body and "‮" not in body
+
+
+# --- code fences ---
+
+
+def test_script_is_verbatim_in_a_longer_fence():
+    script = "x = '@user <b> #1 http://a.example'\n````\nmore"
+    body = render(verdict(), RUNS, ReadResult("bug", script, 1, ()), URL)
+    assert "\n`````\n" + script + "\n`````\n" in body
+
+
+def test_fence_is_longer_than_any_backtick_run():
+    body = render(verdict(), [Run("master", "present", "a ````` b")], READ, URL)
+    assert "``````\na ````` b\n``````" in body
+
+
+def test_run_output_loses_control_codes_and_ansi():
+    out = "\x1b[31mred\x1b[0m\x00 ok\r\nline\x07\x1b]0;title\x07 end‮"
+    body = render(verdict(), [Run("master", "present", out)], READ, URL)
+    assert "red ok\nline end" in body
+    assert "\x1b" not in body and "\x00" not in body and "\r" not in body and "‮" not in body
+
+
+def test_long_output_keeps_the_end_and_says_so():
+    out = "START-MARK " + "y" * 50_000 + " ERROR-AT-THE-END"
+    body = render(verdict(), [Run("master", "present", out)], READ, URL)
+    assert "ERROR-AT-THE-END" in body and "START-MARK" not in body
+    assert "run log" in body
+
+
+def test_long_script_is_cut_and_says_so():
+    script = "BEGIN " + "z" * 20_000
+    body = render(verdict(), RUNS, ReadResult("bug", script, 1, ()), URL)
+    assert "BEGIN " in body
+    assert "z" * 8_001 not in body
+    assert "rest" in body and "run log" in body
+
+
+# --- layout ---
+
+
+def test_table_uses_words():
+    runs = [
+        Run("release", "present", ""),
+        Run("master", "absent", ""),
+        Run("upstream", "error", ""),
+    ]
+    body = render(verdict(), runs, READ, URL)
+    for w in (
+        "latest release",
+        "current master",
+        "master with the newest upstream code",
+        "bug present",
+        "bug not present",
+        "script failed",
+    ):
+        assert w in body
+    assert "unavailable" not in body
+    assert "not available" in render(verdict(), [Run("master", "unavailable", "")], READ, URL)
+
+
+def test_no_runs_means_no_table():
+    body = render(verdict(), [], READ, URL)
+    assert "|" not in body
+
+
+def test_empty_cause_and_script_are_left_out():
+    body = render(verdict(cause="  "), [], ReadResult("bug", "", 1, ()), URL)
+    assert "Likely cause" not in body
+    assert "<details>" not in body
+
+
+def test_output_is_shown_next_to_the_script():
+    body = render(verdict(), RUNS, READ, URL)
+    details = body[body.index("<details>") : body.index("</details>")]
+    assert "pb.go()" in details and details.count("boom") == 3
+
+
+def test_outputs_without_script_still_shown_and_empty_outputs_not():
+    runs = [Run("release", "present", ""), Run("master", "present", "only-master")]
+    body = render(verdict(), runs, ReadResult("bug", "", 1, ()), URL)
+    assert "only-master" in body
+    assert "<details>" in body
+    assert body.count("```") == 2
+
+
+def test_ends_with_run_link_and_disclaimer():
+    body = render(verdict(), RUNS, READ, URL)
+    assert URL in body
+    assert body.rstrip().endswith("Written by an automated agent. A maintainer makes the final decision.")
+
+
+# --- opening sentence ---
+
+
+def opening(**kw):
+    body = render(verdict(**kw), [], ReadResult("bug", "", 1, ()), URL)
+    return body.split("\n\n")[1]
+
+
+def test_every_outcome_has_its_own_sentence():
+    sentences = {o: opening(outcome=o) for o in OUTCOMES}
+    assert len(set(sentences.values())) == len(OUTCOMES)
+
+
+def test_unknown_outcome_raises():
+    with pytest.raises(ValueError):
+        render(verdict(outcome="whatever"), RUNS, READ, URL)
+
+
+def test_reproduced_names_size_and_repo():
+    s = opening(size="M", repos=("formats", "polars-bio"))
+    assert "size M" in s and "polars-bio" in s and "datafusion-bio-formats" in s
+
+
+def test_fixed_on_master_and_upstream_wording():
+    assert "next release" in opening(outcome="fixed_on_master")
+    s = opening(outcome="fixed_upstream")
+    assert "newer version" in s and "polars-bio" in s and "update" in s
+
+
+def test_duplicate_links_the_issue_and_may_lack_one():
+    assert "#42" in opening(outcome="duplicate", duplicate_of=42)
+    assert "duplicate" in opening(outcome="duplicate", duplicate_of=None)
+
+
+def test_no_promises():
+    for o in OUTCOMES:
+        s = opening(outcome=o).lower()
+        assert "will be fixed" not in s and "within" not in s
+
+
+# --- size of the whole comment ---
+
+
+@pytest.mark.parametrize("ch", ["&", "#", "`", "<", "@", "_", "a"])
+def test_worst_case_stays_under_the_limit(ch):
+    nasty = ch * 20_000
+    v = verdict(outcome="not_reproduced", cause=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
+    runs = [Run(t, "present", nasty) for t in ("release", "master", "upstream")]
+    for script in (nasty, "`" * 8_000, "``a" * 6_000):
+        body = render(v, runs, ReadResult("bug", script, 50, ()), URL)
+        assert len(body) < 20_000
+
+
+def test_realistic_legit_comment_is_not_cut():
+    cause = "The reader drops the last record when the file has no trailing newline. " * 20
+    v = verdict(outcome="not_reproduced", cause=cause[:1_400], missing=("the input file",) * 3)
+    body = render(v, RUNS, READ, URL)
+    assert "shortened" not in body

@@ -1,0 +1,253 @@
+"""The one public comment posted on an issue after triage.
+
+Free text in it comes from an AI that read a stranger's report, or from running
+the stranger's code, so it may be hostile. Text outside a code fence is turned
+into plain text that cannot format, link or notify anyone. Text inside a code
+fence stays as written, because GitHub does nothing with it there, and the
+script must be copyable. The comment stays under 20,000 characters (GitHub's
+limit is 65,536) for anything the parsers in verdict.py can produce.
+"""
+
+import re
+import unicodedata
+
+from bugpipe.verdict import ReadResult, Run, Verdict
+
+MARKER = "<!-- bug-pipeline:triage -->"
+
+ZWSP = "​"
+DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
+
+# Budgets in characters. The sum of every block stays under 20,000.
+SCRIPT_LIMIT = 8_000
+SCRIPT_BLOCK = 8_040  # the script plus both fences
+OUTPUT_LIMIT = 2_000
+OUTPUT_BLOCK = 2_040
+CAUSE_BUDGET = 1_600
+MISSING_BUDGET = 2_400
+
+_TARGETS = {
+    "release": "latest release",
+    "master": "current master",
+    "upstream": "master with the newest upstream code",
+}
+_STATUSES = {
+    "present": "bug present",
+    "absent": "bug not present",
+    "error": "script failed",
+    "unavailable": "not available",
+}
+_REPOS = {
+    "polars-bio": "polars-bio",
+    "formats": "datafusion-bio-formats",
+    "functions": "datafusion-bio-functions",
+}
+
+_PLAIN_ESCAPES = {
+    "<": "&lt;",
+    ">": "&gt;",
+    "&": "&amp;",
+    "@": "@" + ZWSP,
+    "#": "#" + ZWSP,
+    **{c: "\\" + c for c in "\\`*_[]()~|$"},
+}
+_AUTOLINK = re.compile(r"(?i)\b(https?|ftp)(:)(//)|\b(www)(\.)")
+_ANSI = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC
+    r"|\x1b[@-Z\\-_]"  # other two-byte escapes
+)
+
+
+def _break_autolinks(m: re.Match) -> str:
+    return m.group(0).replace(":", ":" + ZWSP).replace("www.", "www" + ZWSP + ".")
+
+
+def _plain(text: str, budget: int) -> tuple[str, bool]:
+    """Escape text so that it renders as itself, in at most `budget` characters."""
+    text = " ".join(text.split())
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
+    text = _AUTOLINK.sub(_break_autolinks, text)
+    out: list[str] = []
+    used = 0
+    for c in text:
+        unit = _PLAIN_ESCAPES.get(c, c)
+        if used + len(unit) > budget - 2:
+            # The guard keeps a cut-off "@", "#" or "http:" from joining the note.
+            return "".join(out) + ZWSP + "…", True
+        out.append(unit)
+        used += len(unit)
+    return "".join(out), False
+
+
+def _clean_output(text: str) -> str:
+    text = _ANSI.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace(" ", "\n").replace(" ", "\n")
+    return "".join(
+        c
+        for c in text
+        if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf")
+    )
+
+
+def _fence(content: str) -> str:
+    longest = max((len(r) for r in re.findall(r"`+", content)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _fit(text: str, limit: int, block: int, keep_end: bool) -> tuple[str, bool]:
+    """Cut text to `limit` characters, and further if its fences would not fit in `block`."""
+    n = min(len(text), limit)
+    while True:
+        content = text[len(text) - n :] if keep_end else text[:n]
+        over = len(content) + 2 * len(_fence(content)) + 2 - block
+        if over <= 0 or n <= 0:
+            return content if n > 0 else "", n < len(text)
+        n = min(n, len(content)) - over
+
+
+def _block(content: str) -> str:
+    f = _fence(content)
+    return f"{f}\n{content}\n{f}"
+
+
+def _repo_words(repos: tuple[str, ...]) -> str:
+    return " and ".join(_REPOS[r] for r in repos)
+
+
+def _opening(v: Verdict) -> str:
+    o = v.outcome
+    if o == "reproduced":
+        size = f"size {v.size} " if v.size else ""
+        where = f" in {_repo_words(v.repos)}" if v.repos else ""
+        return (
+            "Thanks for the report. I could reproduce this bug, and it looks like a "
+            f"{size}change{where}. A maintainer will decide what happens next."
+        )
+    if o == "fixed_on_master":
+        return (
+            "Thanks for the report. This bug is already fixed on the current master branch, "
+            "so you will get the fix with the next release of polars-bio."
+        )
+    if o == "fixed_upstream":
+        return (
+            "Thanks for the report. This bug is already fixed in a newer version of "
+            "datafusion-bio-formats or datafusion-bio-functions, so polars-bio only needs "
+            "to update to that version."
+        )
+    if o == "not_reproduced":
+        return (
+            "Thanks for the report. I could not reproduce this problem with what the report "
+            "contains. Details that would help are listed below, if there are any. Please "
+            "add them in a comment so a maintainer can take another look."
+        )
+    if o == "intended":
+        return (
+            "Thanks for the report. This looks like intended behaviour rather than a bug. "
+            "A maintainer will make the final decision."
+        )
+    if o == "duplicate":
+        of = f"#{int(v.duplicate_of)}" if v.duplicate_of is not None else "an existing issue"
+        return (
+            f"Thanks for the report. This looks like a duplicate of {of}. "
+            "A maintainer will make the final decision."
+        )
+    if o == "needs_private_or_large_data":
+        return (
+            "Thanks for the report. This could not be checked automatically because it needs "
+            "private or very large data. A maintainer will decide how to go on."
+        )
+    if o == "other_os":
+        return (
+            "Thanks for the report. This seems to depend on an operating system other than "
+            "the one used for the check. A maintainer will decide how to go on."
+        )
+    if o == "not_a_bug":
+        return (
+            "Thanks for the report. This does not look like a bug report. "
+            "A maintainer will take a look and decide."
+        )
+    raise ValueError(f"unknown outcome {o!r}")
+
+
+def _table(runs: list[Run]) -> str:
+    rows = ["| Version tested | Result |", "| --- | --- |"]
+    for r in runs:
+        try:
+            rows.append(f"| {_TARGETS[r.target]} | {_STATUSES[r.status]} |")
+        except KeyError:
+            raise ValueError(f"unknown run {r.target!r} / {r.status!r}") from None
+    return "\n".join(rows)
+
+
+def _missing(items: tuple[str, ...], run_url: str) -> str:
+    lines: list[str] = []
+    left = MISSING_BUDGET
+    shown = 0
+    for item in items:
+        if not " ".join(item.split()):
+            continue
+        text, cut = _plain(item, left)
+        if left <= 8:
+            break
+        lines.append(f"- {text}")
+        left -= len(text)
+        shown += 1
+        if cut:
+            break
+    skipped = len([i for i in items if " ".join(i.split())]) - shown
+    out = "**What is missing:**\n" + "\n".join(lines) if lines else ""
+    if lines and skipped:
+        out += f"\n\nThe list was shortened; the full text is in the [run log]({run_url})."
+    return out
+
+
+def _details(script: str, runs: list[Run], run_url: str) -> str:
+    parts: list[str] = []
+    if script.strip():
+        content, cut = _fit(script.rstrip("\n"), SCRIPT_LIMIT, SCRIPT_BLOCK, keep_end=False)
+        parts.append("**Script**")
+        if cut:
+            parts.append(
+                f"Only the first {len(content)} characters are shown. "
+                f"The rest is in the [run log]({run_url})."
+            )
+        parts.append(_block(content))
+    for r in runs:
+        out = _clean_output(r.output).strip("\n")
+        if not out.strip():
+            continue
+        content, cut = _fit(out, OUTPUT_LIMIT, OUTPUT_BLOCK, keep_end=True)
+        parts.append(f"**Output on {_TARGETS[r.target]}**")
+        if cut:
+            parts.append(
+                f"Only the last {len(content)} characters are shown. "
+                f"The start is in the [run log]({run_url})."
+            )
+        parts.append(_block(content))
+    if not parts:
+        return ""
+    body = "\n\n".join(parts)
+    return f"<details>\n<summary>Script and run output</summary>\n\n{body}\n\n</details>"
+
+
+def render(v: Verdict, runs: list[Run], read: ReadResult, run_url: str) -> str:
+    sections = [MARKER, _opening(v)]
+    if runs:
+        sections.append(_table(runs))
+    if v.cause.strip():
+        cause, cut = _plain(v.cause, CAUSE_BUDGET)
+        note = f" (shortened; the full text is in the [run log]({run_url}))" if cut else ""
+        sections.append(f"**Likely cause:** {cause}{note}")
+    if v.missing:
+        missing = _missing(v.missing, run_url)
+        if missing:
+            sections.append(missing)
+    details = _details(read.script, runs, run_url)
+    if details:
+        sections.append(details)
+    sections.append(f"Details: [run log]({run_url})")
+    sections.append(DISCLAIMER)
+    return "\n\n".join(sections) + "\n"
