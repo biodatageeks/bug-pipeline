@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "size", "repos", "cause", "missing", "duplicate_of"],
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "reproduced",
+        "fixed_on_master",
+        "fixed_upstream",
+        "not_reproduced",
+        "intended",
+        "duplicate",
+        "needs_private_or_large_data",
+        "other_os",
+        "not_a_bug"
+      ]
+    },
+    "size": {"enum": ["S", "M", "L", "XL", null]},
+    "repos": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 3,
+      "items": {"type": "string", "enum": ["polars-bio", "formats", "functions"]}
+    },
+    "cause": {"type": "string", "maxLength": 1500},
+    "missing": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {"type": "string", "maxLength": 300}
+    },
+    "duplicate_of": {"type": ["integer", "null"], "minimum": 1}
+  }
+}
