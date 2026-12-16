@@ -1,0 +1,8 @@
+approvers = ["mwiewior"]
+per_reporter_per_day = 3
+total_per_day = 15
+
+[repos]
+polars-bio = "biodatageeks/polars-bio"
+formats = "biodatageeks/datafusion-bio-formats"
+functions = "biodatageeks/datafusion-bio-functions"
