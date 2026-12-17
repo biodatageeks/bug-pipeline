@@ -1,8 +1,10 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from bugpipe.config import Config
+from bugpipe.config import load_config
 from bugpipe.github import Build, OpenIssue
 from bugpipe.limits import Entry
 from bugpipe.scan import check, check_running, check_wheels, due, dropped, stuck, undecided
@@ -10,7 +12,9 @@ from bugpipe.scan import check, check_running, check_wheels, due, dropped, stuck
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 SINCE = NOW - timedelta(days=10)
 SECOND = timedelta(seconds=1)
-CONFIG = Config(approvers=(), per_reporter_per_day=3, total_per_day=15, repos={})
+CONFIG = replace(
+    load_config(Path("config/pipeline.toml")), per_reporter_per_day=3, total_per_day=15
+)
 
 
 def ago(**age):

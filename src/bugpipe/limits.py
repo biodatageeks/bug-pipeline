@@ -31,10 +31,10 @@ class Entry:
     status: Status
 
     def __post_init__(self) -> None:
-        _require_zone(self.at)
+        require_zone(self.at)
 
 
-def _require_zone(at: datetime) -> None:
+def require_zone(at: datetime) -> None:
     if at.utcoffset() is None:
         raise ValueError("a time needs a time zone")
 
@@ -55,7 +55,7 @@ def failures_in_a_row(entries: Iterable[Entry]) -> int:
 
 def runs_of_day(entries: Iterable[Entry], now: datetime) -> list[Entry]:
     """The runs that count for the limits of the UTC day of `now`."""
-    _require_zone(now)
+    require_zone(now)
     today = now.astimezone(UTC).date()
     return [e for e in entries if e.status != "waiting" and e.at.astimezone(UTC).date() == today]
 

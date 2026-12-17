@@ -8,8 +8,14 @@ from pathlib import Path
 @dataclass(frozen=True)
 class Config:
     approvers: tuple[str, ...]
+    app: str  # the account of the pipeline's App
     per_reporter_per_day: int
     total_per_day: int
+    sets_fixing: int  # sets that are written or reviewed at the same time
+    sets_open: int  # with those that wait for a person
+    rounds: int  # per set, until a person lets it go on
+    rounds_without_progress: int
+    fix_rounds_per_day: int  # of all sets
     repos: dict[str, str]
 
 
@@ -18,7 +24,13 @@ def load_config(path: Path) -> Config:
         data = tomllib.load(f)
     return Config(
         approvers=tuple(data["approvers"]),
+        app=str(data["app"]),
         per_reporter_per_day=int(data["per_reporter_per_day"]),
         total_per_day=int(data["total_per_day"]),
+        sets_fixing=int(data["sets_fixing"]),
+        sets_open=int(data["sets_open"]),
+        rounds=int(data["rounds"]),
+        rounds_without_progress=int(data["rounds_without_progress"]),
+        fix_rounds_per_day=int(data["fix_rounds_per_day"]),
         repos=dict(data["repos"]),
     )

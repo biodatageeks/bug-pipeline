@@ -8,8 +8,8 @@ import json
 import random
 import re
 import subprocess
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import sleep
@@ -37,6 +37,9 @@ TRIAGE_LABELS = frozenset(
         "repo:functions",
     }
 )
+
+# With one of these, the pipeline starts no fix. It matters who removed them.
+STOP_LABELS = frozenset({"needs-human", "fixed-on-master", "pipeline:skip"})
 
 # Seconds between the tries of a call. Each is made up to half as long again, at random, so
 # that runs that failed together do not come back together. At most 35 seconds in all.
@@ -77,6 +80,17 @@ fragment fields on Issue {
   labels(first: 100) { nodes { name } }
   timelineItems(last: 1, itemTypes: TRANSFERRED_EVENT) {
     nodes { ... on TransferredEvent { createdAt } }
+  }
+  labelEvents: timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) {
+    pageInfo { hasPreviousPage }
+    nodes {
+      __typename
+      ... on LabeledEvent { actor { __typename login } label { name } }
+      ... on UnlabeledEvent { actor { __typename login } label { name } }
+    }
+  }
+  closedByPullRequestsReferences(first: 20) {
+    nodes { number state author { __typename } repository { nameWithOwner } }
   }
 }
 """
@@ -172,7 +186,7 @@ class Issue:
 
 @dataclass(frozen=True)
 class OpenIssue:
-    """What decides whether an open issue needs a triage."""
+    """What decides whether an open issue needs a triage or gets a fix."""
 
     repo: str  # short name, such as "formats"
     number: int
@@ -180,6 +194,12 @@ class OpenIssue:
     arrived: datetime  # when it was created, or transferred to this repository
     labels: frozenset[str]
     is_locked: bool = False
+    # Label -> who set it last, and who removed it last, for labels that are gone. From the
+    # newest 100 events. If there are older ones, a label of STOP_LABELS without an event
+    # counts as removed by "ghost": nobody can tell whether it was there.
+    labelled_by: Mapping[str, str] = field(default_factory=dict)
+    removed_by: Mapping[str, str] = field(default_factory=dict)
+    fix_prs: tuple[int, ...] = ()  # open fix PRs by people
     title: str = ""  # only to show it; decides nothing
 
 
@@ -390,17 +410,48 @@ def _actor(node: dict[str, Any] | None) -> str:
     return _login(node) + ("[bot]" if node and node["__typename"] == "Bot" else "")
 
 
-def _open_issue(repo: str, node: dict[str, Any]) -> OpenIssue:
+def _fix_prs(nodes: list[dict[str, Any] | None], repo: str) -> list[int]:
+    """The open ones by people in this repository, of the PRs that would close an issue."""
+    return [
+        pr["number"]
+        for pr in nodes
+        if pr  # null when the token may not see it
+        and pr["state"] == "OPEN"
+        and pr["repository"]["nameWithOwner"].lower() == repo.lower()
+        and pr["author"]
+        and pr["author"]["__typename"] == "User"
+    ]
+
+
+def _label_actors(
+    events: dict[str, Any], labels: frozenset[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """`labelled_by` and `removed_by` of an OpenIssue."""
+    by: dict[str, dict[str, str]] = {"LabeledEvent": {}, "UnlabeledEvent": {}}
+    for e in events["nodes"]:  # the oldest first, so the last one of each label stays
+        by[e["__typename"]][e["label"]["name"]] = _actor(e["actor"])
+    labelled, removed = by["LabeledEvent"], by["UnlabeledEvent"]
+    if events["pageInfo"]["hasPreviousPage"]:
+        removed = dict.fromkeys(STOP_LABELS - labelled.keys(), _login(None)) | removed
+    return labelled, {name: who for name, who in removed.items() if name not in labels}
+
+
+def _open_issue(repo: str, full_name: str, node: dict[str, Any]) -> OpenIssue:
     # A transferred issue keeps the time when it was created in the old repository.
     transfers = node["timelineItems"]["nodes"]
     arrived = transfers[0]["createdAt"] if transfers else node["createdAt"]
+    labels = frozenset(label["name"] for label in node["labels"]["nodes"])
+    labelled_by, removed_by = _label_actors(node["labelEvents"], labels)
     return OpenIssue(
         repo=repo,
         number=node["number"],
         author=_actor(node["author"]),
         arrived=datetime.fromisoformat(arrived),
-        labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
+        labels=labels,
         is_locked=node["locked"],
+        labelled_by=labelled_by,
+        removed_by=removed_by,
+        fix_prs=tuple(_fix_prs(node["closedByPullRequestsReferences"]["nodes"], full_name)),
         title=node["title"],
     )
 
@@ -457,7 +508,7 @@ class GitHub:
 
     def open_issues(self, repo: str) -> list[OpenIssue]:
         return [
-            _open_issue(repo, node)
+            _open_issue(repo, self._full_name(repo), node)
             for page in self._graphql(_OPEN_ISSUES, repo)
             for node in page["data"]["repository"]["issues"]["nodes"]
         ]
@@ -465,7 +516,7 @@ class GitHub:
     def open_issue(self, repo: str, n: int) -> OpenIssue:
         """One issue of that list. The caller knows that it is open and was not moved away."""
         answer = self._graphql(_ONE_ISSUE, repo, n, paginate=False)
-        return _open_issue(repo, answer["data"]["repository"]["issue"])
+        return _open_issue(repo, self._full_name(repo), answer["data"]["repository"]["issue"])
 
     def last_reply(self, issue: OpenIssue) -> datetime | None:
         """When the reporter wrote the newest comment on the issue."""
@@ -499,16 +550,13 @@ class GitHub:
 
     def open_fix_prs(self, repo: str, n: int) -> list[int]:
         """Open pull requests by people, in the same repository, that would close the issue."""
-        full = self._full_name(repo)
         return [
-            pr["number"]
+            number
             for page in self._graphql(_FIX_PRS, repo, n)
-            for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
-            if pr  # null when the token may not see it
-            and pr["state"] == "OPEN"
-            and pr["repository"]["nameWithOwner"].lower() == full.lower()
-            and pr["author"]
-            and pr["author"]["__typename"] == "User"
+            for number in _fix_prs(
+                page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"],
+                self._full_name(repo),
+            )
         ]
 
     def set_labels(

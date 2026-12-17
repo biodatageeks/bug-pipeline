@@ -103,9 +103,21 @@ def pages(*items):
 
 def issue_node(
     number, login, created, labels=(), transferred=None, kind="User", locked=False,
-    title="",
+    title="", labelled=(), fix_prs=(), older_events=False,
 ):
-    """An issue in the GraphQL list of open issues."""
+    """An issue in the GraphQL list of open issues.
+
+    `labelled` has (label, login, kind of account) of every label that was added or, with
+    a "-" before the label, removed. With `older_events`, there were more before.
+    """
+    events = [
+        {
+            "__typename": "UnlabeledEvent" if name.startswith("-") else "LabeledEvent",
+            "actor": {"__typename": of, "login": by} if by else None,
+            "label": {"name": name.removeprefix("-")},
+        }
+        for name, by, of in labelled
+    ]
     return {
         "number": number,
         "title": title,
@@ -114,6 +126,8 @@ def issue_node(
         "author": {"__typename": kind, "login": login} if login else None,
         "labels": {"nodes": [{"name": name} for name in sorted(labels)]},
         "timelineItems": {"nodes": [{"createdAt": transferred}] if transferred else []},
+        "labelEvents": {"pageInfo": {"hasPreviousPage": older_events}, "nodes": events},
+        "closedByPullRequestsReferences": {"nodes": list(fix_prs)},
     }
 
 
@@ -269,6 +283,9 @@ class FakeServer(FakeGh):
         query = " ".join(self.calls[-1][2]) if path == "graphql" else ""
         if "states: OPEN" in query:
             return self._open_issues()
+        if "TRANSFERRED_EVENT" in query:
+            n = self._number()
+            return {"data": {"repository": {"issue": self._node() if n == 7 else self._other(n)}}}
         if "LABELED_EVENT" in query:
             # GitHub gives only the types that were asked for, and only fields of `... on` the type.
             types = re.search(r"itemTypes: \[?([A-Z_, ]+)", query)[1].split(", ")
@@ -280,9 +297,6 @@ class FakeServer(FakeGh):
                 if type in types and self._number() == 7
             ]
             return {"data": {"repository": {"issue": {"timelineItems": {"nodes": found}}}}}
-        if "TRANSFERRED_EVENT" in query:
-            n = self._number()
-            return {"data": {"repository": {"issue": self._node() if n == 7 else self._other(n)}}}
         if "comments(" in query:
             return self._comment_pages()
         if path == "graphql":

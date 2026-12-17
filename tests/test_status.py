@@ -1,19 +1,22 @@
 import base64
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from bugpipe import alert
 from bugpipe.cli import main
-from bugpipe.config import Config
+from bugpipe.config import load_config
 from bugpipe.github import OpenIssue
 from bugpipe.limits import Entry
 from bugpipe.status import build, clean_title, must_write
 from fake_gh import FakeServer, gateway_error, http_error
 
 NOW = datetime(2026, 12, 17, 12, 0, 30, 123456, tzinfo=UTC)
-CONFIG = Config(
+CONFIG = replace(
+    load_config(Path("config/pipeline.toml")),
     approvers=("someone",),
     per_reporter_per_day=3,
     total_per_day=15,

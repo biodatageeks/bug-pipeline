@@ -8,3 +8,6 @@ def test_shipped_settings():
     assert c.approvers == ("mwiewior",)
     assert (c.per_reporter_per_day, c.total_per_day) == (10, 15)
     assert c.repos["formats"] == "biodatageeks/datafusion-bio-formats"
+    assert c.app == "biodatageeks-bug-pipeline[bot]"
+    assert (c.sets_fixing, c.sets_open, c.fix_rounds_per_day) == (3, 8, 10)
+    assert (c.rounds, c.rounds_without_progress) == (5, 2)

@@ -319,6 +319,64 @@ def test_open_issue():
     assert "name=datafusion-bio-formats" in args and args[args.index("number=299") - 1] == "-F"
 
 
+def test_who_set_a_label_last():
+    node = issue_node(
+        299, "alice", "2026-12-01T10:00:00Z", ["confirmed", "size:S", "bug"],
+        labelled=[
+            ("size:S", "biodatageeks-bug-pipeline", "Bot"),
+            ("confirmed", "mallory", "User"),
+            ("confirmed", "biodatageeks-bug-pipeline", "Bot"),
+            ("size:S", "biodatageeks-bug-pipeline", "User"),
+            ("bug", None, None),
+        ],
+    )
+    hub, gh = github({("POST", "graphql"): pages(issue_page(node))})
+    [issue] = hub.open_issues("formats")
+    assert issue.labelled_by == {
+        "confirmed": CONFIG.app,
+        "size:S": "biodatageeks-bug-pipeline",  # a person with the name of the App
+        "bug": "ghost",
+    }
+    assert issue.removed_by == {}
+    assert len(gh.calls) == 1
+
+
+def label_events(*labelled, labels=(), **kw):
+    node = issue_node(299, "alice", "2026-12-01T10:00:00Z", labels, labelled=labelled, **kw)
+    hub, gh = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    found = hub.open_issue("formats", 299)
+    assert "itemTypes: [LABELED_EVENT, UNLABELED_EVENT]" in " ".join(gh.calls[0][2])
+    return found
+
+
+def test_who_removed_a_label():
+    found = label_events(
+        ("needs-human", "biodatageeks-bug-pipeline", "Bot"),
+        ("-needs-human", "biodatageeks-bug-pipeline", "Bot"),
+        ("-needs-human", "mallory", "User"),
+        ("-pipeline:skip", None, None),
+        ("-confirmed", "mallory", "User"),
+        ("confirmed", "mwiewior", "User"),
+        labels=["confirmed"],
+    )
+    assert found.removed_by == {"needs-human": "mallory", "pipeline:skip": "ghost"}
+    assert found.labelled_by["confirmed"] == "mwiewior"
+
+
+def test_a_removal_that_is_too_old_to_be_seen_is_by_nobody_known():
+    # Otherwise, 100 new events would hide who removed the label.
+    skip = ("-pipeline:skip", "mwiewior", "User")
+    found = label_events(skip, labels=["needs-human"], older_events=True)
+    assert found.removed_by == {"pipeline:skip": "mwiewior", "fixed-on-master": "ghost"}
+
+
+def test_an_open_issue_knows_the_fix_prs_by_people():
+    prs = [pr(301), pr(302, state="MERGED"), pr(303, kind="Bot"), None, pr(304, repo="me/test")]
+    node = issue_node(299, "alice", "2026-12-01T10:00:00Z", fix_prs=prs)
+    hub, _ = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    assert hub.open_issue("formats", 299).fix_prs == (301,)
+
+
 def test_last_reply():
     first = [("alice", "2026-12-16T10:00:00Z"), (None, "2026-12-17T11:00:00Z")]
     answer = pages(
