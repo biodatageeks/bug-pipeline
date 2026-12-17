@@ -922,3 +922,15 @@ def test_versions_for_formats(bench, lookups):
     found = triage_versions(bench, "formats")
     assert found["release"] == {"formats": "v0.27.2"} and found["upstream"] is None
     assert found["master"]["formats"] == lookups
+
+
+# --- the documents ---
+
+
+def test_the_readme_tells_how_to_go_live():
+    text = (ROOT / "README.md").read_text()
+    steps = text[text.index("## Going live") : text.index("## Layout")]
+    order = ["docs/setup.md", "gh workflow run wheels.yml", "init-state", "TRIAGE_SINCE", "PIPELINE_ENABLED"]
+    assert [steps.index(step) for step in order] == sorted(steps.index(step) for step in order)
+    # Claude's login expires, and nobody but this file knows when.
+    assert re.search(r"CLAUDE_CODE_OAUTH_TOKEN`\) expires \| \S", (ROOT / "docs/setup.md").read_text())

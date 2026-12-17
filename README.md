@@ -6,15 +6,26 @@ Status: under construction. Triage is not live: nothing runs on issues unless a 
 
 ## How it works
 
-`scan.yml` looks for new issues every 10 minutes and starts `triage.yml` for each. A triage has these jobs:
+`scan.yml` looks for new issues every 10 minutes and starts `triage.yml` for each. Locked issues and issues with the label `pipeline:skip` are left alone. A triage has these jobs:
 
 1. `admit` checks the stop switch and the daily limits and records the start on the branch `state`.
 2. `read`: Claude reads the report and the source of the three repos, and writes a script that exits with 42 if the bug is there.
 3. `prepare` finds the versions to test and gets the wheels that `wheels.yml` builds.
 4. `run` starts the script in a container, against the latest release, master, and master with the newest upstream code.
-5. `judge`: Claude reads the results and the source, and gives a verdict. If the script did not work, the triage fails and is tried again with a new one.
-6. `publish` checks the verdict against the results, then writes one comment and the labels.
+5. `judge`: Claude first decides whether the script tested the report at all. If not, nothing is published, the reason is in the summary of the run, and the triage counts as failed. Otherwise it reads the results and the source, and gives a verdict.
+6. `publish` checks the verdict against the results, then writes one comment and the labels. Labels that a maintainer set before the first comment stay.
 7. `finish` records the end. After three failures in a row, `give-up` hands the issue to a maintainer.
+
+What happens next depends on how a triage ended:
+
+| End | Next |
+| --- | --- |
+| Failed | Tried again after 6 hours, at most three times in a row |
+| No answer from Claude (limit, login, outage), or no wheel for master | Tried again every 6 hours and never given up. After 24 hours `scan.yml` opens an issue in this repository |
+| Closed, locked or given `pipeline:skip` meanwhile | Triaged again when it is open and not skipped |
+| The comment asks for details, or says that the latest release has the fix | Triaged again when the reporter replies |
+
+Every triage counts for the limits of the day. After a failure nobody has to wait: start `triage.yml` by hand, or start the failed jobs of the run again. An issue that was given up can be started by hand too, and then gets one more try.
 
 Reports are written by strangers. So no job that runs Claude or the script has a token that can write, and no job that can write runs either of them.
 
@@ -26,9 +37,13 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 
 ## Going live
 
-1. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty record of runs; without it every triage stops with an error.
-2. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
-3. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.
+1. Check that the secrets in [docs/setup.md](docs/setup.md) are there, and write down when Claude's login expires.
+2. Enable the timers and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the job `master` of that run is green. Without a wheel, every report about `polars-bio` waits.
+3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty record of runs; without it every triage stops with an error.
+4. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
+5. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.
+
+GitHub disables the timers of a repository after 60 days without activity. While the pipeline is switched on, `scan.yml` prevents that. After a long time off, start again at step 2, but leave out `init-state`.
 
 ## Layout
 

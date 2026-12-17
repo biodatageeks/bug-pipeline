@@ -22,6 +22,13 @@ not appear under a person's name.
 | Variable | `PIPELINE_ENABLED` | `false`; only `true` lets the pipeline start work |
 | Variable | `TRIAGE_SINCE` | not set yet; a UTC time, older issues are left alone |
 
+| Date | Value |
+| --- | --- |
+| Claude's login (`CLAUDE_CODE_OAUTH_TOKEN`) expires | not recorded yet |
+
+Make a new login and set the secret before that date, then change the date here. After it, no triage gets an answer from
+Claude: the reports wait, and after 24 hours `scan.yml` opens the issue "Triage is stuck" in this repository.
+
 The workflow token is read-only by default. Each job asks for the rights it needs.
 
 Set a secret with `gh secret set NAME -R biodatageeks/bug-pipeline`, which asks for the value, so that it does not end
@@ -50,3 +57,6 @@ gh variable set PIPELINE_ENABLED -R biodatageeks/bug-pipeline --body false
 ```
 
 To keep the pipeline away from one issue, give that issue the label `pipeline:skip`.
+
+While the pipeline is switched on, `scan.yml` enables its own timer and the one of `wheels.yml` once a day. So it does not
+help for long to disable one of them in the settings.
