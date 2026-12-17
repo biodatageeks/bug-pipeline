@@ -16,6 +16,10 @@
 #   REPRO_IMAGE            image built from repro/Dockerfile [bug-pipeline-repro]
 #   REPRO_TIMEOUT_SECONDS  time limit for all repeats together [1200]
 #   REPRO_MEMORY           memory limit of a container [12g]
+#   REPRO_PROOF            not empty for the proof of a fix, where the wheel is not
+#                          trusted. Then nothing in the wheel can take the place of
+#                          Python, and the status is error and not absent if the
+#                          process ends with 0 before the script does []
 #
 # Must work with bash 3.2 and without GNU timeout (macOS).
 
@@ -49,33 +53,20 @@ if ! copy_input "$script" "$work/script.py"; then
   refuse "the script file is missing or cannot be read"
 fi
 
-install_options=()
-if [[ $package =~ ^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?$ ]]; then
-  requirement=polars-bio==$package
-elif [[ ${package##*/} =~ ^[A-Za-z0-9_.+-]+\.whl$ ]]; then
-  wheel=${package##*/}
-  if ! copy_input "$package" "$work/$wheel"; then
-    refuse "the wheel file is missing or cannot be read"
+install_polars_bio "$package"
+
+if [ -n "${REPRO_PROOF:-}" ]; then
+  if ! copy_input "$(dirname -- "${BASH_SOURCE[0]}")/run_python.py" "$work/run_python.py"; then
+    refuse "cannot copy run_python.py"
   fi
-  requirement=/wheel/$wheel
-  install_options=(--mount "type=bind,src=$work/$wheel,dst=$requirement,readonly")
-else
-  refuse "expected a version number such as 0.38.0 or the path of a wheel file"
-fi
-
-volume=$base # holds the installed polars-bio
-create_volume "$volume"
-
-run_container install $((SECONDS + INSTALL_TIMEOUT_SECONDS)) "$work/output" \
-  --mount "type=volume,src=$volume,dst=/opt/polars-bio" \
-  ${install_options[@]+"${install_options[@]}"} \
-  "$image" \
-  pip install --no-cache-dir --disable-pip-version-check --only-binary :all: \
-  "$requirement"
-if [ "$exit_code" = timeout ]; then
-  fail "$work/output" "stopped at the time limit of $INSTALL_TIMEOUT_SECONDS seconds"
-elif [ "$exit_code" != 0 ]; then
-  fail "$work/output" "the install step failed with exit code $exit_code"
+  wheel_only
+  # The time limit here is later than that of run_repeats, which counts.
+  run_repeats "${mounts[@]}" \
+    --mount "type=bind,src=$work/script.py,dst=/repro/script.py,readonly" \
+    --mount "type=bind,src=$work/run_python.py,dst=/repro/run_python.py,readonly" \
+    "$image" "${CLEAN[@]}" /bin/bash -c "$SUPERVISE" supervise \
+    $((timeout_seconds + 60)) "$BUG_PRESENT" \
+    /usr/local/bin/python3 -I -u /repro/run_python.py script /repro/script.py
 fi
 
 run_repeats \

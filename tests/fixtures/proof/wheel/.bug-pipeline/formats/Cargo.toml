@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["datafusion/bio-format-tiny", "datafusion/bio-format-unused"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"

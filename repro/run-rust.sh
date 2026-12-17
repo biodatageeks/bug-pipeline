@@ -51,7 +51,6 @@ readonly MAX_FILE_BYTES=1073741824
 # program is left to compile.
 readonly PROGRAM=bug_pipeline_repro
 readonly EMPTY_PROGRAM=bug_pipeline_empty
-readonly LOCKFILE_CHANGED="lockfile changed"
 # See common.sh.
 readonly GRACE_SECONDS=30
 readonly DOCKER_COMMAND_SECONDS=10
@@ -61,39 +60,6 @@ readonly DOCKER_COMMAND_SECONDS=10
 
 image=${REPRO_RUST_IMAGE:-bug-pipeline-repro-rust}
 compile_timeout_seconds=${REPRO_COMPILE_TIMEOUT_SECONDS:-2400}
-
-# The fetch step: copies the checkout, because Cargo may have to write the
-# lockfile. The image has one Rust version; if the checkout wants another one,
-# it is kept with the dependencies. Arguments: the crate, the empty example and
-# the line that says that the lockfile changed. That must be the last line, so
-# everything goes to one stream: Docker does not keep the order between two.
-# shellcheck disable=SC2016 # expanded in the container
-readonly FETCH='
-set -eu -o pipefail
-exec 2>&1
-crate=$1 example=$2 lockfile_changed=$3
-cp -R /repro/checkout/. /repro/source
-cd /repro/source
-if ! cargo --version >/dev/null 2>&1; then
-  export RUSTUP_HOME="$CARGO_HOME/rustup"
-  rustup toolchain install --profile minimal --no-self-update
-fi
-cargo fetch --target "$(rustc -vV | sed -n "s/^host: //p")"
-# The library can have another name than the crate.
-manifest=$PWD/datafusion/$crate/Cargo.toml
-library=$(cargo metadata --no-deps --format-version 1 --manifest-path "$manifest" |
-  jq -r --arg manifest "$manifest" ".packages[]
-    | select(.manifest_path == \$manifest) | .targets[]
-    | select(any(.kind[]; IN(\"lib\", \"rlib\", \"dylib\", \"proc-macro\")))
-    | .name | gsub(\"-\"; \"_\")")
-if [ -n "$library" ]; then
-  echo "extern crate $library as _;" >>"datafusion/$crate/examples/$example.rs"
-fi
-if [ -e /repro/checkout/Cargo.lock ] &&
-  ! cmp -s /repro/checkout/Cargo.lock Cargo.lock; then
-  echo "$lockfile_changed"
-fi
-'
 
 # The crate and compile steps. Arguments: the crate, the example and options for
 # Cargo. All code of the example goes into one object file, so that
@@ -117,26 +83,6 @@ ln -f "$CARGO_TARGET_DIR/$target/release/examples/$example" \
   "$CARGO_TARGET_DIR/$example"
 '
 
-# check_links <folder>: refuse symbolic links that lead out of it
-check_links() {
-  local root link target resolved
-  root=$(cd -P -- "$1" && pwd -P)
-  while IFS= read -r -d '' link; do
-    target=$(readlink "$link")
-    resolved=
-    if [ "${target#/}" = "$target" ]; then
-      # If it is not a folder, look at the folder that it is in. Further links
-      # on the way are checked on their own.
-      resolved=$(cd -P -- "$link" 2>/dev/null && pwd -P) ||
-        resolved=$(cd -P -- "$(dirname -- "$link")/$(dirname -- "$target")" \
-          2>/dev/null && pwd -P)
-    fi
-    if [ "${resolved#"$root"}" = "$resolved" ]; then
-      refuse "a symbolic link leads out of the checkout: $(printf '%q' "${link#"$root"/}")"
-    fi
-  done < <(find "$root" -type l -print0)
-}
-
 # add_example <name> <content>: add an example to the copy of the crate
 add_example() {
   local file=examples/$1.rs
@@ -144,21 +90,6 @@ add_example() {
     printf '%s' "$2" >"$crate_dir/$file" &&
     printf '\n[[example]]\nname = "%s"\npath = "%s"\n' "$1" "$file" \
       >>"$crate_dir/Cargo.toml"
-}
-
-# run_step <name> <deadline> <time limit> <docker run arguments>...
-# Sets problem to a message, or to nothing if the step succeeds.
-run_step() {
-  local name=$1 deadline=$2 seconds=$3
-  shift 3
-  run_container "$name" "$deadline" "$work/output" "$@"
-  # The second try of the crate step is still the crate step.
-  name=${name%-default}
-  case $exit_code in
-    0) problem= ;;
-    timeout) problem="the $name step stopped at the time limit of $seconds seconds" ;;
-    *) problem="the $name step failed with exit code $exit_code" ;;
-  esac
 }
 
 # build <name> <example> <docker run arguments>...: build an example of the crate
@@ -195,14 +126,8 @@ if ! copy_input "$script" "$work/script.rs"; then
   refuse "the script file is missing or cannot be read"
 fi
 
-# The .git folder may contain a token.
 source=$work/source
-if ! { [ -d "$checkout" ] && mkdir "$source" &&
-  (set -o pipefail && tar -C "$checkout" --exclude .git -cf - . |
-    tar -C "$source" -xf -) && chmod -R u+w,a+rX "$source"; }; then
-  refuse "the checkout folder is missing or cannot be copied"
-fi
-check_links "$source"
+copy_checkout "$checkout" "$source"
 crate_dir=$source/datafusion/$crate
 if ! [ -f "$crate_dir/Cargo.toml" ]; then
   # An older version may not have the crate yet. That is no failure of the script.
@@ -220,18 +145,7 @@ for name in source cargo target; do
   create_volume "$base-$name"
 done
 
-run_step fetch $((SECONDS + FETCH_TIMEOUT_SECONDS)) "$FETCH_TIMEOUT_SECONDS" \
-  --mount "type=bind,src=$source,dst=/repro/checkout,readonly" \
-  --mount "type=volume,src=$base-source,dst=/repro/source" \
-  --mount "type=volume,src=$base-cargo,dst=/repro/cargo" \
-  "$image" bash -c "$FETCH" fetch "$crate" "$EMPTY_PROGRAM" "$LOCKFILE_CHANGED"
-if [ -n "$problem" ]; then
-  fail "$work/output" "$problem"
-fi
-if [ "$(tail -n 1 "$work/output")" = "$LOCKFILE_CHANGED" ]; then
-  notes="$SELF: Cargo.lock was out of date and changed in the fetch step
-"
-fi
+fetch_crate "datafusion/$crate/examples/$EMPTY_PROGRAM.rs"
 
 # The program is not there yet, so only the crate itself can cause the fallback.
 build_deadline=$((SECONDS + compile_timeout_seconds))

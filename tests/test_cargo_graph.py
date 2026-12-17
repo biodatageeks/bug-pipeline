@@ -61,6 +61,23 @@ def test_bio_crate_from_the_registry_or_a_path():
     assert check_graph(UPSTREAM + path, FORMATS, FUNCTIONS)
 
 
+LINKED = UPSTREAM.replace(f"({FORMATS_URL}?rev={FORMATS}#40dccdb2)", "(/src/formats/datafusion/x)")
+
+
+def test_crates_from_a_folder():
+    assert "/src/formats/" in LINKED and "formats.git" not in LINKED
+    assert check_graph(LINKED, "/src/formats", FUNCTIONS) == []
+    assert check_graph(LINKED, FORMATS, FUNCTIONS)
+    assert check_graph(LINKED, "/src/format", FUNCTIONS)
+    assert check_graph(UPSTREAM, "/src/formats", FUNCTIONS)
+
+
+def test_one_crate_that_does_not_come_from_the_folder():
+    line = f"datafusion-bio-format-extra v1.0.0 ({FORMATS_URL}?rev={FORMATS}#40dccdb2)\n"
+    (problem,) = check_graph(LINKED + line, "/src/formats", FUNCTIONS)
+    assert "datafusion-bio-format-extra" in problem and "/src/formats" in problem
+
+
 def test_repeated_lines_are_not_copies():
     assert check_graph(UPSTREAM + UPSTREAM, FORMATS, FUNCTIONS) == []
     marked = UPSTREAM.replace("\n", " (*)\n")

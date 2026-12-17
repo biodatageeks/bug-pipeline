@@ -585,7 +585,8 @@ def test_the_judge_prompt_asks_for_evidence_of_a_fix():
 
 def test_the_judge_prompt_knows_the_notes_of_run_rust_sh():
     text = flat("judge.md")
-    script = " ".join((ROOT / "repro/run-rust.sh").read_text().replace("\\\n", "").split())
+    files = [ROOT / "repro" / name for name in ("run-rust.sh", "common.sh")]
+    script = " ".join("".join(f.read_text() for f in files).replace("\\\n", "").split())
     for note in ("Cargo.lock was out of date and changed", "only its default features are used"):
         assert note in text and note in script
     assert "can print the same" in text
@@ -923,8 +924,9 @@ def bench(tmp_path):
     for name in ("scripts", "src"):
         shutil.copytree(ROOT / name, tmp_path / "bug-pipeline" / name)
     repro = tmp_path / "bug-pipeline/repro"
-    for name in ("run.sh", "run-rust.sh"):
-        fake(repro, name, f'echo "{name} $*" >>"$HOME/calls"\nmkdir -p "${{!#}}"\necho present >"${{!#}}/status"')
+    for name in ("run.sh", "run-rust.sh", "run-tests.sh"):
+        proof = '[ -z "${REPRO_PROOF:-}" ] || echo "REPRO_PROOF=$REPRO_PROOF" >>"$HOME/calls"\n'
+        fake(repro, name, proof + f'echo "{name} $*" >>"$HOME/calls"\nmkdir -p "${{!#}}"\necho present >"${{!#}}/status"')
     fake(tmp_path / "bin", "docker", 'echo "docker $*" >>"$HOME/calls"')
     (tmp_path / "prepared").mkdir()
     (tmp_path / "read").mkdir()
@@ -1023,6 +1025,77 @@ def test_reproduce_formats_has_no_upstream(bench):
     versions(bench, release={"formats": "v1"}, master={"formats": "v1"}, upstream=None)
     env = {"REPO": "formats", "CRATE": "bio-format-vcf"}
     assert reproduce(bench, "upstream", **env) == ([], "unavailable")
+
+
+def add_wheel(bench, side, source="build-wheel.sh"):
+    folder = bench / "prepared/wheels" / side
+    folder.mkdir(parents=True)
+    (folder / "polars_bio-1.whl").touch()
+    (folder / "source").write_text(f"{source}\n")
+
+
+def test_reproduce_for_the_proof_of_a_fix(bench):
+    """The sources of fix_sources.sh or the wheels of build_wheel.sh, and no versions.json."""
+    env = {"REPO": "functions", "CRATE": "bio-function-vep"}
+    for target in ("start", "fix"):
+        calls, status = reproduce(bench, target, **env)
+        assert status == "present" and calls[-1] == (
+            f"run-rust.sh prepared/{target}/functions bio-function-vep read/script.rs 3 runs/{target}"
+        )
+        add_wheel(bench, target)
+        # A patch can bring files with any name.
+        planted = bench / f"prepared/{target}/polars-bio/tests/wheels/{target}/polars_bio-0.whl"
+        planted.parent.mkdir(parents=True)
+        planted.touch()
+        calls, status = reproduce(bench, target, REPO="polars-bio", CRATE="")
+        assert status == "present" and calls[-1] == (
+            f"run.sh prepared/wheels/{target}/polars_bio-1.whl read/script.py 3 runs/{target}"
+        )
+        assert calls[-2] == "REPRO_PROOF=1"
+        assert (bench / f"runs/{target}/wheel").read_text() == "build-wheel.sh\n"
+
+
+def test_triage_is_no_proof(bench):
+    versions(bench, release={"polars-bio": "0.38.0"}, master={}, upstream=None)
+    calls, _ = reproduce(bench, "release", REPO="polars-bio", CRATE="", REPRO_PROOF="")
+    assert not [call for call in calls if "REPRO_PROOF" in call]
+
+
+@pytest.mark.parametrize(
+    "repo,kind,file,what",
+    [
+        ("functions", "rust", "datafusion/bio-function-vep/tests/new_test.rs", "bio-function-vep"),
+        ("polars-bio", "python", "tests/test_new.py", "prepared/wheels/fix/polars_bio-1.whl"),
+    ],
+)
+def test_run_new_test(bench, repo, kind, file, what):
+    for side in ("start", "fix"):
+        add_wheel(bench, side)
+    done = bash(
+        bench / "bug-pipeline/scripts/run_new_test.sh", "fix", "prepared", "runs/new",
+        cwd=bench, path=bench / "bin", TEST_REPO=repo, TEST_KIND=kind,
+        TEST_CRATE="bio-function-vep" if kind == "rust" else "", TEST_FILE=file, TEST_NAME="it",
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    calls = (bench / "calls").read_text().splitlines()
+    assert calls[-1] == f"run-tests.sh prepared/fix/{repo} {kind} {what} {file} it runs/new"
+    assert (bench / "runs/new/wheel").exists() == (kind == "python")
+    images = [call.split()[4] for call in calls if call.startswith("docker build")]
+    assert images == (
+        ["bug-pipeline-repro-rust"]
+        if kind == "rust"
+        else ["bug-pipeline-repro", "bug-pipeline-repro-pytest"]
+    )
+
+
+def test_a_proof_without_a_wheel_is_no_unavailable_version(bench):
+    script = bench / "bug-pipeline/scripts/reproduce.sh"
+    done = bash(
+        script, "fix", "prepared", "read", "runs/fix", cwd=bench, path=bench / "bin",
+        REPEAT="1", REPO="polars-bio", CRATE="",
+    )  # fmt: skip
+    assert done.returncode != 0 and "no wheel" in done.stderr
+    assert not (bench / "runs/fix").exists() and not (bench / "calls").exists()
 
 
 def commit(bench, name, file, text):

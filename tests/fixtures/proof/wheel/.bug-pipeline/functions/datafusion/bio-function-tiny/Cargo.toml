@@ -1,0 +1,7 @@
+[package]
+name = "datafusion-bio-function-tiny"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+datafusion-bio-format-tiny = { git = "https://github.com/biodatageeks/datafusion-bio-formats", tag = "v1.17.0" }
