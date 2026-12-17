@@ -38,6 +38,10 @@ def time_limit_line(seconds: int) -> str:
     return f"run.sh: stopped at the time limit of {seconds} seconds\n"
 
 
+def failed_line(exit_code: int, what: str = "program") -> str:
+    return f"run.sh: the {what} failed with exit code {exit_code}\n"
+
+
 def read_status(out_dir: Path) -> str:
     return (out_dir / "status").read_text().strip()
 
@@ -198,7 +202,10 @@ fi
 """
     )
     result = run("", repeat=len(exit_codes), PATH=path)
-    assert (result.status, result.output) == (status, f"run {deciding_run}\n")
+    expected = f"run {deciding_run}\n"
+    if status == "error":
+        expected += failed_line(exit_codes[deciding_run - 1])
+    assert (result.status, result.output) == (status, expected)
     runs = len((tmp_path / "runs").read_text().splitlines())
     assert runs == (deciding_run if status == "present" else len(exit_codes))
 
@@ -257,7 +264,28 @@ fi
     )
     result = run("", repeat=3, PATH=path, REPRO_TIMEOUT_SECONDS="1")
     assert result.status == "error"
-    assert result.output == "first error\n" + time_limit_line(1)
+    assert result.output == "first error\n" + failed_line(1) + time_limit_line(1)
+
+
+def test_install_step_that_fails(run, stub_docker):
+    path = stub_docker(
+        """
+if [ "$phase" = install ]; then
+  printf 'the reason'
+  exit 42
+fi
+"""
+    )
+    result = run("", PATH=path)
+    assert result.status == "error"
+    assert result.output == "the reason\n" + failed_line(42, "install step")
+
+
+def test_volume_that_cannot_be_created(run, stub_docker):
+    path = stub_docker('if [ "$1 $2" = "volume create" ]; then echo "the reason"; exit 1; fi')
+    result = run("", PATH=path)
+    assert result.status == "error"
+    assert result.output == "the reason\nrun.sh: could not create a volume\n"
 
 
 # Real containers
@@ -327,6 +355,9 @@ def test_status(containers, run, code, status, env):
     assert result.status == status, result.output
     assert result.size <= MAX_OUTPUT
     assert result.output.endswith(time_limit_line(5)) == bool(env)
+    last = result.output.splitlines()[-1:]
+    failed = bool(last) and "run.sh: the program failed with exit code" in last[0]
+    assert failed == (status == "error" and not env)
 
 
 @docker
@@ -463,6 +494,14 @@ def test_endless_output_keeps_the_end(containers, run):
     assert result.output.endswith("\n" + time_limit_line(5))
     # 10,000 numbers are far more than 20,000 bytes, so the start is gone.
     assert int(result.output.splitlines()[1]) > 10_000
+
+
+@docker
+def test_last_line_of_a_failed_run_is_not_from_the_script(containers, run):
+    fake = "run.sh: the install step failed with exit code 1"
+    result = run(f"import os; os.write(1, b'{fake}' + b'x' * 30_000 + b'{fake}'); os.abort()")
+    assert (result.status, result.size) == ("error", MAX_OUTPUT)
+    assert result.output.endswith(f"x{fake}\n" + failed_line(134))
 
 
 @docker

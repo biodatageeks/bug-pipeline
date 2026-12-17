@@ -7,6 +7,7 @@ run-rust.sh shares the handling of containers, time limits and clean-up with
 run.sh, see repro/common.sh; more of that is tested in test_repro.py.
 """
 
+import json
 import os
 import re
 import shutil
@@ -29,13 +30,26 @@ from test_repro import (
 RUN_RUST_SH = REPRO / "run-rust.sh"
 IMAGE = "bug-pipeline-repro-rust"
 CRATE = "bio-function-tiny"
-STEPS = ("fetch", "compile", "script")
+STEPS = ("fetch", "crate", "compile", "script")
 # How a program exits with the number that the crate returns.
 USES_CRATE = "fn main() { std::process::exit(bio_function_tiny::forty_two()) }"
 
 
+DEFAULT_FEATURES = (
+    "run-rust.sh: the crate does not build with all its features, so only its "
+    "default features are used\n"
+)
+LOCKFILE_CHANGED = (
+    "run-rust.sh: Cargo.lock was out of date and changed in the fetch step\n"
+)
+
+
 def step_line(step: str, what: str) -> str:
     return f"run-rust.sh: the {step} step {what}\n"
+
+
+def failed_line(exit_code: int) -> str:
+    return f"run-rust.sh: the program failed with exit code {exit_code}\n"
 
 
 @pytest.fixture
@@ -209,7 +223,7 @@ def test_link_out_of_the_checkout_gives_error(
     (checkout / link).symlink_to(target.format(outside=outside, checkout=checkout))
     result = run("")
     assert result.status == "error"
-    assert "symbolic link" in result.output
+    assert "symbolic link" in result.output.splitlines()[-1]
     assert [path.name for path in outside.iterdir()] == ["file"]
 
 
@@ -220,8 +234,8 @@ def test_link_out_of_the_checkout_gives_error(
 def stub_docker(tmp_path):
     """Put a `docker` command in front of the real one; returns the new PATH.
 
-    The body is bash. $step is "fetch", "compile" or "script" for `docker run`,
-    and otherwise empty.
+    The body is bash. $step is "fetch", "crate", "crate-default", "compile" or
+    "script" for `docker run`, and otherwise empty.
     """
 
     def _stub(body: str) -> str:
@@ -234,6 +248,8 @@ step=
 if [ "$1" = run ]; then
   case "$*" in
     *"-fetch "*) step=fetch ;;
+    *"-crate "*) step=crate ;;
+    *"-crate-default "*) step=crate-default ;;
     *"-compile "*) step=compile ;;
     *"-script-"*) step=script ;;
   esac
@@ -269,7 +285,7 @@ fi
 
     calls = {
         name: (tmp_path / name).read_text().splitlines()
-        for name in ("fetch.0", "compile.0", "script.0", "script.1")
+        for name in ("fetch.0", "crate.0", "compile.0", "script.0", "script.1")
     }
     options, mounts = {}, {}
     for name, arguments in calls.items():
@@ -289,21 +305,26 @@ fi
         "type=volume,src=-source,dst=/repro/source,readonly",
         "type=volume,src=-target,dst=/repro/target,readonly",
     ]
+    build_mounts = [
+        "type=volume,src=-source,dst=/repro/source,readonly",
+        "type=volume,src=-cargo,dst=/repro/cargo,readonly",
+        "type=volume,src=-target,dst=/repro/target",
+    ]
     assert mounts == {
         "fetch.0": [
             "type=bind,src=/source,dst=/repro/checkout,readonly",
             "type=volume,src=-source,dst=/repro/source",
             "type=volume,src=-cargo,dst=/repro/cargo",
         ],
+        "crate.0": build_mounts,
         "compile.0": [
-            "type=volume,src=-source,dst=/repro/source,readonly",
-            "type=volume,src=-cargo,dst=/repro/cargo,readonly",
-            "type=volume,src=-target,dst=/repro/target",
+            *build_mounts,
             f"type=bind,src=/script.rs,dst={program},readonly",
         ],
         "script.0": run_mounts,
         "script.1": run_mounts,
     }
+    assert not (tmp_path / "crate-default.0").exists()
     # The same isolation for every step, and more for the compiler.
     isolation = (
         "run --rm --init --pull never --log-driver none --cap-drop ALL "
@@ -314,12 +335,11 @@ fi
         isolation += ["--env", f"{kind}_PROXY="]
     for kind in ("http", "https", "ftp", "no", "all"):
         isolation += ["--env", f"{kind}_proxy="]
+    build = [*isolation, "--network", "none", "--ulimit", f"fsize={2**30}"]
     assert options == {
         "fetch.0": isolation,
-        "compile.0": [
-            *isolation,
-            *("--network", "none", "--ulimit", f"fsize={2**30}"),
-        ],
+        "crate.0": build,
+        "compile.0": build,
         "script.0": isolation,
         "script.1": isolation,
     }
@@ -349,7 +369,67 @@ fi
     assert result.output == "the reason\n" + step_line(
         step, f"failed with exit code {code}"
     )
-    assert (tmp_path / "steps").read_text().split()[-1] == step
+    # A program that does not compile costs no second build of the crate.
+    steps = (tmp_path / "steps").read_text().split()
+    assert steps == list(STEPS[: STEPS.index(step) + 1])
+
+
+@pytest.mark.parametrize("default_features_work", [True, False])
+def test_crate_that_fails_with_all_features(
+    run, stub_docker, tmp_path, default_features_work
+):
+    path = stub_docker(
+        f"""
+if [ -n "$step" ]; then
+  features=
+  case "$*" in *--all-features*) features=" all" ;; esac
+  echo "$step$features" >>"{tmp_path}/steps"
+fi
+echo "output of $step"
+case $step in
+  crate) exit 101 ;;
+  crate-default) exit {0 if default_features_work else 101} ;;
+esac
+"""
+    )
+    result = run("", PATH=path)
+    steps = (tmp_path / "steps").read_text().splitlines()
+    if default_features_work:
+        assert steps == ["fetch", "crate all", "crate-default", "compile", "script"]
+        assert result.status == "absent"
+        assert result.output == "output of script\n" + DEFAULT_FEATURES
+    else:
+        assert steps == ["fetch", "crate all", "crate-default"]
+        assert result.status == "error"
+        assert result.output == (
+            "output of crate-default\n"
+            + DEFAULT_FEATURES
+            + step_line("crate", "failed with exit code 101")
+        )
+
+
+def test_builds_share_one_time_limit(run, stub_docker, tmp_path):
+    path = stub_docker(
+        f"""
+case $step in
+  crate) sleep 2; exit 101 ;;
+  crate-default) sleep 2 ;;
+  compile)
+    touch "{tmp_path}/started"
+    until [ -e "{tmp_path}/removed" ]; do sleep 0.1; done
+    exit 137 ;;
+esac
+if [ "$1" = rm ] && [ -e "{tmp_path}/started" ]; then
+  touch "{tmp_path}/removed"
+fi
+"""
+    )
+    result = run("", PATH=path, REPRO_COMPILE_TIMEOUT_SECONDS="6")
+    assert result.status == "error"
+    assert result.output == DEFAULT_FEATURES + step_line(
+        "compile", "stopped at the time limit of 6 seconds"
+    )
+    assert result.seconds < 10
 
 
 def with_constants(tmp_path: Path, **constants: int) -> Path:
@@ -366,7 +446,7 @@ def with_constants(tmp_path: Path, **constants: int) -> Path:
     return copy
 
 
-@pytest.mark.parametrize("step", ["fetch", "compile"])
+@pytest.mark.parametrize("step", ["fetch", "crate", "compile"])
 def test_time_limit_of_a_step(run, stub_docker, tmp_path, step):
     # `docker rm` ends the step, as it does with a real container.
     path = stub_docker(
@@ -406,7 +486,8 @@ echo "$step"
 """
     )
     result = run("", repeat=2, PATH=path)
-    assert (result.status, result.output) == (status, "run 2\n")
+    expected = "run 2\n" + (failed_line(101) if status == "error" else "")
+    assert (result.status, result.output) == (status, expected)
 
 
 # Real containers
@@ -444,8 +525,21 @@ def test_status(containers, run, program, status, output):
     result = run(program)
     assert result.status == status, result.output
     assert output in result.output
-    compile_line = step_line("compile", "failed with exit code 101")
-    assert result.output.endswith(compile_line) == ("not_a_crate" in program)
+    if "not_a_crate" in program:
+        last = step_line("compile", "failed with exit code 101")
+    elif status == "error":
+        last = failed_line(134 if "abort" in program else 101)
+    else:
+        last = output
+    assert result.output.endswith(last)
+    assert DEFAULT_FEATURES not in result.output
+
+
+@docker
+def test_last_line_of_a_failed_run_is_not_from_the_program(containers, run):
+    fake = step_line("fetch", "failed with exit code 1")
+    result = run(f"fn main() {{ print!({json.dumps(fake)}); std::process::exit(1) }}")
+    assert (result.status, result.output) == ("error", fake + failed_line(1))
 
 
 @docker
@@ -518,6 +612,18 @@ LOCKED_DOWN = {
             },
         ),
         (
+            "crate",
+            {
+                "/repro/checkout": "absent",
+                "/repro/source": "ro",
+                "/repro/cargo": "ro",
+                "/repro/target": "rw",
+                "network": "no",
+                "fsize": str(2**30),
+                "program": "0",
+            },
+        ),
+        (
             "compile",
             {
                 "/repro/checkout": "absent",
@@ -559,9 +665,25 @@ def test_containers_are_locked_down(
         (checkout / ".cargo" / "config.toml").write_text(
             '[build]\nrustc = "/repro/source/probe.sh"\n'
         )
-    elif step == "compile":
+    elif step == "crate":
         (crate / "build.rs").write_text(
             f"fn main() {{ {start_probe}.status().unwrap(); panic!() }}"
+        )
+    elif step == "compile":
+        # Cargo starts this in place of the compiler for the program only.
+        (checkout / "probe.sh").write_text(
+            """#!/bin/sh
+case "$*" in
+  *"--crate-name bug_pipeline_repro "*) ;;
+  *) exec "$@" ;;
+esac
+"""
+            + PROBE
+            + "exit 1\n"
+        )
+        (checkout / ".cargo").mkdir()
+        (checkout / ".cargo" / "config.toml").write_text(
+            '[build]\nrustc-wrapper = "/repro/source/probe.sh"\n'
         )
     else:
         program = f"// program-marker\nfn main() {{ {start_probe}.status().unwrap(); }}"
@@ -633,7 +755,69 @@ fn main() {
 
 
 @docker
-def test_release_build_without_lto(containers, run, checkout):
+def test_lockfile_that_is_out_of_date(containers, run, checkout):
+    with (checkout / "datafusion" / CRATE / "Cargo.toml").open("a") as manifest:
+        manifest.write('\n[dependencies]\nitoa = "1"\n')
+    (checkout / "Cargo.lock").write_text(
+        f"""# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "{CRATE}"
+version = "0.1.0"
+"""
+    )
+    result = run('fn main() { println!("{}", itoa::Buffer::new().format(7)) }')
+    assert (result.status, result.output) == ("absent", "7\n" + LOCKFILE_CHANGED)
+    result = run("fn main() { missing() }")
+    assert result.status == "error"
+    assert result.output.endswith(
+        LOCKFILE_CHANGED + step_line("compile", "failed with exit code 101")
+    )
+
+
+@docker
+def test_all_features_of_the_crate(containers, run, checkout):
+    crate = checkout / "datafusion" / CRATE
+    with (crate / "Cargo.toml").open("a") as manifest:
+        manifest.write(
+            '\n[features]\nextra = ["dep:itoa"]\n'
+            '[dependencies]\nitoa = { version = "1", optional = true }\n'
+        )
+    with (crate / "src" / "lib.rs").open("a") as library:
+        library.write(
+            '#[cfg(feature = "extra")]\n'
+            "pub fn extra() -> String { itoa::Buffer::new().format(7).into() }\n"
+        )
+    result = run('fn main() { println!("{}", bio_function_tiny::extra()) }')
+    assert (result.status, result.output) == ("absent", "7\n")
+
+
+@docker
+def test_crate_that_does_not_build_with_all_features(containers, run, checkout):
+    crate = checkout / "datafusion" / CRATE
+    with (crate / "Cargo.toml").open("a") as manifest:
+        manifest.write("\n[features]\nbroken = []\n")
+    with (crate / "src" / "lib.rs").open("a") as library:
+        library.write('#[cfg(feature = "broken")]\ncompile_error!("broken");\n')
+    result = run(USES_CRATE)
+    assert (result.status, result.output) == ("present", DEFAULT_FEATURES)
+
+
+@docker
+def test_target_that_the_checkout_sets(containers, run, checkout):
+    (checkout / ".cargo").mkdir()
+    (checkout / ".cargo" / "config.toml").write_text(
+        '[build]\ntarget = "wasm32-unknown-unknown"\n'
+    )
+    result = run(USES_CRATE)
+    assert (result.status, result.output) == ("present", "")
+
+
+@docker
+@pytest.mark.parametrize("broken", ["crate", "program"])
+def test_release_build_without_lto(containers, run, checkout, broken):
     """Whatever the repo sets. The compiler's arguments are printed on a failure."""
     with (checkout / "Cargo.toml").open("a") as manifest:
         manifest.write(
@@ -644,24 +828,23 @@ def test_release_build_without_lto(containers, run, checkout):
         '[build]\nrustc-wrapper = "/repro/source/wrapper.sh"\n'
     )
     wrapper = checkout / "wrapper.sh"
-    wrapper.write_text('#!/bin/sh\necho "arguments: $*" >&2\nexec "$@"\n')
+    wrapper.write_text('#!/bin/sh\necho "$(hostname) runs: $*" >&2\nexec "$@"\n')
     wrapper.chmod(0o755)
+    if broken == "crate":
+        library = checkout / "datafusion" / CRATE / "src" / "lib.rs"
+        library.write_text('compile_error!("broken");')
     result = run("fn main() { missing() }")
-    calls = [
-        line
-        for line in result.output.splitlines()
-        if line.startswith("arguments: ") and "--crate-name b" in line
-    ]
-    assert [re.findall(r"--crate-name (\S+)", call) for call in calls] == [
-        ["bio_function_tiny"],
-        ["bug_pipeline_repro"],
-    ]
-    for call in calls:
-        assert "opt-level=3" in call
-        for unwanted in ("lto", "linker-plugin", "debuginfo=2", "incremental"):
-            assert unwanted not in call
+    calls = re.findall(r"^(\S+) runs: (.*--crate-name b.*)$", result.output, flags=re.M)
+    # Cargo repeats what it printed in the step before, so look at the container
+    # of the last call. It does not build the crate again for the program.
+    calls = [call for host, call in calls if host == calls[-1][0]]
+    expected = "bio_function_tiny" if broken == "crate" else "bug_pipeline_repro"
+    assert [re.findall(r"--crate-name (\S+)", call) for call in calls] == [[expected]]
+    assert "opt-level=3" in calls[0]
+    for unwanted in ("lto", "linker-plugin", "debuginfo=2", "incremental"):
+        assert unwanted not in calls[0]
     # One object file, so that the limit for a file holds for the program.
-    assert ["codegen-units=1" in call for call in calls] == [False, True]
+    assert ("codegen-units=1" in calls[0]) == (broken == "program")
 
 
 @docker

@@ -25,6 +25,7 @@ work=      # temporary folder
 base=      # its name, and the prefix of all Docker names
 volumes=() # all volumes that were created
 container= # the last container that was started
+notes=     # what the reader of the output must know, in complete lines
 
 # Empty values win over the proxies in the Docker client configuration, which
 # may contain a password.
@@ -34,8 +35,14 @@ for name in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY \
   no_proxies+=(--env "$name=")
 done
 
-# finish <status> <file with the output>
+# finish <status> <file with the output> [<lines>]: the output ends with the notes
+# and the lines. Whenever the status is "error" there must be such a line: the
+# program can print anything, but the last line is never from the program.
 finish() {
+  local ending=$notes${3:-}
+  if [ -n "$ending" ]; then
+    add_ending "$2" "$ending"
+  fi
   if cat "$2" >"$out_dir/output.txt" && echo "$1" >"$out_dir/status"; then
     exit 0
   fi
@@ -43,20 +50,26 @@ finish() {
   exit 1
 }
 
-# refuse <message>: the call cannot be carried out
-refuse() {
-  echo "$SELF: $1" >"$work/message"
-  finish error "$work/message"
+# fail <file with the output> <message>
+fail() {
+  finish error "$1" "$SELF: $2
+"
 }
 
-# add_last_line <file> <line>: keeps the file within MAX_OUTPUT_BYTES
-add_last_line() {
+# refuse <message>: the call cannot be carried out
+refuse() {
+  : >"$work/message"
+  fail "$work/message" "$1"
+}
+
+# add_ending <file> <lines>: keeps the file within MAX_OUTPUT_BYTES
+add_ending() {
   {
-    tail -c $((MAX_OUTPUT_BYTES - ${#2} - 2)) "$1"
+    tail -c $((MAX_OUTPUT_BYTES - ${#2} - 1)) "$1"
     if [ -s "$1" ] && [ "$(tail -c 1 "$1" | wc -l)" -eq 0 ]; then
       echo
     fi
-    echo "$2"
+    printf '%s' "$2"
   } >"$1.new"
   mv "$1.new" "$1"
 }
@@ -177,7 +190,7 @@ copy_input() {
 create_volume() {
   volumes+=("$1")
   if ! docker_command volume create "$1" >"$work/output" 2>&1; then
-    finish error "$work/output"
+    fail "$work/output" "could not create a volume"
   fi
 }
 
@@ -214,10 +227,10 @@ run_container() {
   fi
 }
 
-# run_repeats <docker run arguments>...: run the script in a new container for
+# run_repeats <docker run arguments>...: run the program in a new container for
 # each repeat, and finish with the status
 run_repeats() {
-  local status=absent deadline=$((SECONDS + timeout_seconds)) i
+  local status=absent deadline=$((SECONDS + timeout_seconds)) i ending=
   for ((i = 1; i <= repeat; i++)); do
     run_container "script-$i" "$deadline" "$work/output" "$@"
     if [ "$exit_code" = "$BUG_PRESENT" ]; then
@@ -229,12 +242,16 @@ run_repeats() {
       if [ "$exit_code" != 0 ]; then
         status=error
       fi
+      if [ "$exit_code" != 0 ] && [ "$exit_code" != timeout ]; then
+        ending="$SELF: the program failed with exit code $exit_code
+"
+      fi
     fi
     if [ "$exit_code" = timeout ]; then
-      add_last_line "$work/deciding_output" \
-        "$SELF: stopped at the time limit of $timeout_seconds seconds"
+      ending="$ending$SELF: stopped at the time limit of $timeout_seconds seconds
+"
       break
     fi
   done
-  finish "$status" "$work/deciding_output"
+  finish "$status" "$work/deciding_output" "$ending"
 }

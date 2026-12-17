@@ -9,16 +9,20 @@
 # becomes an example of that crate: it can use the crate, its dependencies and
 # its dev-dependencies.
 #
-# Three steps, each in a new container:
+# Four steps, each in a new container:
 #   fetch    download the toolchain and the dependencies, without the program
-#   compile  build the program in release mode, without network
+#   crate    build the crate in release mode with all its features, without the
+#            program and without network; if that fails, with its default features
+#   compile  build the program in the same way, without network
 #   script   run the program, once for each repeat
 #
 # Writes to <out-dir>:
 #   status      present (a run exited 42), absent (all runs exited 0) or error
 #   output.txt  the last 20,000 bytes printed by the run that decided the status,
-#               or by the fetch or compile step if it failed. In that case, and
-#               if a time limit was reached, the last line says so
+#               or by the step before it that failed. It ends with a line from
+#               run-rust.sh if Cargo.lock changed, and one if the crate was built
+#               with its default features. If the status is error, the last line
+#               is from run-rust.sh and gives the reason
 #
 # Exits 0 whatever the status is, and non-zero only if <out-dir> cannot be
 # written or the call is interrupted.
@@ -26,7 +30,8 @@
 # Settings (environment variables, none of them reach the container):
 #   REPRO_RUST_IMAGE               image built from repro/rust/Dockerfile
 #                                  [bug-pipeline-repro-rust]
-#   REPRO_COMPILE_TIMEOUT_SECONDS  time limit of the compile step [2400]
+#   REPRO_COMPILE_TIMEOUT_SECONDS  time limit for the crate and compile steps
+#                                  together [2400]
 #   REPRO_TIMEOUT_SECONDS          time limit for all repeats together [1200]
 #   REPRO_MEMORY                   memory limit of a container [12g]
 #
@@ -38,9 +43,14 @@ export LC_ALL=C
 readonly SELF=run-rust.sh
 readonly FETCH_TIMEOUT_SECONDS=600
 # A program of a few lines can make the compiler write files of any size. The
-# compile step may not write larger ones than this.
+# build steps may not write larger ones than this.
 readonly MAX_FILE_BYTES=1073741824
-readonly EXAMPLE=bug_pipeline_repro
+# The examples that are added to the crate: the program, and one that does
+# nothing. Both need the same dependencies, so after the crate step only the
+# program is left to compile.
+readonly PROGRAM=bug_pipeline_repro
+readonly EMPTY_PROGRAM=bug_pipeline_empty
+readonly LOCKFILE_CHANGED="lockfile changed"
 # See common.sh.
 readonly GRACE_SECONDS=30
 readonly DOCKER_COMMAND_SECONDS=10
@@ -64,19 +74,32 @@ if ! cargo --version >/dev/null 2>&1; then
   rustup toolchain install --profile minimal --no-self-update
 fi
 cargo fetch --target "$(rustc -vV | sed -n "s/^host: //p")"
+if [ -e /repro/checkout/Cargo.lock ] &&
+  ! cmp -s /repro/checkout/Cargo.lock Cargo.lock; then
+  echo "$1"
+fi
 '
 
-# The compile step, with the crate as its argument. All code of the program goes
-# into one object file, so that MAX_FILE_BYTES limits it as a whole.
+# The crate and compile steps. Arguments: the crate, the example and options for
+# Cargo. All code of the example goes into one object file, so that
+# MAX_FILE_BYTES limits it as a whole. A target in the configuration of the
+# checkout would change the output folder, so the target is always given, and the
+# example gets a link in a fixed place.
 # shellcheck disable=SC2016 # expanded in the container
-readonly COMPILE='
+readonly BUILD='
 set -eu
+crate=$1 example=$2
+shift 2
 cd /repro/source
 if [ -d "$CARGO_HOME/rustup" ]; then
   export RUSTUP_HOME="$CARGO_HOME/rustup"
 fi
-exec cargo rustc --frozen --release --manifest-path "datafusion/$1/Cargo.toml" \
-  --example '$EXAMPLE' -- -C codegen-units=1
+target=$(rustc -vV | sed -n "s/^host: //p")
+cargo rustc --frozen --release --target "$target" \
+  --manifest-path "datafusion/$crate/Cargo.toml" --example "$example" "$@" \
+  -- -C codegen-units=1
+ln -f "$CARGO_TARGET_DIR/$target/release/examples/$example" \
+  "$CARGO_TARGET_DIR/$example"
 '
 
 # check_links <folder>: refuse symbolic links that lead out of it
@@ -94,24 +117,47 @@ check_links() {
           2>/dev/null && pwd -P)
     fi
     if [ "${resolved#"$root"}" = "$resolved" ]; then
-      refuse "a symbolic link leads out of the checkout: ${link#"$root"/}"
+      refuse "a symbolic link leads out of the checkout: $(printf '%q' "${link#"$root"/}")"
     fi
   done < <(find "$root" -type l -print0)
 }
 
-# run_step <name> <seconds> <docker run arguments>...: the call ends here if the
-# step fails
+# add_example <name> <content>: add an example to the copy of the crate
+add_example() {
+  local file=examples/$1.rs
+  mkdir -p "$crate_dir/examples" && rm -f "$crate_dir/$file" &&
+    printf '%s' "$2" >"$crate_dir/$file" &&
+    printf '\n[[example]]\nname = "%s"\npath = "%s"\n' "$1" "$file" \
+      >>"$crate_dir/Cargo.toml"
+}
+
+# run_step <name> <deadline> <time limit> <docker run arguments>...
+# Sets problem to a message, or to nothing if the step succeeds.
 run_step() {
-  local name=$1 seconds=$2 problem
-  shift 2
-  run_container "$name" $((SECONDS + seconds)) "$work/output" "$@"
+  local name=$1 deadline=$2 seconds=$3
+  shift 3
+  run_container "$name" "$deadline" "$work/output" "$@"
+  # The second try of the crate step is still the crate step.
+  name=${name%-default}
   case $exit_code in
-    0) return ;;
-    timeout) problem="stopped at the time limit of $seconds seconds" ;;
-    *) problem="failed with exit code $exit_code" ;;
+    0) problem= ;;
+    timeout) problem="the $name step stopped at the time limit of $seconds seconds" ;;
+    *) problem="the $name step failed with exit code $exit_code" ;;
   esac
-  add_last_line "$work/output" "$SELF: the $name step $problem"
-  finish error "$work/output"
+}
+
+# build <name> <example> <docker run arguments>...: build an example of the crate
+# with the options in features. All builds share one deadline.
+build() {
+  local name=$1 example=$2
+  shift 2
+  run_step "$name" "$build_deadline" "$compile_timeout_seconds" \
+    --network none --ulimit "fsize=$MAX_FILE_BYTES" \
+    --mount "type=volume,src=$base-source,dst=/repro/source,readonly" \
+    --mount "type=volume,src=$base-cargo,dst=/repro/cargo,readonly" \
+    --mount "type=volume,src=$base-target,dst=/repro/target" \
+    "$@" "$image" bash -c "$BUILD" build "$crate" "$example" \
+    ${features[@]+"${features[@]}"}
 }
 
 if [ $# -lt 5 ]; then
@@ -147,10 +193,7 @@ if ! [ -f "$crate_dir/Cargo.toml" ]; then
   refuse "there is no crate in the folder datafusion/$crate of the checkout"
 fi
 # An empty file takes the place of the program until the compile step.
-example=examples/$EXAMPLE.rs
-if ! { mkdir -p "$crate_dir/examples" && rm -f "$crate_dir/$example" &&
-  : >"$crate_dir/$example" && printf '\n[[example]]\nname = "%s"\npath = "%s"\n' \
-    "$EXAMPLE" "$example" >>"$crate_dir/Cargo.toml"; }; then
+if ! { add_example "$EMPTY_PROGRAM" "fn main() {}" && add_example "$PROGRAM" ""; }; then
   refuse "cannot add an example to the crate"
 fi
 
@@ -158,22 +201,40 @@ for name in source cargo target; do
   create_volume "$base-$name"
 done
 
-run_step fetch "$FETCH_TIMEOUT_SECONDS" \
+run_step fetch $((SECONDS + FETCH_TIMEOUT_SECONDS)) "$FETCH_TIMEOUT_SECONDS" \
   --mount "type=bind,src=$source,dst=/repro/checkout,readonly" \
   --mount "type=volume,src=$base-source,dst=/repro/source" \
   --mount "type=volume,src=$base-cargo,dst=/repro/cargo" \
-  "$image" bash -c "$FETCH"
+  "$image" bash -c "$FETCH" fetch "$LOCKFILE_CHANGED"
+if [ -n "$problem" ]; then
+  fail "$work/output" "$problem"
+fi
+if [ "$(tail -n 1 "$work/output")" = "$LOCKFILE_CHANGED" ]; then
+  notes="$SELF: Cargo.lock was out of date and changed in the fetch step
+"
+fi
 
-run_step compile "$compile_timeout_seconds" \
-  --network none --ulimit "fsize=$MAX_FILE_BYTES" \
-  --mount "type=volume,src=$base-source,dst=/repro/source,readonly" \
-  --mount "type=volume,src=$base-cargo,dst=/repro/cargo,readonly" \
-  --mount "type=volume,src=$base-target,dst=/repro/target" \
-  --mount "type=bind,src=$work/script.rs,dst=/repro/source/datafusion/$crate/$example,readonly" \
-  "$image" bash -c "$COMPILE" compile "$crate"
+# The program is not there yet, so only the crate itself can cause the fallback.
+build_deadline=$((SECONDS + compile_timeout_seconds))
+features=(--all-features)
+build crate "$EMPTY_PROGRAM"
+if [ -n "$problem" ] && [ "$exit_code" != timeout ]; then
+  notes="$notes$SELF: the crate does not build with all its features, \
+so only its default features are used
+"
+  features=()
+  build crate-default "$EMPTY_PROGRAM"
+fi
+if [ -z "$problem" ]; then
+  build compile "$PROGRAM" --mount "type=bind,src=$work/script.rs,\
+dst=/repro/source/datafusion/$crate/examples/$PROGRAM.rs,readonly"
+fi
+if [ -n "$problem" ]; then
+  fail "$work/output" "$problem"
+fi
 
 # The crate's files stay within reach, for example its test data.
 run_repeats \
   --mount "type=volume,src=$base-source,dst=/repro/source,readonly" \
   --mount "type=volume,src=$base-target,dst=/repro/target,readonly" \
-  "$image" "/repro/target/release/examples/$EXAMPLE"
+  "$image" "/repro/target/$PROGRAM"

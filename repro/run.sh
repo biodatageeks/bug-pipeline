@@ -5,8 +5,9 @@
 #
 # Writes to <out-dir>:
 #   status      present (a run exited 42), absent (all runs exited 0) or error
-#   output.txt  the last 20,000 bytes printed by the run that decided the status;
-#               if a time limit was reached, the last line says so
+#   output.txt  the last 20,000 bytes printed by the run that decided the status.
+#               If the status is error, the last line is from run.sh and gives
+#               the reason
 #
 # Exits 0 whatever the status is, and non-zero only if <out-dir> cannot be
 # written or the call is interrupted.
@@ -72,11 +73,9 @@ run_container install $((SECONDS + INSTALL_TIMEOUT_SECONDS)) "$work/output" \
   pip install --no-cache-dir --disable-pip-version-check --only-binary :all: \
   "$requirement"
 if [ "$exit_code" = timeout ]; then
-  add_last_line "$work/output" \
-    "$SELF: stopped at the time limit of $INSTALL_TIMEOUT_SECONDS seconds"
-fi
-if [ "$exit_code" != 0 ]; then
-  finish error "$work/output"
+  fail "$work/output" "stopped at the time limit of $INSTALL_TIMEOUT_SECONDS seconds"
+elif [ "$exit_code" != 0 ]; then
+  fail "$work/output" "the install step failed with exit code $exit_code"
 fi
 
 run_repeats \
