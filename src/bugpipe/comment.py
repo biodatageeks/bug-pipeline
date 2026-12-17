@@ -1,4 +1,4 @@
-"""The one public comment posted on an issue after triage.
+"""The public comment posted on an issue after triage.
 
 Free text in it comes from an AI that read a stranger's report, or from running
 the stranger's code, so it may be hostile. Text outside a code fence is turned
@@ -16,6 +16,8 @@ from bugpipe.verdict import ISSUE_REPOS, IssueRepo, ReadResult, Run, Verdict
 from bugpipe.versions import REPOS, Versions, short
 
 MARKER = "<!-- bug-pipeline:triage -->"
+# The start of a comment that was shortened, because a newer one holds the result.
+REPLACED = f"{MARKER}\n<!-- bug-pipeline:replaced -->"
 
 ZWSP = "\u200b"
 DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
@@ -329,6 +331,13 @@ def render(
     sections.append(f"Details: [run log]({run_url})")
     sections.append(DISCLAIMER)
     return "\n\n".join(sections) + "\n"
+
+
+def replaced(url: str) -> str:
+    """What is left of an earlier comment. `url` is the one with the result."""
+    return (
+        f"{REPLACED}\n\nThe report was checked again. The result is in [a newer comment]({url}).\n"
+    )
 
 
 def script_invalid(v: Verdict) -> str:

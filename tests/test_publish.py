@@ -47,9 +47,12 @@ class FakeGitHub:
         self._check(repo, n)
         return self.fix_prs
 
-    def own_comment(self, repo, n, marker):
+    def comments(self, repo, n):
         self._check(repo, n)
-        return next((c for c in self._comments if c.body.startswith(marker)), None)
+        return list(self._comments)
+
+    def is_own(self, comment, marker):
+        return comment.author == "bot" and comment.body.startswith(marker)
 
     def set_labels(self, repo, n, add, remove):
         if self.labels_fail:
@@ -59,10 +62,17 @@ class FakeGitHub:
         self.removed |= set(remove)
         self._issue = replace(self._issue, labels=(self._issue.labels | set(add)) - set(remove))
 
-    def upsert_comment(self, repo, n, marker, body):
+    def comment_url(self, repo, n, id):
+        return f"url-{id}"
+
+    def post_comment(self, repo, n, marker, body):
         self.writes.append(("comment", repo, n))
-        self._comments = [c for c in self._comments if not c.body.startswith(marker)]
-        self._comments.append(Comment(1, "bot", body))
+        self._comments.append(Comment(len(self._comments) + 1, "bot", body))
+        return self.comment_url(repo, n, self._comments[-1].id)
+
+    def edit_comment(self, repo, id, marker, body):
+        self.writes.append(("comment", repo, self.target[1]))
+        self._comments[id - 1] = Comment(id, "bot", body)
 
     def comment_count(self, marker):
         return sum(c.body.startswith(marker) for c in self._comments)
@@ -107,7 +117,8 @@ def test_dry_run_lists_the_labels_first():
     labels = frozenset({"bug", "confirmed", "size:M", "needs-info"})
     gh = FakeGitHub(issue=issue(labels=labels), comments=[OLD])
     text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=True)
-    first, rest = text.split("\n\n", 1)
+    first, how, rest = text.split("\n\n", 2)
+    assert how == "The earlier comment would be edited."
     assert first == "Labels to add: repo:formats, size:S. Labels to remove: needs-info, size:M."
     assert rest == publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert gh.writes == WRITES

@@ -387,26 +387,28 @@ class GitHub:
         """
         return comment.author == self._posting_login() and comment.body.startswith(marker)
 
-    def own_comment(self, repo: str, n: int, marker: str) -> Comment | None:
-        """The newest comment this account posted earlier that starts with the marker."""
-        earlier = [c for c in self.comments(repo, n) if self.is_own(c, marker)]
-        # Ids grow over time, so the highest one is the newest comment.
-        return max(earlier, key=lambda c: c.id, default=None)
+    def comment_url(self, repo: str, n: int, id: int) -> str:
+        return f"https://github.com/{self._full_name(repo)}/issues/{n:d}#issuecomment-{id:d}"
 
-    def upsert_comment(self, repo: str, n: int, marker: str, body: str) -> None:
-        """Replace the comment this account posted earlier, or post the first one."""
+    def post_comment(self, repo: str, n: int, marker: str, body: str) -> str:
+        """Post a new comment and return its address."""
+        login = self._check_comment(marker, body)
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments"
+        posted = api(self._runner, "POST", path, {"body": body})
+        author = _login(posted["user"])
+        if author != login:
+            # The comment would not be found again, and every run would add one more.
+            raise WrongLogin(f"the comment was posted by {author}, but the login given is {login}")
+        return self.comment_url(repo, n, posted["id"])
+
+    def edit_comment(self, repo: str, id: int, marker: str, body: str) -> None:
+        """Replace the text of a comment that this account posted."""
+        self._check_comment(marker, body)
+        path = f"repos/{self._full_name(repo)}/issues/comments/{id:d}"
+        api(self._runner, "PATCH", path, {"body": body})
+
+    def _check_comment(self, marker: str, body: str) -> str:
         login = self._posting_login()
         if not marker or not body.startswith(marker):
             raise ValueError("the comment must start with the marker")
-        base = f"repos/{self._full_name(repo)}/issues"
-        earlier = self.own_comment(repo, n, marker)
-        if earlier:
-            api(self._runner, "PATCH", f"{base}/comments/{earlier.id}", {"body": body})
-        else:
-            posted = api(self._runner, "POST", f"{base}/{n:d}/comments", {"body": body})
-            author = _login(posted["user"])
-            if author != login:
-                # The comment would not be found again, and every run would add one more.
-                raise WrongLogin(
-                    f"the comment was posted by {author}, but the login given is {login}"
-                )
+        return login

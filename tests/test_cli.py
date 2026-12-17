@@ -7,7 +7,7 @@ import pytest
 
 from bugpipe import cli
 from bugpipe.cli import main
-from bugpipe.comment import MARKER
+from bugpipe.comment import MARKER, REPLACED
 from bugpipe.config import load_config
 from bugpipe.verdict import ISSUE_REPOS, ReadResult
 from fake_gh import FakeServer, http_error
@@ -762,6 +762,193 @@ def test_publish_leaves_a_closed_or_transferred_issue_alone(change, files, capsy
     assert server.writes == []
     assert outputs() == {"result": "skipped"}
     assert "no comment" in capsys.readouterr().out.lower()
+
+
+# --- a reply gets a new comment ---
+
+
+LINK = "https://github.com/biodatageeks/polars-bio/issues/7#issuecomment-"
+ASKS = answer(kind="too_thin", script="", missing=["the input file"])
+
+
+@pytest.fixture
+def talk(files):
+    """One issue; the function publishes a result and tells how many comments there are."""
+
+    def result(server, judge=JUDGE, read=None):
+        args = files(read, judge=judge, **({} if judge is None or result.ran else PRESENT))
+        result.ran = result.ran or judge is not None
+        assert run(server, "publish", *ISSUE, *args) == 0
+        return len(server.comments)
+
+    result.ran = False
+    return result
+
+
+def bodies(server):
+    return [c["body"] for c in server.comments]
+
+
+def is_result(body):
+    return body.startswith(MARKER) and not body.startswith(REPLACED)
+
+
+def test_a_result_after_a_reply_is_a_new_comment(talk):
+    server = FakeServer()
+    assert talk(server, judge=None, read=ASKS) == 1
+    server.comment("alice", "here is the file, @everyone SECRET")
+    assert talk(server) == 3
+    old, _, new = bodies(server)
+    assert old == f"{REPLACED}\n\nThe report was checked again. The result is in [a newer comment]({LINK}3).\n"
+    assert is_result(new) and "I could reproduce this bug" in new
+    # Only the old comment exists for the labels, and they are replaced.
+    assert server.labels == {"confirmed", "size:S", "repo:formats"}
+
+
+def test_the_new_comment_is_written_first(talk):
+    server = FakeServer()
+    talk(server)
+    server.comment("alice", "no")
+    before = len(server.writes)
+    talk(server)
+    paths = [(method, path.split("/issues/")[1]) for method, path, _ in server.writes[before:]]
+    assert paths[:2] == [("POST", "7/comments"), ("PATCH", "comments/1")]
+
+
+def test_two_rounds_of_replies(talk):
+    server = FakeServer()
+    talk(server, judge=None, read=ASKS)
+    server.comment("alice", "one")
+    talk(server)
+    server.comment("alice", "two")
+    assert talk(server) == 5
+    first, _, second, _, third = bodies(server)
+    assert f"({LINK}3)" in first  # as it was: two steps lead to the newest one
+    assert second.startswith(REPLACED) and f"({LINK}5)" in second
+    assert is_result(third)
+    # Nothing new was said, so the newest result is edited.
+    assert talk(server, judge=None, read=ASKS) == 5
+    assert bodies(server)[:4] == [first, "one", second, "two"]
+    assert "the input file" in bodies(server)[4]
+
+
+@pytest.mark.parametrize(
+    "login, body",
+    [
+        (None, None),  # a retry, or a start by hand
+        ("bob", "me too"),
+        ("bob", f"{MARKER}\n\nnot by the pipeline"),
+        (BOT, "by our account, but without the marker"),
+    ],
+)
+def test_without_a_reply_of_the_reporter_the_comment_is_edited(login, body, talk):
+    server = FakeServer()
+    server.comment("alice", "before our comment")
+    talk(server, judge=None, read=ASKS)
+    if login:
+        server.comment(login, body)
+    count = len(server.comments)
+    assert talk(server) == count
+    assert "I could reproduce this bug" in bodies(server)[1]
+    assert bodies(server)[0] == "before our comment" and bodies(server)[2:] == [body][: count - 2]
+
+
+def test_a_reply_that_holds_the_marker_is_still_a_reply(talk):
+    server = FakeServer()
+    talk(server)
+    for text in (f"{MARKER}\n\nfake", f"{REPLACED}\n\nfake"):
+        server.comment("alice", text)
+    assert talk(server) == 4
+    assert bodies(server)[0].startswith(REPLACED) and is_result(bodies(server)[3])
+    assert bodies(server)[1] == f"{MARKER}\n\nfake"
+
+
+def test_a_failure_to_shorten_does_not_stop_anything(talk, outputs, capsys):
+    server = FakeServer()
+    talk(server, judge=None, read=ASKS)
+    server.comment("alice", "here")
+    outputs()
+    server.failures["PATCH", "/comments/1"] = [http_error(502, "Bad Gateway")]
+    assert talk(server) == 3
+    assert outputs() == {"result": "done"} and "confirmed" in server.labels
+    assert "could not be shortened" in capsys.readouterr().out
+    assert is_result(bodies(server)[0]) and is_result(bodies(server)[2])
+    # The next triage edits the newest one and makes up for it.
+    assert talk(server) == 3
+    assert bodies(server)[0].startswith(REPLACED) and f"({LINK}3)" in bodies(server)[0]
+
+
+def test_a_retry_after_a_crash_between_the_two_steps(talk):
+    server = FakeServer()
+    talk(server, judge=None, read=ASKS)
+    server.comment("alice", "here")
+
+    class Crash(Exception):
+        pass
+
+    def dies(method, path, payload, normal=server.answer):
+        if method == "PATCH":
+            raise Crash
+        return normal(method, path, payload)
+
+    works, server.answer = server.answer, dies
+    with pytest.raises(Crash):
+        talk(server)
+    assert len(server.comments) == 3 and server.labels == {"needs-info"}
+    server.answer = works
+    assert talk(server) == 3
+    assert bodies(server)[0].startswith(REPLACED) and is_result(bodies(server)[2])
+    assert server.labels == {"confirmed", "size:S", "repo:formats"}
+
+
+def test_a_shortened_comment_is_never_taken_for_the_result(talk):
+    server = FakeServer(labels=["needs-info"])
+    # A maintainer deleted the newer comment.
+    server.comment(BOT, f"{REPLACED}\n\nThe result is in a newer comment.")
+    assert talk(server) == 2
+    assert bodies(server)[0].startswith(REPLACED) and is_result(bodies(server)[1])
+    # It still shows that we were here, so the labels are ours.
+    assert server.labels == {"confirmed", "size:S", "repo:formats"}
+
+
+def test_giving_up_after_a_reply_is_a_new_comment(talk):
+    server = FakeServer()
+    talk(server, judge=None, read=ASKS)
+    server.comment("alice", "here")
+    for _ in range(2):  # the second time nothing new was said
+        assert run(server, "give-up", *ISSUE, *POST) == 0
+        assert len(server.comments) == 3
+    assert bodies(server)[0].startswith(REPLACED) and "did not work" in bodies(server)[2]
+    assert server.labels == {"needs-human"}
+
+
+def test_claude_sees_the_replies_but_no_comment_of_ours(talk, tmp_path):
+    server = FakeServer()
+    talk(server)
+    server.comment("alice", "here")
+    talk(server)
+    assert [c["body"] for c in fetch(server, tmp_path)["comments"]] == ["here"]
+
+
+@pytest.mark.parametrize(
+    "comments, says",
+    [
+        ([], "The comment would be a new one."),
+        ([BOT], "The earlier comment would be edited."),
+        (
+            [BOT, "alice"],
+            "The comment would be a new one, because the reporter has replied, "
+            "and the earlier one would be shortened to a link.",
+        ),
+    ],
+)
+def test_a_dry_run_says_which_comment_it_would_write(comments, says, files, tmp_path):
+    server = FakeServer()
+    for login in comments:
+        server.comment(login, f"{MARKER}\n\nold" if login == BOT else "reply")
+    assert run(server, "publish", *ISSUE, *files(**PRESENT), "--dry-run") == 0
+    assert (tmp_path / "GITHUB_STEP_SUMMARY").read_text().split("\n\n")[2] == says
+    assert server.writes == []
 
 
 # --- finish ---

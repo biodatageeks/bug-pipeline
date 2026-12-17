@@ -13,7 +13,7 @@ Status: under construction. Triage is not live: nothing runs on issues unless a 
 3. `prepare` finds the versions to test and gets the wheels that `wheels.yml` builds.
 4. `run` starts the script in a container, against the latest release, master, and master with the newest upstream code.
 5. `judge`: Claude first decides whether the script tested the report at all. If not, nothing is published, the reason is in the summary of the run, and the triage counts as failed. Otherwise it reads the results and the source, and gives a verdict.
-6. `publish` checks the verdict against the results, then writes one comment and the labels. Labels that a maintainer set before the first comment stay.
+6. `publish` checks the verdict against the results, then writes a comment and the labels. A later result replaces the text of that comment. But if the reporter has replied since, it goes into a new comment, because GitHub tells nobody about an edit, and the earlier comment is shortened to a link. Labels that a maintainer set before the first comment stay.
 7. `finish` records the end. After three failures in a row, `give-up` hands the issue to a maintainer.
 
 What happens next depends on how a triage ended:

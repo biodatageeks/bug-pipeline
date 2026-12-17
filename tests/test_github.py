@@ -119,7 +119,8 @@ def test_closed_pull_request():
         lambda hub, repo: hub.comments(repo, 1),
         lambda hub, repo: hub.open_fix_prs(repo, 1),
         lambda hub, repo: hub.set_labels(repo, 1, {"confirmed"}, set()),
-        lambda hub, repo: hub.upsert_comment(repo, 1, MARKER, BODY),
+        lambda hub, repo: hub.post_comment(repo, 1, MARKER, BODY),
+        lambda hub, repo: hub.edit_comment(repo, 1, MARKER, BODY),
     ],
 )
 @pytest.mark.parametrize("repo", ["nope", "biodatageeks/polars-bio", ""])
@@ -149,87 +150,77 @@ def test_comments_of_every_page():
     ]
 
 
-def upsert(*comments, login=BOT):
+def posting(login=BOT):
     answers = {
-        ("GET", COMMENTS): pages(list(comments[:1]), list(comments[1:])),
-        ("POST", f"{ISSUE}/comments"): comment_json(100, login, BODY),
+        ("POST", f"{ISSUE}/comments"): comment_json(100, BOT, BODY),
+        ("PATCH", f"{FORMATS}/issues/comments/9"): comment_json(9, BOT, BODY),
     }
-    for c in comments:
-        answers["PATCH", f"{FORMATS}/issues/comments/{c['id']}"] = c
-    hub, gh = github(answers, login)
-    hub.upsert_comment("formats", 299, MARKER, BODY)
-    return gh
+    return github(answers, login)
 
 
-def test_first_comment_is_created():
-    gh = upsert(comment_json(1, "alice", "me too"))
+def test_post_comment():
+    hub, gh = posting()
+    url = hub.post_comment("formats", 299, MARKER, BODY)
     assert gh.writes == [("POST", f"{ISSUE}/comments", {"body": BODY})]
+    repo = FORMATS.removeprefix("repos/")
+    assert url == f"https://github.com/{repo}/issues/299#issuecomment-100"
+    assert hub.comment_url("formats", 299, 100) == url
 
 
-def test_second_comment_replaces_the_first():
-    gh = upsert(comment_json(1, "alice", "hi"), comment_json(2, BOT, f"{MARKER}\nold"))
-    assert gh.writes == [("PATCH", f"{FORMATS}/issues/comments/2", {"body": BODY})]
+def test_edit_comment():
+    hub, gh = posting()
+    hub.edit_comment("formats", 9, MARKER, BODY)
+    assert gh.writes == [("PATCH", f"{FORMATS}/issues/comments/9", {"body": BODY})]
 
 
-def test_newest_of_several_is_updated():
-    gh = upsert(
-        comment_json(5, BOT, f"{MARKER}\nolder"),
-        comment_json(9, BOT, f"{MARKER}\nnewest"),
-        comment_json(7, BOT, f"{MARKER}\nmiddle"),
-    )
-    assert [path for _, path, _ in gh.writes] == [f"{FORMATS}/issues/comments/9"]
-
-
-@pytest.mark.parametrize(
-    "login,body",
-    [
-        ("mallory", f"{MARKER}\nfake"),
-        ("bug-pipeline", f"{MARKER}\nfake"),
-        (BOT, f"> {MARKER}\nquoted"),
-        (BOT, "another comment"),
-    ],
-)
-def test_other_comments_are_left_alone(login, body):
-    gh = upsert(comment_json(1, login, body))
-    assert gh.writes == [("POST", f"{ISSUE}/comments", {"body": BODY})]
+def write_both(hub, marker=MARKER, body=BODY):
+    for write in (hub.post_comment, hub.edit_comment):
+        yield lambda write=write: write("formats", 9, marker, body)
 
 
 def test_comment_text_is_never_on_the_command_line():
-    gh = upsert(comment_json(2, BOT, f"{MARKER}\nold"))
+    hub, gh = posting()
+    hub.post_comment("formats", 299, MARKER, BODY)
+    hub.edit_comment("formats", 9, MARKER, BODY)
     assert not any("the verdict" in a for _, _, args, _ in gh.calls for a in args)
 
 
 def test_posting_as_another_account_is_an_error():
-    answers = {
-        ("GET", COMMENTS): pages([]),
-        ("POST", f"{ISSUE}/comments"): comment_json(100, BOT, BODY),
-    }
-    hub, _ = github(answers, login="bug-pipeline")
+    hub, _ = posting(login="bug-pipeline")
     with pytest.raises(WrongLogin, match=r"bug-pipeline\[bot\]"):
-        hub.upsert_comment("formats", 299, MARKER, BODY)
+        hub.post_comment("formats", 299, MARKER, BODY)
 
 
 @pytest.mark.parametrize("login", [None, ""])
 def test_posting_needs_the_login(login):
     hub, gh = github({}, login=login)
-    with pytest.raises(ValueError, match="login"):
-        hub.upsert_comment("formats", 299, MARKER, BODY)
+    for write in write_both(hub):
+        with pytest.raises(ValueError, match="login"):
+            write()
     assert gh.calls == []
 
 
 @pytest.mark.parametrize("marker,body", [(MARKER, "no marker"), ("", "text")])
 def test_a_comment_that_could_not_be_found_again_is_refused(marker, body):
     hub, gh = github({})
-    with pytest.raises(ValueError, match="marker"):
-        hub.upsert_comment("formats", 299, marker, body)
+    for write in write_both(hub, marker, body):
+        with pytest.raises(ValueError, match="marker"):
+            write()
     assert gh.calls == []
 
 
-def test_own_comment():
-    mine = comment_json(2, BOT, f"{MARKER}\nold")
-    answers = {("GET", COMMENTS): pages([comment_json(1, "bob", f"{MARKER}\nfake"), mine])}
-    assert github(answers)[0].own_comment("formats", 299, MARKER).id == 2
-    assert github(answers, login="x")[0].own_comment("formats", 299, MARKER) is None
+@pytest.mark.parametrize(
+    "login, body, own",
+    [
+        (BOT, BODY, True),
+        ("mallory", BODY, False),
+        ("bug-pipeline", BODY, False),
+        (BOT, f"> {MARKER}\nquoted", False),
+        (BOT, "another comment", False),
+    ],
+)
+def test_is_own(login, body, own):
+    assert github({})[0].is_own(Comment(1, login, body), MARKER) is own
 
 
 # --- pull requests that fix the issue ---
@@ -500,7 +491,7 @@ def test_errors_name_the_path_and_exit_code_only():
     }
     hub, _ = github(answers)
     with pytest.raises(GhError) as e:
-        hub.upsert_comment("formats", 299, MARKER, BODY)
+        hub.post_comment("formats", 299, MARKER, BODY)
     assert str(e.value) == f"gh api failed with exit code 4 (HTTP 401): {ISSUE}/comments"
     assert e.value.status == 401
     assert secret not in repr(e.value) and "the verdict" not in repr(e.value)
