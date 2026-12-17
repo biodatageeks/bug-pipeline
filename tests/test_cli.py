@@ -1,0 +1,491 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from bugpipe import cli
+from bugpipe.cli import main
+from bugpipe.comment import MARKER
+from bugpipe.config import load_config
+from bugpipe.verdict import ISSUE_REPOS, ReadResult
+from fake_gh import FakeServer, http_error
+
+NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+URL = "https://github.com/biodatageeks/bug-pipeline/actions/runs/1"
+BOT = FakeServer.LOGIN
+ISSUE = ["--repo", "polars-bio", "--number", "7"]
+POST = ["--run-url", URL, "--login", BOT]
+HOSTILE = "::error::x\nstart=true\n$(touch /tmp/x)"
+
+
+@pytest.fixture(autouse=True)
+def actions(tmp_path, monkeypatch):
+    """The files and variables GitHub Actions provides."""
+    for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        (tmp_path / name).touch()
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("PIPELINE_ENABLED", "true")
+
+
+@pytest.fixture
+def outputs(tmp_path):
+    def read():
+        file = tmp_path / "GITHUB_OUTPUT"
+        text = file.read_text()
+        file.write_text("")
+        return dict(line.split("=", 1) for line in text.splitlines())
+
+    return read
+
+
+def run(server, command, *args, now=NOW):
+    return main([command, *map(str, args)], runner=server, now=now)
+
+
+def entry(status="started", number=7, reporter="alice", at=NOW, **age):
+    return {
+        "repo": "polars-bio",
+        "number": number,
+        "reporter": reporter,
+        "at": (at - timedelta(**age)).isoformat(),
+        "status": status,
+    }
+
+
+def test_the_settings_name_the_same_repos():
+    assert set(load_config(cli.CONFIG_FILE).repos) == set(ISSUE_REPOS)
+
+
+# --- arguments ---
+
+
+@pytest.mark.parametrize("command", ["admit", "fetch", "publish", "finish", "give-up"])
+@pytest.mark.parametrize(
+    "repo,number",
+    [
+        ("nope", "7"),
+        ("biodatageeks/polars-bio", "7"),
+        ("", "7"),
+        ("polars-bio", ""),
+        ("polars-bio", "-7"),
+        ("polars-bio", "+7"),
+        ("polars-bio", "7\n"),
+        ("polars-bio", " 7"),
+        ("polars-bio", "1_0"),
+        ("polars-bio", "٧"),
+        ("polars-bio", "7/comments"),
+        ("polars-bio", "9" * 5000),
+    ],
+)
+def test_bad_repo_or_number_exits_2(command, repo, number, outputs):
+    rest = {
+        "admit": [],
+        "fetch": ["--out", "x"],
+        "publish": ["--read", "x", "--runs", "x", *POST],
+        "finish": ["--result", "done"],
+        "give-up": POST,
+    }[command]
+    server = FakeServer()
+    with pytest.raises(SystemExit) as e:
+        run(server, command, f"--repo={repo}", f"--number={number}", *rest)
+    assert e.value.code == 2
+    assert server.calls == [] and outputs() == {}
+
+
+# --- admit ---
+
+
+def test_admit_starts_and_records(outputs):
+    server = FakeServer()
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "true"}
+    assert server.entries == [entry()]
+
+
+def test_admit_gives_the_reason_on_stdout(capsys):
+    run(FakeServer(state="closed"), "admit", *ISSUE)
+    assert "closed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        lambda: FakeServer(state="closed"),
+        lambda: FakeServer(pull_request={}),
+        lambda: FakeServer(labels=["pipeline:skip"]),
+    ],
+)
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_admit_leaves_some_issues_alone(server, flags, outputs):
+    server = server()
+    assert run(server, "admit", *ISSUE, *flags) == 0
+    assert outputs() == {"start": "false"}
+    assert server.writes == []
+
+
+@pytest.mark.parametrize("value", [None, "", "True", "1", "true "])
+def test_the_stop_switch(value, monkeypatch, outputs):
+    if value is None:
+        monkeypatch.delenv("PIPELINE_ENABLED")
+    else:
+        monkeypatch.setenv("PIPELINE_ENABLED", value)
+    server = FakeServer()
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "false"}
+    assert server.writes == []
+    run(server, "admit", *ISSUE, "--dry-run")
+    assert outputs() == {"start": "true"}
+
+
+def test_over_the_limit_waits_once(outputs):
+    full = [entry(number=n) for n in (1, 2, 3)]
+    server = FakeServer(entries=full)
+    for _ in range(2):
+        assert run(server, "admit", *ISSUE) == 0
+        assert outputs() == {"start": "false"}
+        assert server.entries == [*full, entry("waiting")]
+    assert len(server.writes) == 1
+
+
+def test_a_waiting_issue_starts_the_next_day(outputs):
+    other = entry("waiting", number=8)
+    old = [entry(number=n) for n in (1, 2, 3)]
+    server = FakeServer(entries=[*old, entry("waiting"), other])
+    tomorrow = NOW + timedelta(days=1)
+    run(server, "admit", *ISSUE, now=tomorrow)
+    assert outputs() == {"start": "true"}
+    assert server.entries == [*old, other, entry(at=tomorrow)]
+
+
+def test_a_dry_run_skips_limits_and_state(outputs):
+    server = FakeServer(entries=[entry(number=n) for n in range(1, 20)])
+    run(server, "admit", *ISSUE, "--dry-run")
+    assert outputs() == {"start": "true"}
+    assert not any("bug-pipeline" in path for _, path, *_ in server.calls)
+
+
+def test_admit_tries_again_after_a_conflict(outputs):
+    server = FakeServer(entries=[])
+    server.failures["PUT", "triage.json"] = [http_error(409, "conflict")] * 4
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "true"}
+    assert server.statuses == ["started"]
+
+
+def test_a_retry_counts_what_the_other_run_saved(outputs):
+    server = FakeServer(entries=[entry(number=1), entry(number=2)])
+
+    def answer(method, path, payload, normal=server.answer):
+        if method == "PUT" and server.version == 1:
+            server.state = json.dumps([entry(number=n) for n in (1, 2, 3)])
+            server.version = 2
+        return normal(method, path, payload)
+
+    server.answer = answer
+    run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "false"}
+    assert server.statuses == ["started"] * 3 + ["waiting"]
+
+
+def test_admit_gives_up_after_five_conflicts(outputs, capsys):
+    server = FakeServer(entries=[])
+    server.failures["PUT", "triage.json"] = [http_error(409, "conflict")] * 99
+    assert run(server, "admit", *ISSUE) == 1
+    assert len(server.writes) == 5
+    assert outputs() == {}
+    assert "another run" in capsys.readouterr().err
+
+
+def test_a_damaged_state_stops_admit(outputs):
+    server = FakeServer(entries={})
+    assert run(server, "admit", *ISSUE) == 1
+    assert outputs() == {} and server.writes == []
+
+
+# --- fetch ---
+
+
+def fetch(server, tmp_path):
+    out = tmp_path / "issue.json"
+    assert run(server, "fetch", *ISSUE, "--out", out) == 0
+    text = out.read_text(encoding="utf-8")
+    assert len(text) <= 200_000
+    return json.loads(text)
+
+
+def test_fetch(tmp_path, capsys, outputs):
+    server = FakeServer(labels=["bug"], title=HOSTILE, body=HOSTILE)
+    server.comment("bob", HOSTILE)
+    server.comment(BOT, f"{MARKER}\n\nthe earlier verdict")
+    server.comment("alice", f"> {MARKER}\n\nzażółć")
+    assert fetch(server, tmp_path) == {
+        "repo": "polars-bio",
+        "number": 7,
+        "author": "alice",
+        "title": HOSTILE,
+        "labels": ["bug"],
+        "note": None,
+        "body": HOSTILE,
+        "comments": [
+            {"author": "bob", "body": HOSTILE},
+            {"author": "alice", "body": f"> {MARKER}\n\nzażółć"},
+        ],
+    }
+    printed = capsys.readouterr()
+    assert "error" not in printed.out + printed.err
+    assert outputs() == {} and server.writes == []
+
+
+def test_fetch_drops_the_oldest_comments_first(tmp_path):
+    server = FakeServer()
+    for i in range(10):
+        server.comment("bob", f"{i}" + "x" * 50_000)
+    data = fetch(server, tmp_path)
+    assert "cut" in data["note"] and data["body"] == "the report"
+    assert [c["body"][0] for c in data["comments"]] == ["6", "7", "8", "9"]
+    assert len(data["comments"][-1]["body"]) == 50_001
+    assert 190_000 < sum(len(c["body"]) for c in data["comments"])
+
+
+@pytest.mark.parametrize("char", ["\x01", '"', "\n", "x", "\U0001f600"])
+def test_fetch_limit_holds_for_escaped_text(char, tmp_path):
+    server = FakeServer(body=char * 300_000)
+    server.comment("alice", char * 300_000)
+    data = fetch(server, tmp_path)
+    assert "cut" in data["note"]
+    assert data["body"] and data["comments"][0]["body"]
+
+
+def test_fetch_survives_broken_unicode(tmp_path):
+    assert fetch(FakeServer(body="a\ud800b"), tmp_path)["body"] == "a?b"
+
+
+# --- check-read ---
+
+
+def answer(**change):
+    base = dict(kind="bug", script="print(1)\r\n", repeat=3, missing=[], crate=None)
+    return json.dumps(base | change)
+
+
+def check_read(tmp_path, raw, repo="polars-bio"):
+    (tmp_path / "answer.json").write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+    out = tmp_path / "read"
+    args = ["--repo", repo, "--answer", tmp_path / "answer.json", "--out", out]
+    return run(FakeServer(), "check-read", *args), out
+
+
+def test_check_read_python(tmp_path, outputs):
+    code, out = check_read(tmp_path, answer())
+    assert code == 0
+    assert outputs() == {"run": "true", "repeat": "3", "crate": ""}
+    assert sorted(p.name for p in out.iterdir()) == ["read.json", "script.py"]
+    assert (out / "script.py").read_bytes() == b"print(1)\r\n"
+    assert json.loads((out / "read.json").read_text()) == json.loads(answer())
+
+
+def test_check_read_rust(tmp_path, outputs):
+    _, out = check_read(tmp_path, answer(crate="bio-format-bed"), repo="formats")
+    assert outputs() == {"run": "true", "repeat": "3", "crate": "bio-format-bed"}
+    assert sorted(p.name for p in out.iterdir()) == ["read.json", "script.rs"]
+
+
+@pytest.mark.parametrize("change", [dict(kind="not_a_bug"), dict(kind="too_thin", missing=["x"])])
+def test_check_read_without_a_run(change, tmp_path, outputs):
+    code, out = check_read(tmp_path, answer(**change))
+    assert code == 0
+    assert outputs()["run"] == "false"
+    assert [p.name for p in out.iterdir()] == ["read.json"]
+
+
+@pytest.mark.parametrize("raw", [answer(crate="x"), answer(repeat=51), HOSTILE, b"\xff"])
+def test_check_read_refuses_an_invalid_answer(raw, tmp_path, outputs, capsys):
+    code, out = check_read(tmp_path, raw)
+    assert code == 1 and outputs() == {} and not out.exists()
+    printed = capsys.readouterr()
+    assert printed.out == "" and len(printed.err.splitlines()) == 1
+    assert "::error::" not in printed.err and "Traceback" not in printed.err
+
+
+def test_an_output_can_never_add_another_one(tmp_path, outputs, monkeypatch):
+    bad = ReadResult("bug", "x", 1, (), "bio-format-x\nrun=true")
+    monkeypatch.setattr(cli, "parse_read", lambda raw, repo: bad)
+    with pytest.raises(ValueError):
+        check_read(tmp_path, answer())
+    assert outputs() == {}
+
+
+# --- publish ---
+
+
+JUDGE = dict(outcome="reproduced", size="S", repos=["formats"], cause="x", missing=[], duplicate_of=None)
+
+
+@pytest.fixture
+def files(tmp_path):
+    """Write the files of the earlier jobs and give the arguments for them."""
+
+    def write(read=None, judge=JUDGE, **runs):
+        (tmp_path / "read.json").write_text(read or answer())
+        args = ["--read", tmp_path / "read.json", "--runs", tmp_path / "runs", *POST]
+        if judge:
+            (tmp_path / "judge.json").write_text(json.dumps(judge))
+            args += ["--judge", tmp_path / "judge.json"]
+        for target, (status, output) in runs.items():
+            folder = tmp_path / "runs" / target
+            folder.mkdir(parents=True)
+            (folder / "status").write_bytes(status)
+            (folder / "output.txt").write_bytes(output)
+        return args
+
+    return write
+
+
+PRESENT = dict(release=(b"present\n", b"boom"), master=(b"present\n", b"bad \xff byte"))
+
+
+def test_publish(files, capsys):
+    server = FakeServer(labels=["bug", "needs-info"])
+    assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
+    assert server.labels == {"bug", "confirmed", "size:S", "repo:formats"}
+    [comment] = server.comments
+    assert comment["body"].startswith(MARKER) and "bad � byte" in comment["body"]
+    assert "| master with the newest upstream code | not available |" in comment["body"]
+    assert "boom" not in capsys.readouterr().out
+
+
+def test_publishing_twice_keeps_one_comment(files):
+    server = FakeServer(fix_prs=[12])
+    server.failures["POST", "/labels"] = [http_error(502, "Bad Gateway")]
+    args = files(**PRESENT)
+    assert run(server, "publish", *ISSUE, *args) == 1
+    assert server.labels == set() and len(server.comments) == 1
+    assert run(server, "publish", *ISSUE, *args) == 0
+    assert server.labels == {"confirmed", "repo:formats"}
+    [comment] = server.comments
+    assert "fix open: #12." in comment["body"]
+
+
+def test_unknown_status_counts_as_unavailable(files, capsys):
+    args = files(master=(b"present; rm -rf /", b""), release=(b"\xff", b""))
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *args) == 1  # reproduced needs master present
+    assert server.calls == []
+    assert "master" in capsys.readouterr().err
+
+
+def test_publish_without_a_run(files):
+    server = FakeServer()
+    read = answer(kind="too_thin", script="", missing=["the input file"])
+    assert run(server, "publish", *ISSUE, *files(read, judge=None)) == 0
+    assert server.labels == {"needs-info"}
+    body = server.comments[0]["body"]
+    assert "the input file" in body and "Version tested" not in body
+
+
+def test_publish_needs_the_judge_for_a_script(files, capsys):
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *files(judge=None)) == 1
+    assert server.calls == []
+    assert "judge" in capsys.readouterr().err
+
+
+def test_publish_dry_run(files, tmp_path, capsys, monkeypatch):
+    server = FakeServer()
+    args = [*ISSUE, *files(**PRESENT), "--dry-run"]
+    run(server, "publish", *args)
+    summary = (tmp_path / "GITHUB_STEP_SUMMARY").read_bytes().decode()
+    assert summary.startswith("Labels to add: confirmed, repo:formats, size:S.")
+    assert MARKER in summary and MARKER not in capsys.readouterr().out
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY")
+    run(server, "publish", *args)
+    assert capsys.readouterr().out == summary
+    assert server.writes == []
+
+
+def test_publish_on_a_closed_issue(files, capsys):
+    server = FakeServer(state="closed")
+    assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
+    assert server.writes == []
+    assert "no comment" in capsys.readouterr().out.lower()
+
+
+# --- finish ---
+
+
+def finish(server, result):
+    return run(server, "finish", *ISSUE, "--result", result)
+
+
+def test_finish_done_marks_the_newest(outputs):
+    before = [entry(hours=1), entry(hours=3), entry(number=8)]
+    server = FakeServer(entries=before)
+    assert finish(server, "done") == 0
+    assert outputs() == {"give_up": "false"}
+    assert server.entries == [entry("done", hours=1), *before[1:]]
+
+
+def test_finish_failed_waits_for_another_try(outputs):
+    before = [entry(hours=1), entry(number=8)]
+    server = FakeServer(entries=before)
+    for _ in range(2):  # running it again changes nothing
+        assert finish(server, "failed") == 0
+        assert outputs() == {"give_up": "false"}
+        assert server.entries == [*before, entry("waiting")]
+
+
+def test_the_third_failure_in_a_row_gives_up(outputs):
+    server = FakeServer(entries=[entry(hours=h) for h in (3, 2, 1)])
+    assert finish(server, "failed") == 0
+    assert outputs() == {"give_up": "true"}
+    assert server.statuses == ["started"] * 3
+
+
+def test_a_success_in_between_starts_the_count_again(outputs):
+    server = FakeServer(entries=[entry(hours=4), entry(hours=3), entry("done", hours=2), entry(hours=1)])
+    finish(server, "failed")
+    assert outputs() == {"give_up": "false"}
+    assert server.statuses[-1] == "waiting"
+
+
+def test_admit_and_finish_until_giving_up(outputs):
+    server = FakeServer()
+    seen = []
+    for day in range(3):
+        now = NOW + timedelta(days=day)
+        run(server, "admit", *ISSUE, now=now)
+        run(server, "finish", *ISSUE, "--result", "failed", now=now)
+        seen.append(outputs())
+    assert seen == [{"start": "true", "give_up": g} for g in ("false", "false", "true")]
+    assert server.statuses == ["started"] * 3
+
+
+@pytest.mark.parametrize("result", ["done", "failed"])
+def test_finish_without_a_started_entry(result, outputs, capsys):
+    server = FakeServer(entries=[entry(number=8), entry("done")])
+    assert finish(server, result) == 1
+    assert outputs() == {} and server.writes == []
+    assert "started" in capsys.readouterr().err
+
+
+def test_finish_tries_again_after_a_conflict():
+    server = FakeServer(entries=[entry()])
+    server.failures["PUT", "triage.json"] = [http_error(409, "conflict")]
+    assert finish(server, "done") == 0
+    assert server.statuses == ["done"]
+
+
+# --- give-up ---
+
+
+def test_give_up():
+    server = FakeServer(labels=["bug", "confirmed"])
+    assert run(server, "give-up", *ISSUE, *POST) == 0
+    assert server.labels == {"bug", "needs-human"}
+    assert server.comments[0]["body"].startswith(MARKER)
+
+
+def test_give_up_leaves_a_skipped_issue_alone():
+    server = FakeServer(labels=["pipeline:skip"])
+    assert run(server, "give-up", *ISSUE, *POST) == 0
+    assert server.writes == []

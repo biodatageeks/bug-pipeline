@@ -1,0 +1,342 @@
+"""The commands that the workflows run, one per step.
+
+In GitHub Actions, text from an issue, an AI answer or a reproduction is never
+printed and never written to $GITHUB_OUTPUT, because some lines have a meaning there.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import get_args
+
+from bugpipe.comment import MARKER
+from bugpipe.config import load_config
+from bugpipe.github import Comment, GhError, GitHub, Issue, Runner, run_gh
+from bugpipe.limits import Entry, may_start
+from bugpipe.publish import give_up, publish, skip_reason
+from bugpipe.state import State, StateConflict, StateError
+from bugpipe.verdict import (
+    ISSUE_REPOS,
+    InvalidAnswer,
+    ReadResult,
+    Run,
+    Status,
+    Target,
+    Verdict,
+    parse_judge,
+    parse_read,
+    verdict_without_run,
+)
+
+CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
+
+SAVE_ATTEMPTS = 5
+FAILURES_TO_GIVE_UP = 3
+
+# Characters in the file that `fetch` writes, and in the issue text within it.
+FETCH_LIMIT = 200_000
+FETCH_BODY_LIMIT = 100_000
+CUT_NOTE = "The report is very long. Some text was cut, and the oldest comments may be missing."
+
+
+class CommandError(Exception):
+    """The command cannot do its work. The message is safe to print."""
+
+
+def main(
+    argv: list[str] | None = None, runner: Runner = run_gh, now: datetime | None = None
+) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        args.command(args, runner, now or datetime.now(UTC))
+    except (InvalidAnswer, CommandError, GhError, StateError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="bugpipe", allow_abbrev=False)
+    commands = parser.add_subparsers(required=True)
+
+    def add(name: str, command: Callable, number: bool = True) -> argparse.ArgumentParser:
+        p = commands.add_parser(name, help=command.__doc__, allow_abbrev=False)
+        p.set_defaults(command=command)
+        p.add_argument("--repo", choices=ISSUE_REPOS, required=True)
+        if number:
+            p.add_argument("--number", type=_issue_number, required=True)
+        return p
+
+    p = add("admit", _admit)
+    p.add_argument("--dry-run", action="store_true")
+
+    p = add("fetch", _fetch)
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("check-read", _check_read, number=False)
+    p.add_argument("--answer", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("publish", _publish)
+    p.add_argument("--read", type=Path, required=True)
+    p.add_argument("--judge", type=Path)
+    p.add_argument("--runs", type=Path, required=True)
+    p.add_argument("--run-url", required=True)
+    p.add_argument("--login", required=True)
+    p.add_argument("--dry-run", action="store_true")
+
+    p = add("finish", _finish)
+    p.add_argument("--result", choices=("done", "failed"), required=True)
+
+    p = add("give-up", _give_up)
+    p.add_argument("--run-url", required=True)
+    p.add_argument("--login", required=True)
+    return parser
+
+
+def _issue_number(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,10}", text):
+        raise argparse.ArgumentTypeError("not an issue number")
+    return int(text)
+
+
+def _output(**values: str) -> None:
+    """Write step outputs. Without GitHub Actions they go to stdout."""
+    for value in values.values():
+        # A newline would add an output that the caller did not mean.
+        if not re.fullmatch(r"[a-z0-9-]{0,60}", value):
+            raise ValueError("an output value has an unexpected shape")
+    lines = "".join(f"{name}={value}\n" for name, value in values.items())
+    _append("GITHUB_OUTPUT", lines)
+
+
+def _append(variable: str, text: str) -> None:
+    """Append to the file that the variable names, or print when it is not set."""
+    file = os.environ.get(variable)
+    if file:
+        with open(file, "a", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        print(text, end="")
+
+
+def _true_or_false(value: bool) -> str:
+    return "true" if value else "false"
+
+
+# --- the record of runs ---
+
+
+def _update(state: State, now: datetime, change: Callable[[list[Entry]], list[Entry]]) -> None:
+    """Apply `change` to the saved entries, again on the new ones if another run saved first."""
+    for _ in range(SAVE_ATTEMPTS):
+        before = state.load_entries()
+        after = change(before)
+        if after == before:
+            return
+        try:
+            state.save_entries(after, now)
+            return
+        except StateConflict:
+            continue
+    raise CommandError("the state was changed by another run on every attempt to save it")
+
+
+def _admit(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """decide whether a triage may start, and record it"""
+    start, reason = _decide(args, runner, now)
+    _output(start=_true_or_false(start))
+    print(f"{'Started' if start else 'Not started'}: {reason}.")
+
+
+def _decide(args: argparse.Namespace, runner: Runner, now: datetime) -> tuple[bool, str]:
+    if not args.dry_run and os.environ.get("PIPELINE_ENABLED") != "true":
+        return False, "the pipeline is switched off"
+    config = load_config(CONFIG_FILE)
+    issue = GitHub(config, runner=runner).issue(args.repo, args.number)
+    reason = skip_reason(issue)
+    if reason:
+        return False, reason
+    if args.dry_run:
+        return True, "this is a dry run"
+
+    start = False
+
+    def change(entries: list[Entry]) -> list[Entry]:
+        nonlocal start
+        start = may_start(entries, issue.author, now, config)
+        waiting = [e for e in entries if _is_of(e, args) and e.status == "waiting"]
+        if start:
+            started = Entry(args.repo, args.number, issue.author, now, "started")
+            return [e for e in entries if e not in waiting] + [started]
+        if waiting:
+            return entries
+        return [*entries, Entry(args.repo, args.number, issue.author, now, "waiting")]
+
+    _update(State(runner=runner), now, change)
+    return start, "within the limits" if start else "over the limit of the day, so it waits"
+
+
+def _finish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """record how a triage that was started has ended"""
+    giving_up = False
+
+    def change(entries: list[Entry]) -> list[Entry]:
+        nonlocal giving_up
+        runs = sorted((e for e in entries if _is_of(e, args)), key=lambda e: e.at)
+        started = [e for e in runs if e.status == "started"]
+        if not started:
+            raise CommandError("the issue has no started entry")
+        newest = started[-1]
+        if args.result == "done":
+            return [replace(e, status="done") if e is newest else e for e in entries]
+        # A failed run stays "started", so the failures in a row are the
+        # started entries after the last one that is done.
+        failures = 0
+        for e in runs:
+            if e.status != "waiting":
+                failures = failures + 1 if e.status == "started" else 0
+        giving_up = failures >= FAILURES_TO_GIVE_UP
+        if giving_up or any(e.status == "waiting" for e in runs):
+            return entries
+        return [*entries, Entry(args.repo, args.number, newest.reporter, now, "waiting")]
+
+    _update(State(runner=runner), now, change)
+    _output(give_up=_true_or_false(giving_up))
+
+
+def _is_of(entry: Entry, args: argparse.Namespace) -> bool:
+    return (entry.repo, entry.number) == (args.repo, args.number)
+
+
+# --- Claude's input and answer ---
+
+
+def _fetch(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """write the issue and its comments to a JSON file"""
+    hub = GitHub(load_config(CONFIG_FILE), runner=runner)
+    issue = hub.issue(args.repo, args.number)
+    comments = [c for c in hub.comments(args.repo, args.number) if not c.body.startswith(MARKER)]
+    args.out.write_text(_report(args.repo, issue, comments), encoding="utf-8")
+
+
+def _report(repo: str, issue: Issue, comments: list[Comment]) -> str:
+    body = _cut(issue.body, FETCH_BODY_LIMIT)
+    data = {
+        "repo": repo,
+        "number": issue.number,
+        "author": issue.author,
+        "title": issue.title,
+        "labels": sorted(issue.labels),
+        "note": CUT_NOTE,
+        "body": body,
+        "comments": [],
+    }
+    left = FETCH_LIMIT - len(_json(data))
+    cut = body != issue.body
+    # The newest comments matter most: they answer the questions of a triage.
+    for c in reversed(comments):
+        left -= len(_json({"author": c.author, "body": ""})) + len(", ")
+        text = _cut(c.body, left)
+        if text or not c.body and left >= 0:
+            data["comments"].insert(0, {"author": c.author, "body": text})
+        if text != c.body or left < 0:
+            cut = True
+            break
+        left -= _json_length(text)
+    if not cut:
+        data["note"] = None
+    return _json(data)
+
+
+def _json(value: object) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    return text.encode("utf-8", "replace").decode()  # a lone surrogate cannot be written
+
+
+def _json_length(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def _cut(text: str, limit: int) -> str:
+    """The start of the text that takes at most `limit` characters in JSON."""
+    if _json_length(text) <= limit:
+        return text
+    used = 0
+    for i, char in enumerate(text):
+        used += _json_length(char)
+        if used > limit:
+            return text[:i]
+    return text
+
+
+def _read_answer(file: Path) -> str:
+    try:
+        return file.read_bytes().decode()
+    except UnicodeDecodeError:
+        raise InvalidAnswer("answer is not valid UTF-8") from None
+
+
+def _check_read(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """check Claude's reading of the issue and write the script for the next job"""
+    read = parse_read(_read_answer(args.answer), args.repo)
+    has_script = read.kind == "bug"
+    _output(
+        run=_true_or_false(has_script),
+        repeat=str(read.repeat),
+        crate=read.crate or "",
+    )
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "read.json").write_text(json.dumps(asdict(read)), encoding="utf-8")
+    if has_script:
+        name = "script.py" if args.repo == "polars-bio" else "script.rs"
+        (args.out / name).write_bytes(read.script.encode())
+
+
+# --- the result ---
+
+
+def _read_run(folder: Path, target: Target) -> Run:
+    def text(name: str) -> str:
+        file = folder / target / name
+        return file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
+
+    status = text("status").strip()
+    if status not in get_args(Status):
+        status = "unavailable"
+    return Run(target, status, text("output.txt"))
+
+
+def _judged(args: argparse.Namespace, read: ReadResult) -> tuple[Verdict, list[Run]]:
+    if args.judge:
+        runs = [_read_run(args.runs, target) for target in get_args(Target)]
+        return parse_judge(_read_answer(args.judge), runs, args.repo), runs
+    verdict = verdict_without_run(read)
+    if verdict is None:
+        raise CommandError("a report with a script needs a judge answer")
+    return verdict, []
+
+
+def _publish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """write the verdict to the issue"""
+    read = parse_read(_read_answer(args.read), args.repo)
+    verdict, runs = _judged(args, read)
+    hub = GitHub(load_config(CONFIG_FILE), args.login, runner)
+    text = publish(hub, args.repo, args.number, verdict, runs, read, args.run_url, args.dry_run)
+    if args.dry_run:
+        _append("GITHUB_STEP_SUMMARY", text or "Nothing would be written to this issue.\n")
+    else:
+        print("Comment written." if text else "No comment written.")
+
+
+def _give_up(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+    """tell the reporter that a maintainer takes over"""
+    hub = GitHub(load_config(CONFIG_FILE), args.login, runner)
+    written = give_up(hub, args.repo, args.number, args.run_url)
+    print("Comment written." if written else "No comment written.")

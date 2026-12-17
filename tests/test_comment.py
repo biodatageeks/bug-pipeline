@@ -465,3 +465,27 @@ def test_the_script_limit_counts_the_language_tag(repo):
     body = render(verdict(), [], ReadResult("bug", script, 1, (), None), URL, repo)
     block = body[body.index("```") : body.rindex("```") + 3]
     assert len(block) <= 8_040
+
+
+# --- a fix that is already open ---
+
+
+def test_open_fixes_are_linked_in_one_sentence():
+    body = render(verdict(), RUNS, READ, URL, PB, fix_prs=[12, 34])
+    assert "\n\nSomeone already has a fix open: #12, #34.\n\n" in body
+    assert "fix open" not in render(verdict(), RUNS, READ, URL, PB)
+
+
+def test_at_most_five_open_fixes_are_shown():
+    body = render(verdict(), RUNS, READ, URL, PB, fix_prs=list(range(101, 109)))
+    assert "#101, #102, #103, #104, #105 and 3 more." in body
+    assert "#106" not in body
+
+
+def test_worst_case_with_open_fixes_stays_under_the_limit():
+    v = verdict(cause="&" * 1_500, missing=tuple("&" * 300 for _ in range(10)), repos=(PB, FMT, FUN))
+    runs = [Run(t, "unavailable", "a" * 20_000) for t in ("release", "master", "upstream")]
+    many = list(range(10**9, 10**9 + 10_000))
+    for script in ("a" * 20_000, "``a" * 6_000):
+        body = render(v, runs, ReadResult("bug", script, 50, (), None), URL, PB, fix_prs=many)
+        assert len(body) < 20_000

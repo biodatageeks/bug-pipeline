@@ -65,6 +65,7 @@ class GhError(Exception):
 @dataclass(frozen=True)
 class Issue:
     number: int
+    title: str
     author: str
     body: str
     labels: frozenset[str]
@@ -114,7 +115,7 @@ class GitHub:
     """Issues and pull requests of the repositories in the settings.
 
     `login` is the account that posts comments, for a GitHub App
-    "<app-slug>[bot]". Only `upsert_comment` needs it.
+    "<app-slug>[bot]". Only `own_comment` and `upsert_comment` need it.
     """
 
     def __init__(self, config: Config, login: str | None = None, runner: Runner = run_gh) -> None:
@@ -132,6 +133,7 @@ class GitHub:
         data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/issues/{n:d}")
         return Issue(
             number=data["number"],
+            title=data["title"],
             author=_login(data["user"]),
             body=data["body"] or "",
             labels=frozenset(label["name"] for label in data["labels"]),
@@ -186,23 +188,28 @@ class GitHub:
                 if e.status != 404 or label in self.issue(repo, n).labels:
                     raise
 
-    def upsert_comment(self, repo: str, n: int, marker: str, body: str) -> None:
-        """Replace the comment this account posted earlier, or post the first one.
+    def own_comment(self, repo: str, n: int, marker: str) -> Comment | None:
+        """The newest comment this account posted earlier that starts with the marker.
 
         Anyone can write a comment with the marker, so the author must match too.
         """
-        if self._login is None:
-            raise ValueError("posting a comment needs the login of the posting account")
-        if not marker or not body.startswith(marker):
-            raise ValueError("the comment must start with the marker")
-        base = f"repos/{self._full_name(repo)}/issues"
+        if not self._login:
+            raise ValueError("finding the earlier comment needs the login of the posting account")
         earlier = [
-            c.id
+            c
             for c in self.comments(repo, n)
             if c.author == self._login and c.body.startswith(marker)
         ]
+        # Ids grow over time, so the highest one is the newest comment.
+        return max(earlier, key=lambda c: c.id, default=None)
+
+    def upsert_comment(self, repo: str, n: int, marker: str, body: str) -> None:
+        """Replace the comment this account posted earlier, or post the first one."""
+        if not marker or not body.startswith(marker):
+            raise ValueError("the comment must start with the marker")
+        base = f"repos/{self._full_name(repo)}/issues"
+        earlier = self.own_comment(repo, n, marker)
         if earlier:
-            # Ids grow over time, so the highest one is the newest comment.
-            api(self._runner, "PATCH", f"{base}/comments/{max(earlier)}", {"body": body})
+            api(self._runner, "PATCH", f"{base}/comments/{earlier.id}", {"body": body})
         else:
             api(self._runner, "POST", f"{base}/{n:d}/comments", {"body": body})

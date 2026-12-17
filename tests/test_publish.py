@@ -1,0 +1,172 @@
+from dataclasses import replace
+
+import pytest
+
+from bugpipe.comment import MARKER
+from bugpipe.github import Comment, GhError, Issue
+from bugpipe.publish import give_up, publish
+from bugpipe.verdict import ReadResult, Run, Verdict
+
+URL = "https://github.com/biodatageeks/bug-pipeline/actions/runs/1"
+VERDICT = Verdict("reproduced", "S", ("formats",), "an off-by-one", (), None)
+NOT_A_BUG = Verdict("not_a_bug", None, (), "", (), None)
+RUNS = [Run("release", "present", "boom"), Run("master", "present", "boom")]
+READ = ReadResult("bug", "fn main() {}", 1, (), "bio-format-bed")
+ALL_LABELS = {
+    "confirmed", "needs-info", "fixed-on-master", "needs-human",
+    "size:S", "size:M", "size:L", "size:XL",
+    "repo:polars-bio", "repo:formats", "repo:functions",
+}  # fmt: skip
+
+
+def issue(**change):
+    base = Issue(299, "Crash", "alice", "it crashes", frozenset({"bug"}), True, False)
+    return replace(base, **change)
+
+
+class FakeGitHub:
+    def __init__(self, issue, comments=(), fix_prs=()):
+        self._issue = issue
+        self._comments = list(comments)
+        self.fix_prs = list(fix_prs)
+        self.writes = []
+        self.added, self.removed = set(), set()
+        self.labels_fail = False
+
+    def issue(self, repo, n):
+        return self._issue
+
+    def open_fix_prs(self, repo, n):
+        return self.fix_prs
+
+    def own_comment(self, repo, n, marker):
+        return next((c for c in self._comments if c.body.startswith(marker)), None)
+
+    def set_labels(self, repo, n, add, remove):
+        if self.labels_fail:
+            raise GhError(1, "labels")
+        self.writes.append(("labels", set(add), set(remove)))
+        self.added |= set(add)
+        self.removed |= set(remove)
+        self._issue = replace(self._issue, labels=(self._issue.labels | set(add)) - set(remove))
+
+    def upsert_comment(self, repo, n, marker, body):
+        self.writes.append(("comment", body))
+        self._comments = [c for c in self._comments if not c.body.startswith(marker)]
+        self._comments.append(Comment(1, "bot", body))
+
+    def comment_count(self, marker):
+        return sum(c.body.startswith(marker) for c in self._comments)
+
+    @property
+    def labels(self):
+        return self._issue.labels
+
+
+OLD = Comment(1, "bot", f"{MARKER}\n\nan older verdict")
+
+
+@pytest.mark.parametrize("change", [dict(is_open=False), dict(labels=frozenset({"pipeline:skip"})), dict(is_pull_request=True)])
+def test_nothing_is_posted_when_the_issue_changed(change):
+    for dry_run in (False, True):
+        gh = FakeGitHub(issue=issue(**change))
+        assert publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=dry_run) == ""
+        give_up(gh, "formats", 299, URL)
+        assert gh.writes == []
+
+
+def test_second_verdict_replaces_the_first():
+    gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "needs-info"})), comments=[OLD])
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)   # confirmed, size:S, repo:formats
+    assert gh.removed == {"needs-info"} and "bug" not in gh.removed
+    assert gh.comment_count(MARKER) == 1
+    assert gh.labels == {"bug", "confirmed", "size:S", "repo:formats"}
+
+
+def test_dry_run_writes_nothing():
+    gh = FakeGitHub(issue=issue())
+    assert MARKER in publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=True)
+    assert gh.writes == []
+
+
+def test_dry_run_lists_the_labels_first():
+    gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "confirmed", "size:M", "needs-info"})))
+    text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=True)
+    first, rest = text.split("\n\n", 1)
+    assert first == "Labels to add: repo:formats, size:S. Labels to remove: needs-info, size:M."
+    assert rest == publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+
+
+def test_every_other_triage_label_is_removed():
+    gh = FakeGitHub(issue=issue(labels=frozenset(ALL_LABELS | {"bug", "size:XS"})))
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert gh.labels == {"bug", "size:XS", "confirmed", "size:S", "repo:formats"}
+
+
+def test_comment_comes_before_labels():
+    gh = FakeGitHub(issue=issue())
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert [kind for kind, *_ in gh.writes] == ["comment", "labels"]
+
+
+def test_a_second_run_finishes_a_half_finished_one():
+    labels = frozenset({"bug", "needs-info"})
+    broken, smooth = FakeGitHub(issue=issue(labels=labels)), FakeGitHub(issue=issue(labels=labels))
+    broken.labels_fail = True
+    with pytest.raises(GhError):
+        publish(broken, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    broken.labels_fail = False
+    for gh in (broken, smooth):
+        publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert broken.labels == smooth.labels
+    assert broken._comments == smooth._comments
+
+
+# --- open fixes ---
+
+
+def test_an_open_fix_means_no_size():
+    gh = FakeGitHub(issue=issue(labels=frozenset({"size:M"})), fix_prs=[301])
+    text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert gh.labels == {"confirmed", "repo:formats"}
+    assert "#301" in text
+
+
+def test_open_fixes_do_not_matter_for_other_outcomes():
+    gh = FakeGitHub(issue=issue(), fix_prs=[301])
+    verdict = replace(VERDICT, outcome="fixed_upstream", repos=("functions",))
+    text = publish(gh, "functions", 299, verdict, RUNS, READ, URL, dry_run=False)
+    assert gh.labels == {"bug", "confirmed", "size:S", "repo:functions"}
+    assert "#301" not in text
+
+
+# --- not a bug ---
+
+
+def test_not_a_bug_posts_nothing():
+    gh = FakeGitHub(issue=issue())
+    assert publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=False) == ""
+    assert gh.comment_count(MARKER) == 0 and gh.labels == {"bug"}
+    text = publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=True)
+    assert text == "Labels to add: none. Labels to remove: none.\n\nNo comment would be posted."
+
+
+def test_not_a_bug_corrects_an_earlier_triage():
+    gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "needs-info"})), comments=[OLD])
+    text = publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=False)
+    assert gh.labels == {"bug"}
+    assert gh._comments == [Comment(1, "bot", text)]
+    assert "does not look like a bug" in text
+
+
+# --- giving up ---
+
+
+def test_give_up():
+    gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "needs-info"})), comments=[OLD])
+    give_up(gh, "formats", 299, URL)
+    assert [kind for kind, *_ in gh.writes] == ["comment", "labels"]
+    assert gh.labels == {"bug", "needs-human"}
+    [comment] = gh._comments
+    assert comment.body.startswith(MARKER) and URL in comment.body
+    assert "did not work" in comment.body and "maintainer" in comment.body

@@ -25,6 +25,7 @@ def github(answers, login=BOT):
 def issue_json(**change):
     data = {
         "number": 299,
+        "title": "Crash",
         "state": "open",
         "user": {"login": "alice", "type": "User"},
         "body": "it crashes",
@@ -44,6 +45,7 @@ def test_issue():
     hub, gh = github({("GET", ISSUE): issue_json()})
     assert hub.issue("formats", 299) == Issue(
         number=299,
+        title="Crash",
         author="alice",
         body="it crashes",
         labels=frozenset({"bug", "needs-info"}),
@@ -157,8 +159,9 @@ def test_comment_text_is_never_on_the_command_line():
     assert not any("the verdict" in a for _, _, args, _ in gh.calls for a in args)
 
 
-def test_posting_needs_the_login():
-    hub, gh = github({}, login=None)
+@pytest.mark.parametrize("login", [None, ""])
+def test_posting_needs_the_login(login):
+    hub, gh = github({}, login=login)
     with pytest.raises(ValueError, match="login"):
         hub.upsert_comment("formats", 299, MARKER, BODY)
     assert gh.calls == []
@@ -170,6 +173,13 @@ def test_a_comment_that_could_not_be_found_again_is_refused(marker, body):
     with pytest.raises(ValueError, match="marker"):
         hub.upsert_comment("formats", 299, marker, body)
     assert gh.calls == []
+
+
+def test_own_comment():
+    mine = comment_json(2, BOT, f"{MARKER}\nold")
+    answers = {("GET", COMMENTS): pages([comment_json(1, "bob", f"{MARKER}\nfake"), mine])}
+    assert github(answers)[0].own_comment("formats", 299, MARKER).id == 2
+    assert github(answers, login="x")[0].own_comment("formats", 299, MARKER) is None
 
 
 # --- pull requests that fix the issue ---

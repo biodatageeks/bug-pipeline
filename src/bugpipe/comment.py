@@ -10,6 +10,7 @@ limit is 65,536) for anything the parsers in verdict.py can produce.
 
 import re
 import unicodedata
+from collections.abc import Sequence
 
 from bugpipe.verdict import ISSUE_REPOS, IssueRepo, ReadResult, Run, Verdict
 
@@ -25,6 +26,7 @@ OUTPUT_LIMIT = 2_000
 OUTPUT_BLOCK = 2_040
 CAUSE_BUDGET = 1_600
 MISSING_BUDGET = 2_400
+FIX_PRS_SHOWN = 5
 
 _TARGETS = {
     "release": "latest release",
@@ -229,6 +231,12 @@ def _missing(items: tuple[str, ...], run_url: str) -> str:
     return out
 
 
+def _open_fixes(numbers: Sequence[int]) -> str:
+    links = ", ".join(f"#{n:d}" for n in numbers[:FIX_PRS_SHOWN])
+    more = len(numbers) - FIX_PRS_SHOWN
+    return f"Someone already has a fix open: {links}{f' and {more} more' if more > 0 else ''}."
+
+
 def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str:
     parts: list[str] = []
     if script.strip():
@@ -265,11 +273,19 @@ def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str
 
 
 def render(
-    v: Verdict, runs: list[Run], read: ReadResult, run_url: str, issue_repo: IssueRepo
+    v: Verdict,
+    runs: list[Run],
+    read: ReadResult,
+    run_url: str,
+    issue_repo: IssueRepo,
+    fix_prs: Sequence[int] = (),
 ) -> str:
+    """The comment text. `fix_prs` are open pull requests in the repo of the issue."""
     if issue_repo not in ISSUE_REPOS:
         raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
     sections = [MARKER, _opening(v, issue_repo)]
+    if fix_prs:
+        sections.append(_open_fixes(fix_prs))
     if runs:
         sections.append(_table(runs, issue_repo))
     if v.cause.strip():
