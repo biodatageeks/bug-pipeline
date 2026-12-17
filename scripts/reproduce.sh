@@ -7,7 +7,8 @@
 # triage_versions.py and <read-dir> from `bugpipe check-read`. Takes REPO, CRATE
 # and REPEAT from the environment. Writes status and output.txt to <out-dir>, as
 # repro/run.sh and repro/run-rust.sh do; the status is `unavailable` if there is
-# no such version. Exits non-zero only if the triage has to be tried again.
+# no such version, or if it does not have the crate. Exits non-zero only if the
+# triage has to be tried again.
 
 set -euo pipefail
 

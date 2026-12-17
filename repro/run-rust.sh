@@ -17,12 +17,13 @@
 #   script   run the program, once for each repeat
 #
 # Writes to <out-dir>:
-#   status      present (a run exited 42), absent (all runs exited 0) or error
+#   status      present (a run exited 42), absent (all runs exited 0), error, or
+#               unavailable if the checkout does not have the crate
 #   output.txt  the last 20,000 bytes printed by the run that decided the status,
 #               or by the step before it that failed. It ends with a line from
 #               run-rust.sh if Cargo.lock changed, and one if the crate was built
-#               with its default features. If the status is error, the last line
-#               is from run-rust.sh and gives the reason
+#               with its default features. If the status is error or unavailable,
+#               the last line is from run-rust.sh and gives the reason
 #
 # Exits 0 whatever the status is, and non-zero only if <out-dir> cannot be
 # written or the call is interrupted.
@@ -204,7 +205,11 @@ fi
 check_links "$source"
 crate_dir=$source/datafusion/$crate
 if ! [ -f "$crate_dir/Cargo.toml" ]; then
-  refuse "there is no crate in the folder datafusion/$crate of the checkout"
+  # An older version may not have the crate yet. That is no failure of the script.
+  : >"$work/message"
+  finish unavailable "$work/message" "$SELF: there is no crate in the folder \
+datafusion/$crate of this version
+"
 fi
 # An empty file takes the place of the program until the compile step.
 if ! { add_example "$EMPTY_PROGRAM" $'fn main() {}\n' && add_example "$PROGRAM" ""; }; then

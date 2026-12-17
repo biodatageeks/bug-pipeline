@@ -131,8 +131,6 @@ def no_docker(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "crate",
     [
-        "bio-function-missing",
-        "bio-function-no-manifest",
         "",
         ".",
         "..",
@@ -145,11 +143,20 @@ def no_docker(tmp_path, monkeypatch):
         "a" * 61,
     ],
 )
-def test_invalid_crate_gives_error(no_docker, run, checkout, crate):
-    (checkout / "datafusion" / "bio-function-no-manifest").mkdir()
+def test_invalid_crate_gives_error(no_docker, run, crate):
     result = run("", crate=crate)
     assert result.status == "error"
     assert "crate" in result.output
+
+
+@pytest.mark.parametrize("crate", ["bio-function-missing", "bio-function-no-manifest"])
+def test_crate_that_this_version_does_not_have(no_docker, run, checkout, crate):
+    (checkout / "datafusion" / "bio-function-no-manifest").mkdir()
+    result = run("", crate=crate)
+    assert result.status == "unavailable"
+    assert result.output == (
+        f"run-rust.sh: there is no crate in the folder datafusion/{crate} of this version\n"
+    )
 
 
 @pytest.mark.parametrize("repeat", ["0", "51", "two", "a[$(touch injected)]"])
