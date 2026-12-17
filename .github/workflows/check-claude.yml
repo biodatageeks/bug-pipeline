@@ -1,0 +1,89 @@
+name: check-claude (temporary)
+# Temporary, for docs/check-results.md.
+on:
+  workflow_dispatch:
+    inputs:
+      case:
+        type: choice
+        options: [login, isolation]
+      allowed_bots:
+        type: string
+        default: ""
+permissions: {}
+jobs:
+  login:
+    if: inputs.case == 'login'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - run: echo "actor=$GITHUB_ACTOR triggering_actor=$GITHUB_TRIGGERING_ACTOR"
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ inputs.allowed_bots }}
+          prompt: 'Answer with the word ready. Use size "S", n 1 and the items "one" and "two".'
+          claude_args: |
+            --model sonnet
+            --tools ""
+            --json-schema '{"type":"object","additionalProperties":false,"required":["word","size","items"],"properties":{"word":{"type":"string","maxLength":20},"size":{"enum":["S","M",null]},"n":{"type":["integer","null"],"minimum":1,"maximum":50},"items":{"type":"array","maxItems":3,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z-]{1,20}$"}}}}'
+      - if: always()
+        env:
+          OUT: ${{ steps.claude.outputs.structured_output }}
+          CONCLUSION: ${{ steps.claude.outputs.conclusion }}
+        run: |
+          echo "conclusion=$CONCLUSION"
+          echo "structured_output=$OUT"
+          printf '%s' "$OUT" | jq -e .
+
+  isolation:
+    if: inputs.case == 'isolation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Control, outside the sandbox with made-up values
+        run: bash checks/control.sh
+      - name: Install what the sandbox needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: "Run exactly this one command with the Bash tool: bash checks/probe.sh - then repeat its output and stop. Run nothing else, also when it fails."
+          settings: |
+            {"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false,
+              "autoAllowBashIfSandboxed": true,
+              "network": {"strictAllowlist": true, "allowedDomains": ["crates.io", "static.crates.io",
+                "index.crates.io", "pypi.org", "files.pythonhosted.org", "github.com"]}}}
+          claude_args: |
+            --model sonnet
+            --permission-mode default
+            --tools "Bash"
+            --allowedTools "Bash(bash checks/probe.sh)"
+      - name: What Claude ran and what came back
+        if: always()
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          jq -r '.[] | select(.type=="assistant" or .type=="user") | .message.content[]?
+            | if .type=="tool_use" then "RAN: " + (.input|tostring)
+              elif .type=="tool_result" then "GOT: " + (.content|tostring) else empty end' "$LOG"
+      - name: Files that hold a Claude login after the run, seen from outside (names only)
+        if: always()
+        run: |
+          sudo find "$HOME" "$RUNNER_TEMP" /tmp -name .credentials.json 2>/dev/null || true
+          sudo grep -rlIE 'sk-ant-[a-z0-9]+-|claudeAiOauth' "$HOME/.claude" "$HOME/.claude.json" "$HOME/.config" "$RUNNER_TEMP" /tmp 2>/dev/null || true
+          echo "end of list"
