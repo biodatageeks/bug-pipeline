@@ -1,6 +1,9 @@
 """Find the versions that a triage tests, once for all jobs.
 
     python3 scripts/triage_versions.py <polars-bio|formats|functions> <out-dir>
+    python3 scripts/triage_versions.py --check <versions.json>
+
+The second form only checks a file that another job has passed on.
 
 Writes to <out-dir>:
   versions.json    for `release`, `master` and `upstream` the tag or commit of each
@@ -27,10 +30,13 @@ REPOS = {
     "functions": "datafusion-bio-functions",
 }
 PYPI = "https://pypi.org/pypi/polars-bio/json"
+VERSION = re.compile(r"[0-9a-f]{40}|v?[0-9][0-9A-Za-z.]*")  # a commit, a tag or a release
 
 
 def run(*args: str | Path) -> str:
-    return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    env = os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"}  # no test data
+    done = subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True, env=env)
+    return done.stdout.strip()
 
 
 def url(repo: str) -> str:
@@ -100,17 +106,36 @@ def rust(repo: str) -> dict:
     }
 
 
+def check(found: object) -> None:
+    """Stop unless this is what versions.json may hold. The values become arguments of git and pip."""
+    if not isinstance(found, dict) or set(found) != {"release", "master", "upstream"}:
+        raise SystemExit("versions.json does not have the three targets")
+    for target, versions in found.items():
+        if target == "upstream" and versions is None:
+            continue
+        if not isinstance(versions, dict) or not versions or not set(versions) <= set(REPOS):
+            raise SystemExit("a target does not name the repos")
+        if target != "release" and set(versions) != set(REPOS):
+            raise SystemExit("a target does not name all three repos")
+        for version in versions.values():
+            if not isinstance(version, str) or not VERSION.fullmatch(version):
+                raise SystemExit("a version has an unexpected shape")
+
+
 def main() -> None:
+    if sys.argv[1] == "--check":
+        try:
+            found = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+        except (ValueError, RecursionError):
+            raise SystemExit("versions.json is not valid JSON") from None
+        check(found)
+        return
     repo, out = sys.argv[1], Path(sys.argv[2])
     if repo not in REPOS:
         raise SystemExit("unknown repo")
     out.mkdir(parents=True, exist_ok=True)
     found = polars_bio(out) if repo == "polars-bio" else rust(repo)
-    for versions in found.values():
-        for version in (versions or {}).values():
-            # They become arguments of git and pip.
-            if not re.fullmatch(r"[0-9a-f]{40}|v?[0-9][0-9A-Za-z.]*", str(version)):
-                raise SystemExit("a version has an unexpected shape")
+    check(found)
     text = json.dumps(found, indent=2)
     (out / "versions.json").write_text(text + "\n")
     print(text)

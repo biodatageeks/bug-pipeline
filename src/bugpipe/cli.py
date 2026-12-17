@@ -433,7 +433,10 @@ def _publish(args: argparse.Namespace, env: Env) -> None:
     hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     text = publish(hub, args.repo, args.number, verdict, runs, read, args.run_url, args.dry_run)
     if args.dry_run:
-        _append("GITHUB_STEP_SUMMARY", text or "Nothing would be written to this issue.\n")
+        repos = ", ".join(verdict.repos) or "none"
+        found = f"Outcome: {verdict.outcome}. Size: {verdict.size or 'none'}. Repos: {repos}."
+        text = text or "Nothing would be written to this issue.\n"
+        _append("GITHUB_STEP_SUMMARY", f"{found}\n\n{text}")
     else:
         print("Comment written." if text else "No comment written.")
 

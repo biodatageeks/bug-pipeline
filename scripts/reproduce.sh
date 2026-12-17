@@ -11,6 +11,9 @@
 
 set -euo pipefail
 
+# Test data in Git LFS stays a pointer: nobody needs it, and it cannot be fetched by URL.
+export GIT_LFS_SKIP_SMUDGE=1
+
 target=$1 prepared=$2 read=$3 out=$4
 pipeline=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 

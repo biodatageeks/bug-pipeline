@@ -34,9 +34,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
       - name: Start a triage for each issue that needs one
         env:
           GH_TOKEN: ${{ github.token }}
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
-        run: uv run --no-dev --project bug-pipeline bugpipe scan
+        run: uv run --no-sync --project bug-pipeline bugpipe scan

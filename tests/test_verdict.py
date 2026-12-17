@@ -23,7 +23,7 @@ def judge(**kw):
 
 
 def read(**kw):
-    base = dict(kind="bug", script="print(1)", repeat=1, missing=[], crate=None)
+    base = dict(kind="bug", script="print(1)", repeat=1, missing=[], crate=None, reason=None)
     return json.dumps(base | kw)
 
 
@@ -100,10 +100,29 @@ def test_not_reproduced_is_refused_when_master_shows_the_bug():
         parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), RUNS, PB)
 
 
-def test_not_reproduced_is_allowed_when_master_errored():
-    runs = [Run("release", "error", ""), Run("master", "error", "")]
+@pytest.mark.parametrize("release", ["present", "absent", "error", "unavailable"])
+@pytest.mark.parametrize("master", ["error", "unavailable", None])
+def test_not_reproduced_is_refused_when_master_gave_no_answer(release, master):
+    runs = [Run("release", release, "")] + ([Run("master", master, "")] if master else [])
+    with pytest.raises(InvalidAnswer, match="master"):
+        parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
+
+
+@pytest.mark.parametrize("upstream", ["present", "absent", "error", "unavailable"])
+def test_not_reproduced_does_not_depend_on_upstream(upstream):
+    runs = [Run("release", "absent", ""), Run("master", "absent", ""), Run("upstream", upstream, "")]
     v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
     assert labels_for(v) == {"needs-info"}
+
+
+OTHERS = ["intended", "duplicate", "needs_private_or_large_data", "other_os", "not_a_bug"]
+
+
+@pytest.mark.parametrize("status", ["error", "unavailable"])
+@pytest.mark.parametrize("outcome", OTHERS)
+def test_other_outcomes_do_not_depend_on_the_runs(outcome, status):
+    runs = [Run(t, status, "") for t in ("release", "master", "upstream")]
+    assert parse_judge(judge(outcome=outcome, size=None, repos=[]), runs, PB).outcome == outcome
 
 
 @pytest.mark.parametrize("outcome", ["intended", "duplicate", "needs_private_or_large_data", "other_os"])
@@ -188,7 +207,7 @@ def test_error_message_does_not_echo_the_rejected_text():
 
 
 def test_thin_report_has_no_script():
-    r = parse_read(json.dumps(dict(kind="too_thin", script="", repeat=1, missing=["input file"], crate=None)), PB)
+    r = parse_read(json.dumps(dict(kind="too_thin", script="", repeat=1, missing=["input file"], crate=None, reason=None)), PB)
     assert r.kind == "too_thin"
     assert r.missing == ("input file",)
 
@@ -250,6 +269,36 @@ def test_verdict_without_run_for_not_a_bug():
 
 def test_verdict_without_run_for_a_bug_is_none():
     assert verdict_without_run(ReadResult("bug", "x", 1, (), None)) is None
+
+
+LARGE = dict(kind="needs_private_or_large_data", script="")
+
+
+def test_a_report_that_needs_private_or_large_data():
+    r = parse_read(read(**LARGE, reason="It needs a file of 40 GB."), PB)
+    v = verdict_without_run(r)
+    expected = ("needs_private_or_large_data", None, (), "It needs a file of 40 GB.", (), None)
+    assert v == Verdict(*expected)
+    assert labels_for(v) == {"needs-human"}
+
+
+@pytest.mark.parametrize("reason", [None, "", " \n", "a" * 1501, "see ghp_abc", "\ud800", 3])
+def test_a_bad_reason_is_refused(reason):
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(**LARGE, reason=reason), PB)
+
+
+@pytest.mark.parametrize("kind", ["bug", "not_a_bug", "too_thin"])
+def test_only_this_kind_has_a_reason(kind):
+    with pytest.raises(InvalidAnswer, match="reason"):
+        parse_read(read(kind=kind, missing=["x"], reason="x"), PB)
+
+
+def test_the_reason_is_never_left_out():
+    raw = json.loads(read())
+    del raw["reason"]
+    with pytest.raises(InvalidAnswer):
+        parse_read(json.dumps(raw), PB)
 
 
 def test_types_are_frozen():

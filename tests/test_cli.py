@@ -435,7 +435,7 @@ def test_fetch_survives_broken_unicode(tmp_path):
 
 
 def answer(**change):
-    base = dict(kind="bug", script="print(1)\r\n", repeat=3, missing=[], crate=None)
+    base = dict(kind="bug", script="print(1)\r\n", repeat=3, missing=[], crate=None, reason=None)
     return json.dumps(base | change)
 
 
@@ -461,7 +461,12 @@ def test_check_read_rust(tmp_path, outputs):
     assert sorted(p.name for p in out.iterdir()) == ["read.json", "script.rs"]
 
 
-@pytest.mark.parametrize("change", [dict(kind="not_a_bug"), dict(kind="too_thin", missing=["x"])])
+LARGE = dict(kind="needs_private_or_large_data", script="", reason="It needs 40 GB, <b>@all</b>.")
+
+
+@pytest.mark.parametrize(
+    "change", [dict(kind="not_a_bug"), dict(kind="too_thin", missing=["x"]), LARGE]
+)
 def test_check_read_without_a_run(change, tmp_path, outputs):
     code, out = check_read(tmp_path, answer(**change))
     assert code == 0
@@ -562,6 +567,23 @@ def test_publish_without_a_run(files):
     assert "the input file" in body and "Version tested" not in body
 
 
+def test_publish_the_reason_for_a_maintainer(files):
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *files(answer(**LARGE), judge=None)) == 0
+    assert server.labels == {"needs-human"}
+    body = server.comments[0]["body"]
+    assert "It needs 40 GB, &lt;b&gt;@\u200ball" in body and "@all" not in body
+
+
+@pytest.mark.parametrize("status", [b"error", b"unavailable"])
+def test_a_failed_check_is_never_published_as_not_reproduced(status, files):
+    server = FakeServer()
+    judge = JUDGE | dict(outcome="not_reproduced", size=None, repos=[])
+    args = files(judge=judge, release=(status, b""), master=(status, b""))
+    assert run(server, "publish", *ISSUE, *args) == 1
+    assert server.calls == []
+
+
 @pytest.mark.parametrize("missing", ["judge.json", "read.json"])
 def test_publish_with_a_missing_answer_file(missing, files, tmp_path, capsys):
     server = FakeServer()
@@ -592,12 +614,22 @@ def test_publish_dry_run(files, tmp_path, capsys, monkeypatch):
     args = [*ISSUE, *files(**PRESENT), "--dry-run"]
     run(server, "publish", *args)
     summary = (tmp_path / "GITHUB_STEP_SUMMARY").read_bytes().decode()
-    assert summary.startswith("Labels to add: confirmed, repo:formats, size:S.")
+    first, labels, *_ = summary.split("\n\n")
+    assert first == "Outcome: reproduced. Size: S. Repos: formats."
+    assert labels.startswith("Labels to add: confirmed, repo:formats, size:S.")
     assert MARKER in summary and MARKER not in capsys.readouterr().out
     monkeypatch.delenv("GITHUB_STEP_SUMMARY")
     run(server, "publish", *args)
     assert capsys.readouterr().out == summary
     assert server.writes == []
+
+
+@pytest.mark.parametrize("change", [{}, dict(state="closed")])
+def test_a_dry_run_always_shows_the_verdict(change, files, tmp_path):
+    args = [*ISSUE, *files(answer(kind="not_a_bug"), judge=None), "--dry-run"]
+    assert run(FakeServer(**change), "publish", *args) == 0
+    summary = (tmp_path / "GITHUB_STEP_SUMMARY").read_text()
+    assert summary.startswith("Outcome: not_a_bug. Size: none. Repos: none.\n\n")
 
 
 @pytest.mark.parametrize("change", [dict(state="closed"), dict(moved_to=MOVED)])

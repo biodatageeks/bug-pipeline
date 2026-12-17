@@ -26,10 +26,12 @@ The targets are `release` (the latest release), `master` (the newest code of the
 
 - `present`: the script found the bug
 - `absent`: the script ran and the result was right
-- `error`: the script failed, ran into a time limit or did not compile. This proves nothing, neither that the bug is there nor that it is gone.
+- `error`: the script failed, ran into a time limit or did not compile. This proves nothing, neither that the bug is there nor that it is gone. The last line of `output.txt` may say which step failed.
 - `unavailable`: there was no such version to test
 
-Read the script before you trust a result. If it shows intended behaviour, choose `intended`. If `master` is `present` only because the script is wrong, answer `not_reproduced` all the same: the pipeline refuses that answer and starts again with a new script.
+Read the script before you trust a result. If it shows intended behaviour, choose `intended`.
+
+The check has failed if `master` is `error` or `unavailable`, or if a result is there only because the script is wrong. Then answer `not_reproduced` and say in `cause` what went wrong with the script. Unless `master` is `absent`, the pipeline refuses that answer, and this is what should happen: it would tell the reporter that we could not reproduce the bug, although we have not really tried. The pipeline starts again with a new script, and after three failures a maintainer takes over. Do not choose another outcome to avoid this. Choose one of the last five outcomes below only if the report or the source shows that it is right; they do not depend on the results.
 
 ## `outcome`
 
@@ -50,7 +52,7 @@ The pipeline sets the labels and looks for open fix PRs itself. You choose one v
 - `reproduced`: `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_upstream`: `master` is `present` and `upstream` is `absent`. Not possible for a `formats` issue.
 - `fixed_on_master`: `release` is `present` and `master` is `absent`.
-- `not_reproduced`: no result shows the bug, also if the script only failed. Also if only `release` is `present` and `master` gave no answer; then say so in `cause`.
+- `not_reproduced`: `master` is `absent` and `release` is not `present`. Also if the bug is only in `upstream`: say in `cause` that it appears with the newest code of the repos it uses.
 - `intended`: the software does what it documents.
 - `duplicate`: the report or a comment names another issue in the same repo about the same problem. Put its number in `duplicate_of`.
 - `needs_private_or_large_data`: the problem cannot be shown without such data.
@@ -74,7 +76,7 @@ Pins between the three repos do not count as a dependency change, or every upstr
 
 ## `cause`
 
-At most 1,500 characters of plain text for the reporter and the maintainer: what goes wrong and why, with the names of the files and functions. Write only what you saw in the source or in the output. If you are not sure, say so. For an outcome other than `reproduced`, give the reason for the verdict. If the script failed, say that the check did not work, and do not blame the reporter.
+At most 1,500 characters of plain text for the reporter and the maintainer: what goes wrong and why, with the names of the files and functions. Write only what you saw in the source or in the output. If you are not sure, say so. For an outcome other than `reproduced`, give the reason for the verdict.
 
 ## `missing`
 

@@ -23,7 +23,7 @@ ISSUE_REPOS = ("polars-bio", "formats", "functions")
 _CRATE_PREFIX = {"formats": "bio-format-", "functions": "bio-function-"}
 _CRATE_NAME = re.compile(r"[a-z0-9-]{1,60}")
 
-Kind = Literal["bug", "not_a_bug", "too_thin"]
+Kind = Literal["bug", "not_a_bug", "too_thin", "needs_private_or_large_data"]
 Target = Literal["release", "master", "upstream"]
 Status = Literal["present", "absent", "error", "unavailable"]
 
@@ -39,6 +39,7 @@ class ReadResult:
     repeat: int
     missing: tuple[str, ...]
     crate: str | None
+    reason: str | None = None  # only for needs_private_or_large_data
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,12 @@ def parse_read(raw: str, issue_repo: IssueRepo) -> ReadResult:
         raise InvalidAnswer("script is empty for a bug report")
     if data["kind"] == "too_thin" and not data["missing"]:
         raise InvalidAnswer("missing is empty for a too_thin report")
+    if data["kind"] == "needs_private_or_large_data":
+        if not (data["reason"] or "").strip():
+            raise InvalidAnswer("reason is required for this kind")
+        _refuse_secrets("reason", data["reason"])
+    elif data["reason"] is not None:
+        raise InvalidAnswer("reason must be null for this kind")
     _check_crate(data["kind"], data["crate"], issue_repo)
     return ReadResult(
         kind=data["kind"],
@@ -139,6 +146,7 @@ def parse_read(raw: str, issue_repo: IssueRepo) -> ReadResult:
         repeat=data["repeat"],
         missing=tuple(data["missing"]),
         crate=data["crate"],
+        reason=data["reason"],
     )
 
 
@@ -182,8 +190,9 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
         # The repo that must move its pin: polars-bio for polars-bio, functions for functions.
         size, repos = "S", (issue_repo,)
     elif outcome == "not_reproduced":
-        if master == "present":
-            raise InvalidAnswer("not_reproduced contradicts the run on master")
+        # A script that failed proves nothing. The triage fails and is tried again.
+        if master != "absent":
+            raise InvalidAnswer("not_reproduced needs the bug absent on master")
 
     return Verdict(
         outcome=outcome,
@@ -201,6 +210,8 @@ def verdict_without_run(read: ReadResult) -> Verdict | None:
         return Verdict("not_reproduced", None, (), "", read.missing, None)
     if read.kind == "not_a_bug":
         return Verdict("not_a_bug", None, (), "", (), None)
+    if read.kind == "needs_private_or_large_data":
+        return Verdict(read.kind, None, (), read.reason or "", (), None)
     return None
 
 

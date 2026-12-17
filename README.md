@@ -9,10 +9,10 @@ Status: under construction. Triage is not live: nothing runs on issues unless a 
 `scan.yml` looks for new issues every 10 minutes and starts `triage.yml` for each. A triage has these jobs:
 
 1. `admit` checks the stop switch and the daily limits and records the start on the branch `state`.
-2. `read`: Claude, without any tool, turns the report into a script that exits with 42 if the bug is there.
+2. `read`: Claude reads the report and the source of the three repos, and writes a script that exits with 42 if the bug is there.
 3. `prepare` finds the versions to test and gets the wheels that `wheels.yml` builds.
 4. `run` starts the script in a container, against the latest release, master, and master with the newest upstream code.
-5. `judge`: Claude reads the results and the source of the three repos and gives a verdict.
+5. `judge`: Claude reads the results and the source, and gives a verdict. If the script did not work, the triage fails and is tried again with a new one.
 6. `publish` checks the verdict against the results, then writes one comment and the labels.
 7. `finish` records the end. After three failures in a row, `give-up` hands the issue to a maintainer.
 

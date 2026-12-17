@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,56 @@ def test_the_job_that_runs_reported_code_has_no_token():
     }
 
 
+def test_what_each_job_waits_for():
+    """The whole conditions: a result that is not checked here could be published."""
+    found = {name: (job.get("needs"), job.get("if")) for name, job in triage().items()}
+    started = "needs.admit.outputs.start == 'true'"
+    assert found == {
+        "admit": (None, None),
+        "read": ("admit", started),
+        "prepare": ("read", "needs.read.outputs.run == 'true'"),
+        # Without an `if`, a job runs only if all jobs before it worked.
+        "run": (["read", "prepare"], None),
+        "judge": (["read", "prepare", "run"], None),
+        "publish": (
+            ["read", "run", "judge"],
+            "!cancelled() && needs.read.result == 'success' && "
+            "(needs.read.outputs.run == 'false' || needs.judge.result == 'success')",
+        ),
+        "finish": (
+            ["admit", "read", "prepare", "run", "judge", "publish"],
+            f"always() && {LIVE} && {started}",
+        ),
+        "give-up": ("finish", f"always() && {LIVE} && needs.finish.outputs.give_up == 'true'"),
+    }
+    (finish,) = [s for s in triage()["finish"]["steps"] if s.get("id") == "finish"]
+    result = "${{ needs.publish.result == 'success' && 'done' || 'failed' }}"
+    assert finish["env"]["RESULT"] == result
+
+
+INSTALL = "uv sync --locked --no-dev --project bug-pipeline"
+TOKEN = re.compile(r"secrets\.|github\.token|outputs\.token")
+
+
+@pytest.mark.parametrize("name", ["scan.yml", "triage.yml"])
+def test_no_step_with_a_token_installs_or_builds(name):
+    for job in WORKFLOWS[name]["jobs"].values():
+        installed = False
+        for step in job["steps"]:
+            run = step.get("run", "")
+            if re.search(r"\buv sync\b|\buvx\b|\bpip\b", run):
+                assert run == INSTALL and not TOKEN.search(json.dumps(step))
+                installed = True
+            for call in re.findall(r"\buv run\b.*", run):
+                assert installed
+                assert call.startswith("uv run --no-sync --project bug-pipeline bugpipe ")
+
+
+def test_the_build_backend_is_pinned():
+    requires = tomllib.loads((ROOT / "pyproject.toml").read_text())["build-system"]["requires"]
+    assert requires and all(re.fullmatch(r"[a-z]+==[0-9.]+", r) for r in requires)
+
+
 @pytest.mark.parametrize("job_name", ["publish", "give-up"])
 def test_app_token(job_name):
     step = step_using(job_name, APP_TOKEN)
@@ -199,14 +250,14 @@ def test_one_login():
 
 
 @pytest.mark.parametrize(
-    "job_name, tools, schema",
-    [("read", "--tools=\n", "read.json"), ("judge", '--tools "Read,Grep,Glob"\n', "judge.json")],
+    "job_name, turns, schema", [("read", 40, "read.json"), ("judge", 80, "judge.json")]
 )
-def test_claude(job_name, tools, schema):
+def test_claude(job_name, turns, schema):
     given = step_using(job_name, CLAUDE)["with"]
     args = given["claude_args"]
-    assert tools in args
-    assert "--max-turns " in args and "--permission-mode dontAsk\n" in args
+    # Nothing that runs, writes or opens a connection.
+    assert '--tools "Read,Grep,Glob"\n' in args and "llowed" not in args
+    assert f"--max-turns {turns}\n" in args and "--permission-mode dontAsk\n" in args
     assert "--setting-sources user\n" in args and "--strict-mcp-config\n" in args
     assert "--json-schema '${{ steps.input.outputs.schema }}'" in args
     assert given["prompt"] == "${{ steps.input.outputs.prompt }}"
@@ -229,9 +280,25 @@ def test_the_judge_answer_is_checked_before_it_becomes_public():
     assert check < upload and "--dry-run" in steps[check]["run"]
 
 
-def test_judge_settings():
-    given = step_using("judge", CLAUDE)["with"]
-    assert given["settings"].endswith("/config/claude-settings.json")
+def test_read_gets_the_source_but_no_file_with_the_issue():
+    steps = triage()["read"]["steps"]
+    before = steps[: next(i for i, s in enumerate(steps) if s.get("id") == "claude")]
+    (source,) = [s for s in before if "get_source.sh" in s.get("run", "")]
+    assert "env" not in source and "source-" not in source["run"]
+    assert "for repo in polars-bio formats functions" in source["run"]
+    # In the temp folder, which the deny rules cover. The prompt holds the issue.
+    (fetch,) = [s for s in before if "bugpipe fetch" in s.get("run", "")]
+    assert '--out "$RUNNER_TEMP/read/issue.json"' in fetch["run"]
+    (write,) = [s for s in before if s.get("id") == "input"]
+    assert '"$RUNNER_TEMP/read/issue.json"' in write["run"]
+    for step in before:
+        assert not re.search(r'(?<!RUNNER_TEMP/)read/', step.get("run", ""))
+
+
+@pytest.mark.parametrize("job_name", ["read", "judge"])
+def test_settings(job_name):
+    given = step_using(job_name, CLAUDE)["with"]
+    assert given["settings"] == "${{ github.workspace }}/bug-pipeline/config/claude-settings.json"
     permissions = json.loads((ROOT / "config/claude-settings.json").read_text())["permissions"]
     assert permissions["defaultMode"] == "dontAsk" and "allow" not in permissions
     for path in ("//proc/**", "~/.*", "~/work/_*/**", "//tmp/**", "//etc/**"):
@@ -302,6 +369,27 @@ def test_the_examples_in_the_read_prompt(tmp_path):
     read = parse_read(example, "polars-bio")
     assert read.kind == "bug"
     compile(read.script, "script.py", "exec")
+
+
+def flat(name):
+    return " ".join(prompt(name).split())
+
+
+def test_the_judge_prompt_sends_a_failed_check_back():
+    text = flat("judge.md")
+    (rule,) = re.findall(r"- `not_reproduced`: [^\n]*", prompt("judge.md"))
+    assert "`master` is `absent`" in rule and "also if the script only failed" not in text
+    assert "only in `upstream`" in rule and "`cause`" in rule
+    assert "refuses" in text and "could not reproduce" in text
+
+
+def test_the_read_prompt_explains_the_source_and_rust():
+    text = flat("read.md")
+    for part in ("`source/", "Read, Grep and Glob", "edition 2024", "CARGO_MANIFEST_DIR",
+                 "release profile", "all features", "dev-dependencies"):
+        assert part in text, part
+    assert "You have no tools" not in text
+    assert "new support" in text  # polars-bio 533: a request that describes a crash
 
 
 def test_the_example_in_the_judge_prompt():
@@ -461,6 +549,9 @@ def functions(bench):
             'x = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.1" }\n'
         )
     (repo / "Cargo.toml").write_text("[workspace]\n")
+    # The real repo has test data in Git LFS, which cannot be downloaded without a remote.
+    (repo / ".gitattributes").write_text("*.parquet filter=lfs\n")
+    (repo / "data.parquet").write_text("version https://git-lfs.github.com/spec/v1\n")
     git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t"]
     subprocess.run([*git, "init", "-q", "-b", "master"], check=True)
     subprocess.run([*git, "add", "."], check=True)
@@ -469,6 +560,8 @@ def functions(bench):
     (bench / ".gitconfig").write_text(
         f'[url "file://{bench}/"]\n\tinsteadOf = https://github.com/biodatageeks/\n'
         "[uploadpack]\n\tallowAnySHA1InWant = true\n"
+        '[filter "lfs"]\n\trequired = true\n\tclean = cat\n'
+        '\tsmudge = "test \\"$GIT_LFS_SKIP_SMUDGE\\" = 1 && cat"\n'
     )
     done = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
     return done.stdout.strip()
@@ -503,12 +596,12 @@ def test_reproduce_formats_has_no_upstream(bench):
 def test_files_for_the_judge(bench, functions):
     for name in ("datafusion-bio-formats", "polars-bio"):
         shutil.copytree(bench / "datafusion-bio-functions.git", bench / f"{name}.git")
-    versions(
-        bench,
+    good = dict(
         release={"functions": "v0.27.2"},
         master={"polars-bio": functions, "formats": "v0.27.2", "functions": functions},
         upstream={"polars-bio": functions, "formats": functions, "functions": functions},
     )
+    versions(bench, **good)
     issue = {"body": "a\nb", "comments": [{"author": "x", "body": "c\nd"}]}
     (bench / "read/issue.json").write_text(json.dumps(issue))
     (bench / "read/read.json").write_text(json.dumps({"kind": "bug", "script": "x", "repeat": 2}))
@@ -534,6 +627,63 @@ def test_files_for_the_judge(bench, functions):
         "source/polars-bio", "source/formats", "source/functions", "source-upstream/formats",
     }
     assert not list(bench.glob("source*/*/.git"))
+
+
+REPOS3 = {"polars-bio": "a" * 40, "formats": "v1", "functions": "v2"}
+GOOD = {"release": {"formats": "v1.17.1"}, "master": REPOS3, "upstream": None}
+
+
+def check_versions(tmp_path, found):
+    file = tmp_path / "versions.json"
+    file.write_text(found if isinstance(found, str) else json.dumps(found))
+    command = [sys.executable, SCRIPTS / "triage_versions.py", "--check", file]
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("upstream", [None, REPOS3])
+def test_good_versions(upstream, tmp_path):
+    assert check_versions(tmp_path, GOOD | {"upstream": upstream}).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not json",
+        [],
+        {"master": REPOS3},
+        GOOD | {"other": REPOS3},
+        GOOD | {"release": None},
+        GOOD | {"release": {"noodles": "v1"}},
+        GOOD | {"master": None},
+        GOOD | {"master": {"formats": "v1"}},
+        GOOD | {"master": REPOS3 | {"../x": "v1"}},
+        GOOD | {"upstream": {"formats": "v1"}},
+        GOOD | {"upstream": "v1"},
+        *(GOOD | {"master": REPOS3 | {"formats": v}}
+          for v in ("--upload-pack=x", "v1 x", "v1\n", "", "../x", "+v1", 1, None, ["v1"])),
+    ],
+)
+def test_bad_versions_are_refused(bad, tmp_path):
+    done = check_versions(tmp_path, bad)
+    assert done.returncode != 0 and done.stdout == ""
+    assert "Traceback" not in done.stderr and "upload-pack" not in done.stderr
+
+
+def test_the_judge_files_need_good_versions(bench):
+    versions(bench, **GOOD | {"master": REPOS3 | {"formats": "--upload-pack=x"}})
+    (bench / "runs").mkdir()
+    script = bench / "bug-pipeline/scripts/judge_files.sh"
+    done = bash(script, "prepared", "read", "runs", cwd=bench)
+    assert done.returncode != 0 and not (bench / "case").exists()
+
+
+def test_get_source(bench, functions):
+    script = bench / "bug-pipeline/scripts/get_source.sh"
+    done = bash(script, "source", "functions", "HEAD", cwd=bench)
+    assert done.returncode == 0, done.stderr
+    assert (bench / "source/functions/datafusion/bio-function-vep/Cargo.toml").is_file()
+    assert not (bench / "source/functions/.git").exists()
+    assert bash(script, "source", "../x", "HEAD", cwd=bench).returncode != 0
 
 
 # --- scripts/triage_versions.py ---
