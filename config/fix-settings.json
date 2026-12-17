@@ -1,7 +1,8 @@
 {
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "3600000",
-    "BASH_MAX_TIMEOUT_MS": "3600000"
+    "BASH_MAX_TIMEOUT_MS": "3600000",
+    "UV_CACHE_DIR": "/tmp/uv-cache"
   },
   "permissions": {
     "defaultMode": "dontAsk",
@@ -21,7 +22,6 @@
     "filesystem": {
       "denyWrite": [
         "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
-        "/etc/ssh",
         "/home/linuxbrew",
         "/opt",
         "~/.bun",
