@@ -20,12 +20,15 @@ ALL_LABELS = {
 
 
 def issue(**change):
-    base = Issue(299, "Crash", "alice", "it crashes", frozenset({"bug"}), True, False)
+    base = Issue(299, "Crash", "alice", "it crashes", frozenset({"bug"}), True, False, False)
     return replace(base, **change)
 
 
 class FakeGitHub:
-    def __init__(self, issue, comments=(), fix_prs=()):
+    """One issue. Reads and writes must name it as `target`."""
+
+    def __init__(self, issue, comments=(), fix_prs=(), target=("formats", 299)):
+        self.target = target
         self._issue = issue
         self._comments = list(comments)
         self.fix_prs = list(fix_prs)
@@ -33,25 +36,31 @@ class FakeGitHub:
         self.added, self.removed = set(), set()
         self.labels_fail = False
 
+    def _check(self, repo, n):
+        assert (repo, n) == self.target
+
     def issue(self, repo, n):
+        self._check(repo, n)
         return self._issue
 
     def open_fix_prs(self, repo, n):
+        self._check(repo, n)
         return self.fix_prs
 
     def own_comment(self, repo, n, marker):
+        self._check(repo, n)
         return next((c for c in self._comments if c.body.startswith(marker)), None)
 
     def set_labels(self, repo, n, add, remove):
         if self.labels_fail:
             raise GhError(1, "labels")
-        self.writes.append(("labels", set(add), set(remove)))
+        self.writes.append(("labels", repo, n))
         self.added |= set(add)
         self.removed |= set(remove)
         self._issue = replace(self._issue, labels=(self._issue.labels | set(add)) - set(remove))
 
     def upsert_comment(self, repo, n, marker, body):
-        self.writes.append(("comment", body))
+        self.writes.append(("comment", repo, n))
         self._comments = [c for c in self._comments if not c.body.startswith(marker)]
         self._comments.append(Comment(1, "bot", body))
 
@@ -63,10 +72,14 @@ class FakeGitHub:
         return self._issue.labels
 
 
+# What a full run writes, in this order.
+WRITES = [("comment", "formats", 299), ("labels", "formats", 299)]
+
+
 OLD = Comment(1, "bot", f"{MARKER}\n\nan older verdict")
 
 
-@pytest.mark.parametrize("change", [dict(is_open=False), dict(labels=frozenset({"pipeline:skip"})), dict(is_pull_request=True)])
+@pytest.mark.parametrize("change", [dict(is_open=False), dict(labels=frozenset({"pipeline:skip"})), dict(is_pull_request=True), dict(is_moved=True, number=5298)])
 def test_nothing_is_posted_when_the_issue_changed(change):
     for dry_run in (False, True):
         gh = FakeGitHub(issue=issue(**change))
@@ -80,6 +93,7 @@ def test_second_verdict_replaces_the_first():
     publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)   # confirmed, size:S, repo:formats
     assert gh.removed == {"needs-info"} and "bug" not in gh.removed
     assert gh.comment_count(MARKER) == 1
+    assert gh.writes == WRITES
     assert gh.labels == {"bug", "confirmed", "size:S", "repo:formats"}
 
 
@@ -95,18 +109,20 @@ def test_dry_run_lists_the_labels_first():
     first, rest = text.split("\n\n", 1)
     assert first == "Labels to add: repo:formats, size:S. Labels to remove: needs-info, size:M."
     assert rest == publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert gh.writes == WRITES
 
 
 def test_every_other_triage_label_is_removed():
     gh = FakeGitHub(issue=issue(labels=frozenset(ALL_LABELS | {"bug", "size:XS"})))
     publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert gh.labels == {"bug", "size:XS", "confirmed", "size:S", "repo:formats"}
+    assert gh.writes == WRITES
 
 
 def test_comment_comes_before_labels():
     gh = FakeGitHub(issue=issue())
     publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
-    assert [kind for kind, *_ in gh.writes] == ["comment", "labels"]
+    assert gh.writes == WRITES
 
 
 def test_a_second_run_finishes_a_half_finished_one():
@@ -120,6 +136,15 @@ def test_a_second_run_finishes_a_half_finished_one():
         publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert broken.labels == smooth.labels
     assert broken._comments == smooth._comments
+    assert smooth.writes == WRITES and broken.writes == [WRITES[0], *WRITES]
+
+
+def test_writes_go_to_the_requested_number():
+    # Even if the answer names another one and the check above were to miss it.
+    gh = FakeGitHub(issue=issue(number=5298))
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    give_up(gh, "formats", 299, URL)
+    assert gh.writes == WRITES * 2
 
 
 # --- open fixes ---
@@ -129,15 +154,17 @@ def test_an_open_fix_means_no_size():
     gh = FakeGitHub(issue=issue(labels=frozenset({"size:M"})), fix_prs=[301])
     text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert gh.labels == {"confirmed", "repo:formats"}
-    assert "#301" in text
+    assert "#301" in text and "size" not in text
+    assert gh.writes == WRITES
 
 
 def test_open_fixes_do_not_matter_for_other_outcomes():
-    gh = FakeGitHub(issue=issue(), fix_prs=[301])
+    gh = FakeGitHub(issue=issue(), fix_prs=[301], target=("functions", 299))
     verdict = replace(VERDICT, outcome="fixed_upstream", repos=("functions",))
     text = publish(gh, "functions", 299, verdict, RUNS, READ, URL, dry_run=False)
     assert gh.labels == {"bug", "confirmed", "size:S", "repo:functions"}
     assert "#301" not in text
+    assert gh.writes == [("comment", "functions", 299), ("labels", "functions", 299)]
 
 
 # --- not a bug ---
@@ -147,6 +174,7 @@ def test_not_a_bug_posts_nothing():
     gh = FakeGitHub(issue=issue())
     assert publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=False) == ""
     assert gh.comment_count(MARKER) == 0 and gh.labels == {"bug"}
+    assert gh.writes == [("labels", "formats", 299)]
     text = publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=True)
     assert text == "Labels to add: none. Labels to remove: none.\n\nNo comment would be posted."
 
@@ -157,6 +185,7 @@ def test_not_a_bug_corrects_an_earlier_triage():
     assert gh.labels == {"bug"}
     assert gh._comments == [Comment(1, "bot", text)]
     assert "does not look like a bug" in text
+    assert gh.writes == WRITES
 
 
 # --- giving up ---
@@ -165,7 +194,7 @@ def test_not_a_bug_corrects_an_earlier_triage():
 def test_give_up():
     gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "needs-info"})), comments=[OLD])
     give_up(gh, "formats", 299, URL)
-    assert [kind for kind, *_ in gh.writes] == ["comment", "labels"]
+    assert gh.writes == WRITES
     assert gh.labels == {"bug", "needs-human"}
     [comment] = gh._comments
     assert comment.body.startswith(MARKER) and URL in comment.body

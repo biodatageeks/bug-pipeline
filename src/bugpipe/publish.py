@@ -14,6 +14,8 @@ from bugpipe.verdict import IssueRepo, ReadResult, Run, Verdict, labels_for
 
 def skip_reason(issue: Issue) -> str | None:
     """Why the pipeline must leave this issue alone, or None."""
+    if issue.is_moved:
+        return "the issue was transferred to another repository"
     if issue.is_pull_request:
         return "it is a pull request"
     if not issue.is_open:
@@ -55,7 +57,7 @@ def publish(
             f"Labels to add: {_words(add)}. Labels to remove: {_words(remove)}.\n\n"
             f"{text or 'No comment would be posted.'}"
         )
-    _write(gh, repo, issue, text, labels)
+    _write(gh, repo, n, issue, text, labels)
     return text
 
 
@@ -73,7 +75,7 @@ def give_up(gh: GitHub, repo: IssueRepo, n: int, run_url: str) -> bool:
             DISCLAIMER,
         ]
     )
-    _write(gh, repo, issue, text + "\n", frozenset({"needs-human"}))
+    _write(gh, repo, n, issue, text + "\n", frozenset({"needs-human"}))
     return True
 
 
@@ -82,10 +84,10 @@ def _label_changes(issue: Issue, labels: Set[str]) -> tuple[Set[str], Set[str]]:
     return labels - issue.labels, (issue.labels & TRIAGE_LABELS) - labels
 
 
-def _write(gh: GitHub, repo: str, issue: Issue, text: str, labels: Set[str]) -> None:
+def _write(gh: GitHub, repo: str, n: int, issue: Issue, text: str, labels: Set[str]) -> None:
     if text:
-        gh.upsert_comment(repo, issue.number, MARKER, text)
-    gh.set_labels(repo, issue.number, *_label_changes(issue, labels))
+        gh.upsert_comment(repo, n, MARKER, text)
+    gh.set_labels(repo, n, *_label_changes(issue, labels))
 
 
 def _words(labels: Set[str]) -> str:

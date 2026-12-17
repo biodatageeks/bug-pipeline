@@ -15,6 +15,7 @@ URL = "https://github.com/biodatageeks/bug-pipeline/actions/runs/1"
 BOT = FakeServer.LOGIN
 ISSUE = ["--repo", "polars-bio", "--number", "7"]
 POST = ["--run-url", URL, "--login", BOT]
+MOVED = ("biodatageeks/datafusion-bio-formats", 5298)
 HOSTILE = "::error::x\nstart=true\n$(touch /tmp/x)"
 
 
@@ -38,8 +39,12 @@ def outputs(tmp_path):
     return read
 
 
-def run(server, command, *args, now=NOW):
-    return main([command, *map(str, args)], runner=server, now=now)
+def no_wait(seconds):
+    pass
+
+
+def run(server, command, *args, now=NOW, sleep=no_wait):
+    return main([command, *map(str, args)], runner=server, now=now, sleep=sleep)
 
 
 def entry(status="started", number=7, reporter="alice", at=NOW, **age):
@@ -80,7 +85,7 @@ def test_the_settings_name_the_same_repos():
 def test_bad_repo_or_number_exits_2(command, repo, number, outputs):
     rest = {
         "admit": [],
-        "fetch": ["--out", "x"],
+        "fetch": ["--out", "x", "--login", BOT],
         "publish": ["--read", "x", "--runs", "x", *POST],
         "finish": ["--result", "done"],
         "give-up": POST,
@@ -113,6 +118,7 @@ def test_admit_gives_the_reason_on_stdout(capsys):
         lambda: FakeServer(state="closed"),
         lambda: FakeServer(pull_request={}),
         lambda: FakeServer(labels=["pipeline:skip"]),
+        lambda: FakeServer(moved_to=MOVED),
     ],
 )
 @pytest.mark.parametrize("flags", [[], ["--dry-run"]])
@@ -172,6 +178,17 @@ def test_admit_tries_again_after_a_conflict(outputs):
     assert server.statuses == ["started"]
 
 
+def test_retries_wait_a_short_random_time():
+    server = FakeServer(entries=[])
+    server.failures["PUT", "triage.json"] = [http_error(409, "conflict")] * 99
+    waits = []
+    run(server, "admit", *ISSUE, sleep=waits.append)
+    assert len(waits) == 4  # between the five attempts, not after the last one
+    assert all(0 < w <= 5 for w in waits) and len(set(waits)) > 1
+    run(FakeServer(), "admit", *ISSUE, sleep=waits.append)
+    assert len(waits) == 4
+
+
 def test_a_retry_counts_what_the_other_run_saved(outputs):
     server = FakeServer(entries=[entry(number=1), entry(number=2)])
 
@@ -207,7 +224,7 @@ def test_a_damaged_state_stops_admit(outputs):
 
 def fetch(server, tmp_path):
     out = tmp_path / "issue.json"
-    assert run(server, "fetch", *ISSUE, "--out", out) == 0
+    assert run(server, "fetch", *ISSUE, "--out", out, "--login", BOT) == 0
     text = out.read_text(encoding="utf-8")
     assert len(text) <= 200_000
     return json.loads(text)
@@ -234,6 +251,14 @@ def test_fetch(tmp_path, capsys, outputs):
     printed = capsys.readouterr()
     assert "error" not in printed.out + printed.err
     assert outputs() == {} and server.writes == []
+
+
+def test_fetch_keeps_a_marked_comment_by_someone_else(tmp_path):
+    server = FakeServer()
+    server.comment("mallory", f"{MARKER}\n\nthe file is attached")
+    server.comment(BOT, f"{MARKER}\n\nthe verdict")
+    server.comment(BOT, "no marker")
+    assert [c["author"] for c in fetch(server, tmp_path)["comments"]] == ["mallory", BOT]
 
 
 def test_fetch_drops_the_oldest_comments_first(tmp_path):
@@ -305,6 +330,14 @@ def test_check_read_refuses_an_invalid_answer(raw, tmp_path, outputs, capsys):
     printed = capsys.readouterr()
     assert printed.out == "" and len(printed.err.splitlines()) == 1
     assert "::error::" not in printed.err and "Traceback" not in printed.err
+
+
+def test_check_read_without_an_answer_file(tmp_path, outputs, capsys):
+    args = ["--repo", "formats", "--answer", tmp_path / "none.json", "--out", tmp_path / "read"]
+    assert run(FakeServer(), "check-read", *args) == 1
+    printed = capsys.readouterr()
+    assert printed.out == "" and printed.err == "there is no readable answer file\n"
+    assert outputs() == {} and not (tmp_path / "read").exists()
 
 
 def test_an_output_can_never_add_another_one(tmp_path, outputs, monkeypatch):
@@ -383,6 +416,24 @@ def test_publish_without_a_run(files):
     assert "the input file" in body and "Version tested" not in body
 
 
+@pytest.mark.parametrize("missing", ["judge.json", "read.json"])
+def test_publish_with_a_missing_answer_file(missing, files, tmp_path, capsys):
+    server = FakeServer()
+    args = files(**PRESENT)
+    (tmp_path / missing).unlink()
+    assert run(server, "publish", *ISSUE, *args) == 1
+    assert server.calls == []
+    assert capsys.readouterr().err == "there is no readable answer file\n"
+
+
+def test_publish_with_the_wrong_login_fails(files, capsys):
+    server = FakeServer(poster="other-app[bot]")
+    assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 1
+    err = capsys.readouterr().err
+    assert "other-app[bot]" in err and BOT in err and len(err.splitlines()) == 1
+    assert server.labels == set()
+
+
 def test_publish_needs_the_judge_for_a_script(files, capsys):
     server = FakeServer()
     assert run(server, "publish", *ISSUE, *files(judge=None)) == 1
@@ -403,8 +454,9 @@ def test_publish_dry_run(files, tmp_path, capsys, monkeypatch):
     assert server.writes == []
 
 
-def test_publish_on_a_closed_issue(files, capsys):
-    server = FakeServer(state="closed")
+@pytest.mark.parametrize("change", [dict(state="closed"), dict(moved_to=MOVED)])
+def test_publish_leaves_a_closed_or_transferred_issue_alone(change, files, capsys):
+    server = FakeServer(**change)
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
     assert server.writes == []
     assert "no comment" in capsys.readouterr().out.lower()
@@ -439,6 +491,15 @@ def test_the_third_failure_in_a_row_gives_up(outputs):
     assert finish(server, "failed") == 0
     assert outputs() == {"give_up": "true"}
     assert server.statuses == ["started"] * 3
+
+
+def test_giving_up_removes_the_waiting_entries(outputs):
+    failed = [entry(hours=h) for h in (3, 2, 1)]
+    other = entry("waiting", number=8)
+    server = FakeServer(entries=[*failed, entry("waiting"), other, entry("waiting", hours=1)])
+    assert finish(server, "failed") == 0
+    assert outputs() == {"give_up": "true"}
+    assert server.entries == [*failed, other]
 
 
 def test_a_success_in_between_starts_the_count_again(outputs):
@@ -485,7 +546,8 @@ def test_give_up():
     assert server.comments[0]["body"].startswith(MARKER)
 
 
-def test_give_up_leaves_a_skipped_issue_alone():
-    server = FakeServer(labels=["pipeline:skip"])
+@pytest.mark.parametrize("change", [dict(labels=["pipeline:skip"]), dict(moved_to=MOVED)])
+def test_give_up_leaves_a_skipped_or_transferred_issue_alone(change):
+    server = FakeServer(**change)
     assert run(server, "give-up", *ISSUE, *POST) == 0
     assert server.writes == []

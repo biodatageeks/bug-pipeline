@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from bugpipe.config import load_config
-from bugpipe.github import Comment, GhError, GitHub, Issue, run_gh
+from bugpipe.github import Comment, GhError, GitHub, Issue, WrongLogin, run_gh
 from fake_gh import FakeGh, failure, http_error, pages
 
 CONFIG = load_config(Path("config/pipeline.toml"))
@@ -25,6 +25,7 @@ def github(answers, login=BOT):
 def issue_json(**change):
     data = {
         "number": 299,
+        "repository_url": f"https://api.github.com/{FORMATS}",
         "title": "Crash",
         "state": "open",
         "user": {"login": "alice", "type": "User"},
@@ -51,8 +52,25 @@ def test_issue():
         labels=frozenset({"bug", "needs-info"}),
         is_open=True,
         is_pull_request=False,
+        is_moved=False,
     )
     assert gh.writes == []
+
+
+@pytest.mark.parametrize(
+    "change,moved",
+    [
+        ({"repository_url": "https://api.github.com/repos/astral-sh/ty", "number": 5298}, True),
+        ({"repository_url": "https://api.github.com/repos/astral-sh/ty"}, True),
+        ({"repository_url": f"https://api.github.com/{FORMATS}-old"}, True),
+        ({"number": 5298}, True),
+        ({"repository_url": f"https://api.github.com/{FORMATS}".upper()}, False),
+    ],
+)
+def test_issue_that_was_transferred(change, moved):
+    # GitHub redirects the read to the new place, and `gh` follows.
+    hub, _ = github({("GET", ISSUE): issue_json(**change)})
+    assert hub.issue("formats", 299).is_moved is moved
 
 
 def test_issue_without_a_body():
@@ -112,7 +130,7 @@ def test_comments_of_every_page():
 def upsert(*comments, login=BOT):
     answers = {
         ("GET", COMMENTS): pages(list(comments[:1]), list(comments[1:])),
-        ("POST", f"{ISSUE}/comments"): {"id": 100},
+        ("POST", f"{ISSUE}/comments"): comment_json(100, login, BODY),
     }
     for c in comments:
         answers["PATCH", f"{FORMATS}/issues/comments/{c['id']}"] = c
@@ -157,6 +175,16 @@ def test_other_comments_are_left_alone(login, body):
 def test_comment_text_is_never_on_the_command_line():
     gh = upsert(comment_json(2, BOT, f"{MARKER}\nold"))
     assert not any("the verdict" in a for _, _, args, _ in gh.calls for a in args)
+
+
+def test_posting_as_another_account_is_an_error():
+    answers = {
+        ("GET", COMMENTS): pages([]),
+        ("POST", f"{ISSUE}/comments"): comment_json(100, BOT, BODY),
+    }
+    hub, _ = github(answers, login="bug-pipeline")
+    with pytest.raises(WrongLogin, match=r"bug-pipeline\[bot\]"):
+        hub.upsert_comment("formats", 299, MARKER, BODY)
 
 
 @pytest.mark.parametrize("login", [None, ""])

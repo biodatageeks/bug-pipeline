@@ -73,15 +73,22 @@ class FakeServer(FakeGh):
     """A small GitHub with one issue, its comments and the `state` branch.
 
     `failures[method, part of the path]` holds answers that are given first,
-    one per call, before the request has any effect.
+    one per call, before the request has any effect. With `moved_to`, a repo and
+    a number, reading the issue gives that other issue, as GitHub does after a
+    transfer. `poster` is the account that posts.
     """
 
     LOGIN = "bug-pipeline[bot]"
 
-    def __init__(self, labels=(), entries=None, fix_prs=(), **issue):
+    def __init__(
+        self, labels=(), entries=None, fix_prs=(), moved_to=None, poster=LOGIN, **issue
+    ):
         super().__init__({})
+        self.poster = poster
+        repo, number = moved_to or ("biodatageeks/polars-bio", 7)
         self.issue = {
-            "number": 7,
+            "number": number,
+            "repository_url": f"https://api.github.com/repos/{repo}",
             "title": "It crashes",
             "state": "open",
             "user": {"login": "alice"},
@@ -147,7 +154,7 @@ class FakeServer(FakeGh):
         if (method, path) == ("GET", f"{issues}/7/comments?per_page=100"):
             return pages(self.comments)
         if (method, path) == ("POST", f"{issues}/7/comments"):
-            self.comment(self.LOGIN, payload["body"])
+            self.comment(self.poster, payload["body"])
             return self.comments[-1]
         if (method, path) == ("POST", f"{issues}/7/labels"):
             self.labels |= set(payload["labels"])

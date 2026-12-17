@@ -7,17 +7,19 @@ printed and never written to $GITHUB_OUTPUT, because some lines have a meaning t
 import argparse
 import json
 import os
+import random
 import re
 import sys
+import time
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import get_args
 
 from bugpipe.comment import MARKER
 from bugpipe.config import load_config
-from bugpipe.github import Comment, GhError, GitHub, Issue, Runner, run_gh
+from bugpipe.github import Comment, GhError, GitHub, Issue, Runner, WrongLogin, run_gh
 from bugpipe.limits import Entry, may_start
 from bugpipe.publish import give_up, publish, skip_reason
 from bugpipe.state import State, StateConflict, StateError
@@ -37,6 +39,7 @@ from bugpipe.verdict import (
 CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 
 SAVE_ATTEMPTS = 5
+RETRY_SECONDS = (0.5, 3.0)  # a random wait, so that two runs do not collide again
 FAILURES_TO_GIVE_UP = 3
 
 # Characters in the file that `fetch` writes, and in the issue text within it.
@@ -49,13 +52,25 @@ class CommandError(Exception):
     """The command cannot do its work. The message is safe to print."""
 
 
+@dataclass(frozen=True)
+class Env:
+    """What a command gets from outside, replaced in tests."""
+
+    runner: Runner
+    now: datetime
+    sleep: Callable[[float], None]
+
+
 def main(
-    argv: list[str] | None = None, runner: Runner = run_gh, now: datetime | None = None
+    argv: list[str] | None = None,
+    runner: Runner = run_gh,
+    now: datetime | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     args = _parser().parse_args(argv)
     try:
-        args.command(args, runner, now or datetime.now(UTC))
-    except (InvalidAnswer, CommandError, GhError, StateError) as e:
+        args.command(args, Env(runner, now or datetime.now(UTC), sleep))
+    except (InvalidAnswer, CommandError, GhError, StateError, WrongLogin) as e:
         print(e, file=sys.stderr)
         return 1
     return 0
@@ -78,6 +93,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = add("fetch", _fetch)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--login", required=True)
 
     p = add("check-read", _check_read, number=False)
     p.add_argument("--answer", type=Path, required=True)
@@ -133,33 +149,36 @@ def _true_or_false(value: bool) -> str:
 # --- the record of runs ---
 
 
-def _update(state: State, now: datetime, change: Callable[[list[Entry]], list[Entry]]) -> None:
+def _update(env: Env, change: Callable[[list[Entry]], list[Entry]]) -> None:
     """Apply `change` to the saved entries, again on the new ones if another run saved first."""
-    for _ in range(SAVE_ATTEMPTS):
+    state = State(runner=env.runner)
+    for attempt in range(SAVE_ATTEMPTS):
+        if attempt:
+            env.sleep(random.uniform(*RETRY_SECONDS))
         before = state.load_entries()
         after = change(before)
         if after == before:
             return
         try:
-            state.save_entries(after, now)
+            state.save_entries(after, env.now)
             return
         except StateConflict:
             continue
     raise CommandError("the state was changed by another run on every attempt to save it")
 
 
-def _admit(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _admit(args: argparse.Namespace, env: Env) -> None:
     """decide whether a triage may start, and record it"""
-    start, reason = _decide(args, runner, now)
+    start, reason = _decide(args, env)
     _output(start=_true_or_false(start))
     print(f"{'Started' if start else 'Not started'}: {reason}.")
 
 
-def _decide(args: argparse.Namespace, runner: Runner, now: datetime) -> tuple[bool, str]:
+def _decide(args: argparse.Namespace, env: Env) -> tuple[bool, str]:
     if not args.dry_run and os.environ.get("PIPELINE_ENABLED") != "true":
         return False, "the pipeline is switched off"
     config = load_config(CONFIG_FILE)
-    issue = GitHub(config, runner=runner).issue(args.repo, args.number)
+    issue = GitHub(config, runner=env.runner).issue(args.repo, args.number)
     reason = skip_reason(issue)
     if reason:
         return False, reason
@@ -170,20 +189,20 @@ def _decide(args: argparse.Namespace, runner: Runner, now: datetime) -> tuple[bo
 
     def change(entries: list[Entry]) -> list[Entry]:
         nonlocal start
-        start = may_start(entries, issue.author, now, config)
+        start = may_start(entries, issue.author, env.now, config)
         waiting = [e for e in entries if _is_of(e, args) and e.status == "waiting"]
         if start:
-            started = Entry(args.repo, args.number, issue.author, now, "started")
+            started = Entry(args.repo, args.number, issue.author, env.now, "started")
             return [e for e in entries if e not in waiting] + [started]
         if waiting:
             return entries
-        return [*entries, Entry(args.repo, args.number, issue.author, now, "waiting")]
+        return [*entries, Entry(args.repo, args.number, issue.author, env.now, "waiting")]
 
-    _update(State(runner=runner), now, change)
+    _update(env, change)
     return start, "within the limits" if start else "over the limit of the day, so it waits"
 
 
-def _finish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _finish(args: argparse.Namespace, env: Env) -> None:
     """record how a triage that was started has ended"""
     giving_up = False
 
@@ -203,11 +222,14 @@ def _finish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
             if e.status != "waiting":
                 failures = failures + 1 if e.status == "started" else 0
         giving_up = failures >= FAILURES_TO_GIVE_UP
-        if giving_up or any(e.status == "waiting" for e in runs):
+        waiting = [e for e in runs if e.status == "waiting"]
+        if giving_up:
+            return [e for e in entries if e not in waiting]
+        if waiting:
             return entries
-        return [*entries, Entry(args.repo, args.number, newest.reporter, now, "waiting")]
+        return [*entries, Entry(args.repo, args.number, newest.reporter, env.now, "waiting")]
 
-    _update(State(runner=runner), now, change)
+    _update(env, change)
     _output(give_up=_true_or_false(giving_up))
 
 
@@ -218,11 +240,11 @@ def _is_of(entry: Entry, args: argparse.Namespace) -> bool:
 # --- Claude's input and answer ---
 
 
-def _fetch(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _fetch(args: argparse.Namespace, env: Env) -> None:
     """write the issue and its comments to a JSON file"""
-    hub = GitHub(load_config(CONFIG_FILE), runner=runner)
+    hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     issue = hub.issue(args.repo, args.number)
-    comments = [c for c in hub.comments(args.repo, args.number) if not c.body.startswith(MARKER)]
+    comments = [c for c in hub.comments(args.repo, args.number) if not hub.is_own(c, MARKER)]
     args.out.write_text(_report(args.repo, issue, comments), encoding="utf-8")
 
 
@@ -281,9 +303,11 @@ def _read_answer(file: Path) -> str:
         return file.read_bytes().decode()
     except UnicodeDecodeError:
         raise InvalidAnswer("answer is not valid UTF-8") from None
+    except OSError:
+        raise InvalidAnswer("there is no readable answer file") from None
 
 
-def _check_read(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _check_read(args: argparse.Namespace, env: Env) -> None:
     """check Claude's reading of the issue and write the script for the next job"""
     read = parse_read(_read_answer(args.answer), args.repo)
     has_script = read.kind == "bug"
@@ -323,11 +347,11 @@ def _judged(args: argparse.Namespace, read: ReadResult) -> tuple[Verdict, list[R
     return verdict, []
 
 
-def _publish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _publish(args: argparse.Namespace, env: Env) -> None:
     """write the verdict to the issue"""
     read = parse_read(_read_answer(args.read), args.repo)
     verdict, runs = _judged(args, read)
-    hub = GitHub(load_config(CONFIG_FILE), args.login, runner)
+    hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     text = publish(hub, args.repo, args.number, verdict, runs, read, args.run_url, args.dry_run)
     if args.dry_run:
         _append("GITHUB_STEP_SUMMARY", text or "Nothing would be written to this issue.\n")
@@ -335,8 +359,8 @@ def _publish(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
         print("Comment written." if text else "No comment written.")
 
 
-def _give_up(args: argparse.Namespace, runner: Runner, now: datetime) -> None:
+def _give_up(args: argparse.Namespace, env: Env) -> None:
     """tell the reporter that a maintainer takes over"""
-    hub = GitHub(load_config(CONFIG_FILE), args.login, runner)
+    hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     written = give_up(hub, args.repo, args.number, args.run_url)
     print("Comment written." if written else "No comment written.")

@@ -62,6 +62,10 @@ class GhError(Exception):
         self.status = status
 
 
+class WrongLogin(Exception):
+    """Comments are posted by another account than the caller said."""
+
+
 @dataclass(frozen=True)
 class Issue:
     number: int
@@ -71,6 +75,7 @@ class Issue:
     labels: frozenset[str]
     is_open: bool
     is_pull_request: bool
+    is_moved: bool  # transferred: this is the issue at its new place, with other numbers
 
 
 @dataclass(frozen=True)
@@ -115,7 +120,7 @@ class GitHub:
     """Issues and pull requests of the repositories in the settings.
 
     `login` is the account that posts comments, for a GitHub App
-    "<app-slug>[bot]". Only `own_comment` and `upsert_comment` need it.
+    "<app-slug>[bot]". Only the methods about its own comments need it.
     """
 
     def __init__(self, config: Config, login: str | None = None, runner: Runner = run_gh) -> None:
@@ -130,7 +135,10 @@ class GitHub:
             raise ValueError(f"unknown repo {repo!r}") from None
 
     def issue(self, repo: str, n: int) -> Issue:
-        data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/issues/{n:d}")
+        path = f"repos/{self._full_name(repo)}"
+        data = api(self._runner, "GET", f"{path}/issues/{n:d}")
+        # GitHub redirects the read of a transferred issue to its new place.
+        same_repo = data["repository_url"].lower().endswith(f"/{path}".lower())
         return Issue(
             number=data["number"],
             title=data["title"],
@@ -139,6 +147,7 @@ class GitHub:
             labels=frozenset(label["name"] for label in data["labels"]),
             is_open=data["state"] == "open",
             is_pull_request="pull_request" in data,
+            is_moved=not same_repo or data["number"] != n,
         )
 
     def comments(self, repo: str, n: int) -> list[Comment]:
@@ -188,23 +197,27 @@ class GitHub:
                 if e.status != 404 or label in self.issue(repo, n).labels:
                     raise
 
-    def own_comment(self, repo: str, n: int, marker: str) -> Comment | None:
-        """The newest comment this account posted earlier that starts with the marker.
+    def _posting_login(self) -> str:
+        if not self._login:
+            raise ValueError("this needs the login of the posting account")
+        return self._login
+
+    def is_own(self, comment: Comment, marker: str) -> bool:
+        """Whether this account posted the comment and it starts with the marker.
 
         Anyone can write a comment with the marker, so the author must match too.
         """
-        if not self._login:
-            raise ValueError("finding the earlier comment needs the login of the posting account")
-        earlier = [
-            c
-            for c in self.comments(repo, n)
-            if c.author == self._login and c.body.startswith(marker)
-        ]
+        return comment.author == self._posting_login() and comment.body.startswith(marker)
+
+    def own_comment(self, repo: str, n: int, marker: str) -> Comment | None:
+        """The newest comment this account posted earlier that starts with the marker."""
+        earlier = [c for c in self.comments(repo, n) if self.is_own(c, marker)]
         # Ids grow over time, so the highest one is the newest comment.
         return max(earlier, key=lambda c: c.id, default=None)
 
     def upsert_comment(self, repo: str, n: int, marker: str, body: str) -> None:
         """Replace the comment this account posted earlier, or post the first one."""
+        login = self._posting_login()
         if not marker or not body.startswith(marker):
             raise ValueError("the comment must start with the marker")
         base = f"repos/{self._full_name(repo)}/issues"
@@ -212,4 +225,10 @@ class GitHub:
         if earlier:
             api(self._runner, "PATCH", f"{base}/comments/{earlier.id}", {"body": body})
         else:
-            api(self._runner, "POST", f"{base}/{n:d}/comments", {"body": body})
+            posted = api(self._runner, "POST", f"{base}/{n:d}/comments", {"body": body})
+            author = _login(posted["user"])
+            if author != login:
+                # The comment would not be found again, and every run would add one more.
+                raise WrongLogin(
+                    f"the comment was posted by {author}, but the login given is {login}"
+                )

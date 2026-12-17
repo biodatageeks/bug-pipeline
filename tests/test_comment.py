@@ -476,6 +476,12 @@ def test_open_fixes_are_linked_in_one_sentence():
     assert "fix open" not in render(verdict(), RUNS, READ, URL, PB)
 
 
+def test_with_an_open_fix_the_size_is_left_out():
+    body = render(verdict(size="M"), RUNS, READ, URL, PB, fix_prs=[12])
+    assert "size" not in body
+    assert "it looks like a change in datafusion-bio-formats." in body
+
+
 def test_at_most_five_open_fixes_are_shown():
     body = render(verdict(), RUNS, READ, URL, PB, fix_prs=list(range(101, 109)))
     assert "#101, #102, #103, #104, #105 and 3 more." in body

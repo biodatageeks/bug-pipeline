@@ -134,10 +134,10 @@ def _repo_words(repos: tuple[str, ...]) -> str:
     return " and ".join(_REPOS[r] for r in repos)
 
 
-def _opening(v: Verdict, issue_repo: str) -> str:
+def _opening(v: Verdict, issue_repo: str, fix_open: bool) -> str:
     o = v.outcome
     if o == "reproduced":
-        size = f"size {v.size} " if v.size else ""
+        size = f"size {v.size} " if v.size and not fix_open else ""
         where = f" in {_repo_words(v.repos)}" if v.repos else ""
         return (
             "Thanks for the report. I could reproduce this bug, and it looks like a "
@@ -283,7 +283,7 @@ def render(
     """The comment text. `fix_prs` are open pull requests in the repo of the issue."""
     if issue_repo not in ISSUE_REPOS:
         raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
-    sections = [MARKER, _opening(v, issue_repo)]
+    sections = [MARKER, _opening(v, issue_repo, bool(fix_prs))]
     if fix_prs:
         sections.append(_open_fixes(fix_prs))
     if runs:
