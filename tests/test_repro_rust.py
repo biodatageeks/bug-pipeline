@@ -424,7 +424,9 @@ def containers(image):
     """Needs the image, and fails the test if anything is left in Docker."""
     before = docker_objects()
     yield
-    assert docker_objects() <= before
+    # Leave out those of run.sh, which may be in use on the same machine.
+    left = docker_objects() - before
+    assert {name for name in left if name.startswith(IMAGE)} == set()
 
 
 @docker
