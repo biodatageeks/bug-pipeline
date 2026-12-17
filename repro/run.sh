@@ -5,7 +5,8 @@
 #
 # Writes to <out-dir>:
 #   status      present (a run exited 42), absent (all runs exited 0) or error
-#   output.txt  the last 20,000 bytes printed by the run that decided the status
+#   output.txt  the last 20,000 bytes printed by the run that decided the status;
+#               if a time limit was reached, the last line says so
 #
 # Exits 0 whatever the status is, and non-zero only if <out-dir> cannot be
 # written or the call is interrupted.
@@ -23,6 +24,12 @@ export LC_ALL=C
 readonly MAX_OUTPUT_BYTES=20000
 readonly INSTALL_TIMEOUT_SECONDS=300
 readonly BUG_PRESENT=42
+# How long a Docker client may take to end after its container is removed, and
+# how long clean-up is tried.
+readonly GRACE_SECONDS=30
+readonly DOCKER_COMMAND_SECONDS=10
+# How long to look for containers that Docker creates after its client is gone.
+readonly LATE_CONTAINER_SECONDS=3
 
 image=${REPRO_IMAGE:-bug-pipeline-repro}
 timeout_seconds=${REPRO_TIMEOUT_SECONDS:-1200}
@@ -30,8 +37,15 @@ memory=${REPRO_MEMORY:-12g}
 
 work=      # temporary folder; its name is also the prefix of all Docker names
 volume=    # holds the installed polars-bio
-container= # the container that may exist right now
-client=    # process that ends when the output of that container ends
+container= # the last container that was started
+
+# Empty values win over the proxies in the Docker client configuration, which
+# may contain a password.
+no_proxies=()
+for name in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY \
+  http_proxy https_proxy ftp_proxy no_proxy all_proxy; do
+  no_proxies+=(--env "$name=")
+done
 
 # finish <status> <file with the output>
 finish() {
@@ -48,27 +62,80 @@ refuse() {
   finish error "$work/message"
 }
 
-# Docker may still be creating the container when it is told to remove it, so
-# try until the client is gone, and once more after that.
-remove_container() {
-  while [ -n "$client" ] && kill -0 "$client" 2>/dev/null; do
-    docker rm --force "$container" >/dev/null 2>&1
-    sleep 0.1
+# add_time_limit_line <file> <seconds>: keeps the file within MAX_OUTPUT_BYTES
+add_time_limit_line() {
+  local line="run.sh: stopped at the time limit of $2 seconds"
+  {
+    tail -c $((MAX_OUTPUT_BYTES - ${#line} - 2)) "$1"
+    if [ -s "$1" ] && [ "$(tail -c 1 "$1" | wc -l)" -eq 0 ]; then
+      echo
+    fi
+    echo "$line"
+  } >"$1.new"
+  mv "$1.new" "$1"
+}
+
+# docker_command <arguments>...: killed if Docker does not answer in time
+docker_command() {
+  local give_up=$((SECONDS + DOCKER_COMMAND_SECONDS)) pid
+  docker "$@" </dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS > give_up)); then
+      kill -KILL "$pid"
+      break
+    fi
+    sleep 0.02
   done
-  if [ -n "$container" ]; then
-    docker rm --force "$container" >/dev/null 2>&1
-  fi
-  client=
-  container=
+  wait "$pid" 2>/dev/null
+}
+
+# Remove the container and wait for its client, but not forever. Docker may
+# still be creating the container, so try until the client is gone, and once
+# more after that.
+remove_container() {
+  local give_up=$((SECONDS + GRACE_SECONDS)) group
+  while [ -n "$(jobs -rp)" ]; do
+    if ((SECONDS > give_up)); then
+      echo "run.sh: the Docker client does not end, killing it" >&2
+      for group in $(jobs -rp); do
+        kill -KILL -- "-$group"
+      done
+      break
+    fi
+    docker_command rm --force "$container" >/dev/null 2>&1
+    sleep 0.05
+  done
+  docker_command rm --force "$container" >/dev/null 2>&1
 }
 
 # shellcheck disable=SC2329 # called by the trap
 clean_up() {
+  local exit_status=$? settled=-1 give_up
   trap '' HUP INT TERM
-  remove_container
+  set +m
+  if ((exit_status > 128)); then
+    # The signal may have hit the Docker client too, while Docker goes on.
+    settled=$((SECONDS + LATE_CONTAINER_SECONDS))
+  fi
+  if [ -n "$container" ]; then
+    remove_container
+  fi
   if [ -n "$volume" ]; then
-    docker volume rm --force "$volume" >/dev/null ||
-      echo "run.sh: could not remove the volume $volume" >&2
+    give_up=$((SECONDS + GRACE_SECONDS))
+    # Docker keeps a volume as long as any container uses it, so once the
+    # volume is gone, the container is gone too.
+    until docker_command volume rm --force "$volume" >/dev/null 2>&1 &&
+      ((SECONDS > settled)); do
+      if ((SECONDS > give_up)); then
+        echo "run.sh: could not remove $container and the volume $volume" >&2
+        break
+      fi
+      if [ -n "$container" ]; then
+        docker_command rm --force "$container" >/dev/null 2>&1
+      fi
+      sleep 0.1
+    done
   fi
   if [ -n "$work" ]; then
     rm -rf "$work"
@@ -83,21 +150,24 @@ run_container() {
   exit_code=
   rm -f "$work/exit_code"
   container=$volume-$name
+  # Job control gives the client its own process group, so that a signal to the
+  # group of run.sh does not end the client before the container is removed.
   # Docker stores no log, and tail keeps only the end in memory.
+  set -m
   {
     docker run --rm --init --pull never --log-driver none --name "$container" \
       --cap-drop ALL --security-opt no-new-privileges --read-only \
-      --tmpfs /tmp:size=4g --memory "$memory" --pids-limit 512 "$@" 2>&1
+      --tmpfs /tmp:size=4g --memory "$memory" --memory-swap "$memory" \
+      --pids-limit 512 "${no_proxies[@]}" "$@" 2>&1
     echo "$?" >"$work/exit_code"
   } </dev/null | tail -c "$MAX_OUTPUT_BYTES" >"$output" &
-  client=$!
-  while kill -0 "$client" 2>/dev/null; do
+  set +m
+  while [ -n "$(jobs -rp)" ]; do
     if ((SECONDS > deadline)); then
       exit_code="timeout"
-      echo "run.sh: time limit reached, stopping $name" >&2
       break
     fi
-    sleep 0.1
+    sleep 0.05
   done
   remove_container
   if [ -z "$exit_code" ]; then
@@ -163,7 +233,7 @@ else
 fi
 
 volume=${work##*/}
-if ! docker volume create "$volume" >"$work/output" 2>&1; then
+if ! docker_command volume create "$volume" >"$work/output" 2>&1; then
   finish error "$work/output"
 fi
 
@@ -173,6 +243,9 @@ run_container install $((SECONDS + INSTALL_TIMEOUT_SECONDS)) "$work/output" \
   "$image" \
   pip install --no-cache-dir --disable-pip-version-check --only-binary :all: \
   "$requirement"
+if [ "$exit_code" = timeout ]; then
+  add_time_limit_line "$work/output" "$INSTALL_TIMEOUT_SECONDS"
+fi
 if [ "$exit_code" != 0 ]; then
   finish error "$work/output"
 fi
@@ -195,6 +268,7 @@ for ((i = 1; i <= repeat; i++)); do
     fi
   fi
   if [ "$exit_code" = timeout ]; then
+    add_time_limit_line "$work/deciding_output" "$timeout_seconds"
     break
   fi
 done

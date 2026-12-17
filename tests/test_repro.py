@@ -4,7 +4,10 @@ Tests marked `docker` run real containers and install polars-bio from PyPI.
 The others either stop before Docker is used or replace it with a stub.
 """
 
+import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import time
@@ -31,6 +34,10 @@ class Result:
     seconds: float
 
 
+def time_limit_line(seconds: int) -> str:
+    return f"run.sh: stopped at the time limit of {seconds} seconds\n"
+
+
 def read_status(out_dir: Path) -> str:
     return (out_dir / "status").read_text().strip()
 
@@ -39,14 +46,14 @@ def read_status(out_dir: Path) -> str:
 def run(tmp_path):
     """Run run.sh on some code and read what it wrote."""
 
-    def _run(code, *, package=VERSION, repeat=1, **env) -> Result:
+    def _run(code, *, package=VERSION, repeat=1, run_sh=RUN_SH, **env) -> Result:
         script = tmp_path / "script.py"
         script.write_text(code)
         script.chmod(0o600)  # the container user is not the owner
         out_dir = tmp_path / "out"
         start = time.monotonic()
         subprocess.run(
-            [RUN_SH, str(package), script, str(repeat), out_dir],
+            [run_sh, str(package), script, str(repeat), out_dir],
             env=os.environ | env,
             check=True,
             timeout=600,
@@ -119,45 +126,138 @@ def test_output_folder_that_cannot_be_written(tmp_path):
         assert done.stderr
 
 
-# Repeats, with a stub in place of Docker
+# A stub in place of Docker
+
+
+@pytest.fixture
+def stub_docker(tmp_path):
+    """Put a `docker` command in front of the real one; returns the new PATH.
+
+    The body is bash. $phase is "install" or "script" for `docker run`, and
+    otherwise empty.
+    """
+
+    def _stub(body: str) -> str:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "docker"
+        stub.write_text(
+            """#!/bin/bash
+phase=
+case "$*" in
+  run*/repro/script.py*) phase=script ;;
+  run*) phase=install ;;
+esac
+"""
+            + body
+        )
+        stub.chmod(0o755)
+        return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+    return _stub
+
+
+def with_constants(tmp_path: Path, **constants: int) -> Path:
+    """A copy of run.sh with other values for its constants."""
+    text = RUN_SH.read_text()
+    for name, value in constants.items():
+        text, count = re.subn(
+            rf"^readonly {name}=\d+$", f"readonly {name}={value}", text, flags=re.M
+        )
+        assert count == 1, name
+    copy = tmp_path / "run.sh"
+    copy.write_text(text)
+    copy.chmod(0o755)
+    return copy
 
 
 @pytest.mark.parametrize(
     "exit_codes,status,deciding_run",
     [
         ([0, 0, 0], "absent", 3),
-        ([0, 0, 42, 1], "present", 3),
-        ([1, 0, 42], "present", 3),
+        ([0, 42, 1], "present", 2),
+        ([1, 42], "present", 2),
         ([0, 1, 0, 2], "error", 2),
         ([125], "error", 1),
         ([127], "error", 1),
         ([139], "error", 1),
     ],
 )
-def test_run_that_decides(run, tmp_path, exit_codes, status, deciding_run):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+def test_run_that_decides(
+    run, stub_docker, tmp_path, exit_codes, status, deciding_run
+):
     (tmp_path / "codes").write_text("".join(f"{code}\n" for code in exit_codes))
-    stub = bin_dir / "docker"
-    stub.write_text(
-        f"""#!/bin/bash
-case "$*" in
-  run*script.py*)
-    echo x >>"{tmp_path}/runs"
-    number=$(($(wc -l <"{tmp_path}/runs")))
-    echo "run $number"
-    exit "$(sed -n "${{number}}p" "{tmp_path}/codes")"
-    ;;
-esac
+    path = stub_docker(
+        f"""
+if [ "$phase" = script ]; then
+  echo x >>"{tmp_path}/runs"
+  number=$(($(wc -l <"{tmp_path}/runs")))
+  echo "run $number"
+  exit "$(sed -n "${{number}}p" "{tmp_path}/codes")"
+fi
 """
     )
-    stub.chmod(0o755)
-    result = run(
-        "", repeat=len(exit_codes), PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-    )
+    result = run("", repeat=len(exit_codes), PATH=path)
     assert (result.status, result.output) == (status, f"run {deciding_run}\n")
     runs = len((tmp_path / "runs").read_text().splitlines())
     assert runs == (deciding_run if status == "present" else len(exit_codes))
+
+
+@docker  # needs no Docker, but takes too long for the plain suite
+def test_docker_client_that_hangs(run, stub_docker, tmp_path):
+    path = stub_docker(
+        """
+trap '' HUP INT TERM
+if [ "$phase" = script ] || [ "$1" = rm ]; then
+  while true; do sleep 1; done
+fi
+"""
+    )
+    run_sh = with_constants(tmp_path, GRACE_SECONDS=1, DOCKER_COMMAND_SECONDS=1)
+    result = run("", run_sh=run_sh, PATH=path, REPRO_TIMEOUT_SECONDS="1")
+    assert (result.status, result.output) == ("error", time_limit_line(1))
+    assert result.seconds < 30
+
+
+def test_time_limit_of_the_install_step(run, stub_docker, tmp_path):
+    # `docker rm` ends the install, as it does with a real container.
+    path = stub_docker(
+        f"""
+if [ "$phase" = install ]; then
+  printf 'Collecting polars-bio'
+  until [ -e "{tmp_path}/removed" ]; do sleep 0.1; done
+  exit 137
+elif [ "$1" = rm ]; then
+  touch "{tmp_path}/removed"
+fi
+"""
+    )
+    run_sh = with_constants(tmp_path, INSTALL_TIMEOUT_SECONDS=1)
+    result = run("", run_sh=run_sh, PATH=path)
+    assert result.status == "error"
+    assert result.output == "Collecting polars-bio\n" + time_limit_line(1)
+
+
+def test_time_limit_after_an_earlier_error(run, stub_docker, tmp_path):
+    path = stub_docker(
+        f"""
+if [ "$1" = rm ] && [ -e "{tmp_path}/second" ]; then
+  touch "{tmp_path}/removed"
+elif [ "$phase" = script ] && [ ! -e "{tmp_path}/first" ]; then
+  touch "{tmp_path}/first"
+  echo "first error"
+  exit 1
+elif [ "$phase" = script ]; then
+  touch "{tmp_path}/second"
+  echo "second run"
+  until [ -e "{tmp_path}/removed" ]; do sleep 0.1; done
+  exit 137
+fi
+"""
+    )
+    result = run("", repeat=3, PATH=path, REPRO_TIMEOUT_SECONDS="1")
+    assert result.status == "error"
+    assert result.output == "first error\n" + time_limit_line(1)
 
 
 # Real containers
@@ -190,6 +290,25 @@ def containers(image):
     assert docker_objects() <= before
 
 
+@pytest.fixture
+def small_wheel(tmp_path) -> Path:
+    """Takes the place of polars-bio where the test is not about the package."""
+    wheel = tmp_path / "polars_bio-9.9.9-py3-none-any.whl"
+    info = "polars_bio-9.9.9.dist-info"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("polars_bio/__init__.py", "origin = 'this wheel'\n")
+        archive.writestr(
+            f"{info}/METADATA", "Metadata-Version: 2.1\nName: polars-bio\nVersion: 9.9.9\n"
+        )
+        archive.writestr(
+            f"{info}/WHEEL",
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        archive.writestr(f"{info}/RECORD", "")
+    wheel.chmod(0o600)  # the container user is not the owner
+    return wheel
+
+
 @docker
 @pytest.mark.parametrize(
     "code,status,env",
@@ -207,6 +326,7 @@ def test_status(containers, run, code, status, env):
     result = run(code, **env)
     assert result.status == status, result.output
     assert result.size <= MAX_OUTPUT
+    assert result.output.endswith(time_limit_line(5)) == bool(env)
 
 
 @docker
@@ -221,17 +341,80 @@ def test_container_sees_no_secrets(containers, run, monkeypatch):
 
 
 @docker
-def test_container_is_locked_down(containers, run):
+def test_docker_client_proxies_stay_outside(containers, run, small_wheel, tmp_path):
+    address = "http://user:marker-value@proxy.invalid:3128"
+    names = ("httpProxy", "httpsProxy", "ftpProxy", "noProxy", "allProxy")
+    config = tmp_path / "docker-config"
+    config.mkdir()
+    (config / "config.json").write_text(
+        json.dumps({"proxies": {"default": dict.fromkeys(names, address)}})
+    )
+    # The current context is part of the configuration that is replaced here.
+    host = subprocess.run(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    result = run(
+        "import os; print({k: v for k, v in os.environ.items() if 'proxy' in k.lower()})",
+        package=small_wheel,
+        DOCKER_CONFIG=str(config),
+        DOCKER_HOST=host,
+    )
+    assert result.status == "absent", result.output
+    assert "marker-value" not in result.output
+
+
+MEMORY = 12 * 2**30
+
+
+@docker
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ("os.getuid() != 0 and os.geteuid() != 0", True),
+        ("read_only('/')", True),
+        ("read_only('/opt/polars-bio')", True),
+        ("read_only('/repro/script.py')", True),
+        ("size('/tmp')", 4 * 2**30),
+        ("cgroup('memory.max')", str(MEMORY)),
+        ("cgroup('memory.swap.max')", "0"),
+        ("cgroup('pids.max')", "512"),
+        ("(status('CapEff'), status('CapBnd'))", ("0" * 16, "0" * 16)),
+        ("status('NoNewPrivs')", "1"),
+    ],
+)
+def test_container_is_locked_down(containers, run, small_wheel, expression, expected):
+    result = run(
+        f"""
+import os
+
+def read_only(path):
+    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+
+def size(path):
+    return os.statvfs(path).f_blocks * os.statvfs(path).f_frsize
+
+def cgroup(name):
+    return open("/sys/fs/cgroup/" + name).read().strip()
+
+def status(name):
+    lines = open("/proc/self/status").read().splitlines()
+    return dict(line.split(":", 1) for line in lines)[name].strip()
+
+print({expression})
+""",
+        package=small_wheel,
+    )
+    assert (result.status, result.output) == ("absent", f"{expected}\n")
+
+
+@docker
+def test_script_and_package_cannot_be_changed(containers, run):
     result = run(
         """
-import os, pathlib, polars_bio
-
-assert os.getuid() != 0 and os.geteuid() != 0
-status = dict(
-    line.split(":", 1) for line in open("/proc/self/status").read().splitlines()
-)
-assert int(status["CapEff"], 16) == int(status["CapBnd"], 16) == 0
-assert int(status["NoNewPrivs"]) == 1
+import pathlib, polars_bio
 
 package = pathlib.Path(polars_bio.__file__)
 for path in (pathlib.Path(__file__), package, package.with_name("new.py")):
@@ -277,6 +460,7 @@ def test_endless_output_keeps_the_end(containers, run):
     )
     assert result.status == "error"
     assert 0 < result.size <= MAX_OUTPUT
+    assert result.output.endswith("\n" + time_limit_line(5))
     # 10,000 numbers are far more than 20,000 bytes, so the start is gone.
     assert int(result.output.splitlines()[1]) > 10_000
 
@@ -323,21 +507,8 @@ def test_time_limit_covers_all_repeats(containers, run):
 
 
 @docker
-def test_wheel_file(containers, run, tmp_path):
-    wheel = tmp_path / "polars_bio-9.9.9-py3-none-any.whl"
-    info = "polars_bio-9.9.9.dist-info"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("polars_bio/__init__.py", "origin = 'this wheel'\n")
-        archive.writestr(
-            f"{info}/METADATA", "Metadata-Version: 2.1\nName: polars-bio\nVersion: 9.9.9\n"
-        )
-        archive.writestr(
-            f"{info}/WHEEL",
-            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-        )
-        archive.writestr(f"{info}/RECORD", "")
-    wheel.chmod(0o600)
-    result = run("import polars_bio; print(polars_bio.origin)", package=wheel)
+def test_wheel_file(containers, run, small_wheel):
+    result = run("import polars_bio; print(polars_bio.origin)", package=small_wheel)
     assert (result.status, result.output) == ("absent", "this wheel\n")
 
 
@@ -362,7 +533,12 @@ def test_interruption_leaves_nothing(containers, tmp_path, stop):
     script.write_text("import time; print('started'); time.sleep(600)")
     out_dir = tmp_path / "out"
     before = docker_objects()
-    process = subprocess.Popen([RUN_SH, VERSION, script, "1", out_dir])
+    process = subprocess.Popen(
+        [RUN_SH, VERSION, script, "1", out_dir],
+        # bash cannot trap a signal that was ignored when it started, as SIGINT
+        # is when the tests run in the background of a script.
+        preexec_fn=lambda: signal.signal(stop, signal.SIG_DFL),
+    )
     try:
         deadline = time.monotonic() + 300
         while not any("-script-" in name for name in docker_objects() - before):
@@ -373,3 +549,98 @@ def test_interruption_leaves_nothing(containers, tmp_path, stop):
     finally:
         process.kill()
     assert read_status(out_dir) == "error"
+
+
+@docker
+@pytest.mark.parametrize("phase", ["install", "script"])
+def test_group_signal_while_docker_creates_a_container(
+    containers, stub_docker, small_wheel, tmp_path, phase
+):
+    """GNU timeout and others signal run.sh and the Docker client together."""
+    started = tmp_path / "started"
+    path = stub_docker(
+        f"""
+if [ "$phase" = {phase} ]; then
+  touch "{started}"
+fi
+exec "{shutil.which("docker")}" "$@"
+"""
+    )
+    script = tmp_path / "script.py"
+    script.write_text("import time; time.sleep(600)")
+    before = docker_objects()
+    for delay in (0, 0.04, 0.06, 0.08, 0.1):
+        started.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            [RUN_SH, small_wheel, script, "1", tmp_path / "out"],
+            env=os.environ | {"PATH": path},
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not started.exists():
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.005)
+            time.sleep(delay)
+            os.killpg(process.pid, signal.SIGTERM)
+            assert process.wait(timeout=90) == 128 + signal.SIGTERM
+        finally:
+            process.kill()
+    time.sleep(2)  # Docker may finish creating a container late
+    assert docker_objects() <= before
+
+
+@docker
+@pytest.mark.parametrize("client_is_signalled", [False, True])
+def test_container_that_docker_creates_late(
+    containers, stub_docker, small_wheel, tmp_path, client_is_signalled
+):
+    """The worst moment: Docker creates it just after it was told to remove it."""
+    started, removed, created = (tmp_path / n for n in ("started", "rm", "created"))
+    real = shutil.which("docker")
+    path = stub_docker(
+        f"""
+wait_for() {{
+  for _ in $(seq 600); do
+    "$@" && return
+    sleep 0.05
+  done
+}}
+container_exists() {{
+  [ -n "$("{real}" ps -aq --filter "name=$name")" ]
+}}
+if [ "$phase" = script ]; then
+  set -m  # this part stands for the Docker daemon: no signal reaches it
+  (wait_for [ -e "{removed}" ]; exec "{real}" "$@") &
+  echo "$$" >"{started}.new"
+  mv "{started}.new" "{started}"
+  wait
+elif [ "$1" = rm ] && [ -e "{started}" ] && [ ! -e "{created}" ]; then
+  name=$3
+  touch "{removed}"
+  wait_for container_exists
+  touch "{created}"
+else
+  exec "{real}" "$@"
+fi
+"""
+    )
+    script = tmp_path / "script.py"
+    script.write_text("import time; time.sleep(600)")
+    process = subprocess.Popen(
+        [RUN_SH, small_wheel, script, "1", tmp_path / "out"],
+        env=os.environ | {"PATH": path},
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGTERM)
+        if client_is_signalled:
+            os.kill(int(started.read_text()), signal.SIGKILL)
+        assert process.wait(timeout=90) == 128 + signal.SIGTERM
+    finally:
+        process.kill()
+    time.sleep(2)

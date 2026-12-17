@@ -26,3 +26,5 @@ The tests that run real containers need Docker and a network connection. They bu
 ```
 uv run pytest -m docker -q
 ```
+
+Run strangers' scripts in CI and not on your laptop: a script in the container has network access and can reach services on your own machine.
