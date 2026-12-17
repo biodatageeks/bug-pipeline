@@ -162,6 +162,7 @@ Also done on 2026-12-17. All times are UTC.
 | --- | --- |
 | 6. CI on a PR of the App | Passed: it starts without an approval |
 | 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. Docker and sudo are out of reach. Much of the home folder and `/opt` had to be closed. |
+| 8. Claude builds polars-bio for Python | Passed: 13 to 15 seconds for a change, about a minute after the first change of the formats version. A build before Claude starts takes 7 minutes. |
 | Codex with a token of the maintainer, approvals, new commits | Not done yet: they wait for the App `biodatageeks-codex-request` |
 
 The temporary workflows and scripts are gone from the files, but remain in the history:
@@ -228,7 +229,7 @@ home folder. With these settings, [the last run](https://github.com/biodatageeks
 | `/tmp`, `/var/tmp`, `/var/crash`, some folders in `/run`, the PHP sessions, a few test files of one Ruby package | yes |
 | New files in `~`, `~/work` and `~/.cargo`, and the downloaded crates in `~/.cargo` | yes |
 | `$RUNNER_TEMP`, `~/actions-runner` | Only seemingly: the command sees an empty folder of its own. A file there [was unchanged](https://github.com/biodatageeks/bug-pipeline/actions/runs/50102169153) afterwards. |
-| `/etc/ssh/ssh_config.d` | Listed in spite of a `deny` rule. Not looked at from outside. |
+| `/etc/ssh/ssh_config.d` | Only seemingly: Claude Code puts an empty folder there. [From outside](https://github.com/biodatageeks/bug-pipeline/actions/runs/50119468631) it belongs to root and was unchanged. |
 | Everything else, also the files that the action uses after Claude (`~/work/_actions`, `~/.bun`) | no |
 
 Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and could not read `/proc/version` or
@@ -243,7 +244,7 @@ Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and cou
   `protobuf-compiler` before.
 - It must run `sudo systemctl disable --now docker.socket docker` before Claude. The sandbox keeps Docker away already, but
   who reaches Docker controls the machine, and the job does not need it.
-- `~/.cache` is closed, so `uv` in a command of Claude needs a cache elsewhere, such as `--cache-dir /tmp/uv-cache`. Not tried.
+- `~/.cache` is closed, so the `env` block of the settings gives `uv` the cache folder `/tmp/uv-cache`.
 - The settings cannot close everything, so this rule stays: after Claude, steps start in `$RUNNER_TEMP`, use `git` only with
   the clean git folder, run no cargo and nothing from the workspace, `~` or `/tmp`, and upload only files that they made in
   `$RUNNER_TEMP`. `git` would obey a planted `.git/config`, Python loads modules from the current folder, uv and cargo
@@ -258,4 +259,54 @@ Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and cou
 
 **Limits of this check.** `cargo check` in polars-bio passed again with the final settings, in 284 seconds. The tests of
 functions were last run before `/opt` and some folders of the home folder were closed. The other crates of functions,
-formats, and the Python build and tests of polars-bio were not tried. The scripts tried the obvious ways only.
+and formats were not tried. For Python see check 8. The scripts tried the obvious ways only.
+
+## 8. Claude builds polars-bio for Python
+
+**Question.** Can Claude change Rust code, build polars-bio with `maturin develop` and run a Python test, all in its sandbox?
+Also when the change is in formats? [Workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/06e6937).
+
+**Result.** Yes, after one change of the settings: `UV_CACHE_DIR` is `/tmp/uv-cache`. [Before that](https://github.com/biodatageeks/bug-pipeline/actions/runs/50119468631), every build
+stopped, because maturin installs with `uv`, whose cache folder is closed. With the new settings a command
+[reached and wrote nothing more](https://github.com/biodatageeks/bug-pipeline/actions/runs/50122894404) than in check 7.
+
+| Build in the [last run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50124528804) | Time | Crates compiled |
+| --- | --- | --- |
+| Before Claude, nothing there yet ([first run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50119468631)) | 404 s | 643 |
+| Before Claude, with a cache from another job | 13 to 17 s, and 28 to 39 s to fetch the cache | 1 |
+| In the sandbox, one line changed in polars-bio | 15 s | 1 |
+| In the sandbox, the first one with formats from a local folder | 63 s | 18 |
+| In the sandbox, one line changed in formats | 14 s, 14 s the second time | 2 |
+
+The 216 tests of `test_bed_regressions.py` and `test_io_fasta.py` took 3 to 7 seconds. Both changed lines were found in the
+built library. `target` grew to 5.6 GB, the virtual environment has 1.5 GB, and 93 GB stayed free.
+
+The whole job needs 9 to 11 minutes before Claude starts, or 3 to 5 with a cache. So 150 minutes for Claude are plenty: ten rounds of
+change, build and these tests take about 4 minutes.
+
+**Three traps**
+
+- **The tests pass after a failed build**, with the library of the build before. Always join both with `&&`.
+- **`maturin develop` fails if nothing has changed** since the last build: `Failed to parse ELF file`. It does so outside the
+  sandbox too, because maturin moves the library away. `touch src/lib.rs` before each build prevents it.
+- **Cargo leaves out a local formats without a warning that stops anything.** The lockfile names the commit of the tag, so the
+  patch is only listed under `patch.unused`, and the tests pass with the old code. `cargo update` for the patched crates is
+  needed, and then a look at `cargo tree`.
+
+**A cache that this job cannot change.** GitHub has a key for it: `cache-mode: read` in the job.
+[Tried](https://github.com/biodatageeks/bug-pipeline/actions/runs/50122990368): the cache was restored, and saving one was refused with `token has no writable scopes`. A job without
+AI on `main` would have to save it. It had 1.4 GB, of 10 GB for the repository, and GitHub deletes what nobody used for 7
+days. It saves about 6 minutes per job, so start without it. `actionlint` 1.7.12 does not know the key.
+
+**For the later plans**
+
+- Python must come from `/usr/bin`. The one that `setup-uv` installs is in `$RUNNER_TEMP`, which the sandbox hides.
+- `UV_LINK_MODE=copy` for the virtual environment. Else its files can be links into uv's cache, and a command that changes them
+  would change the packages of `bugpipe` too.
+- Cargo's settings go into `source/.cargo/config.toml`, which cargo reads in all three repositories.
+- The patch must not contain `Cargo.lock`: the local formats changes it.
+- `cargo update` was refused `api.github.com` and worked all the same.
+
+**Limits of this check.** A local functions was not tried, only formats. The first build was never done in the sandbox. The
+whole Python test suite was not run. Debug information was reduced to line
+numbers for polars-bio, and left out for everything it depends on.
