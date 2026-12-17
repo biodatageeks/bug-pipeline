@@ -5,12 +5,14 @@ shell is involved.
 """
 
 import json
+import random
 import re
 import subprocess
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import sleep
 from typing import Any
 from urllib.parse import quote
 
@@ -35,6 +37,10 @@ TRIAGE_LABELS = frozenset(
         "repo:functions",
     }
 )
+
+# Seconds between the tries of a call. Each is made up to half as long again, at random, so
+# that runs that failed together do not come back together. At most 35 seconds in all.
+PAUSES = (2, 6, 15)
 
 # Takes the arguments after `gh` and the text for stdin.
 Runner = Callable[[list[str], str | None], subprocess.CompletedProcess[str]]
@@ -133,9 +139,17 @@ query($owner: String!, $name: String!, $number: Int!) {
 class GhError(Exception):
     """A call to `gh` failed. The message never contains the request or the answer."""
 
-    def __init__(self, exit_code: int, path: str, status: int | None = None) -> None:
-        http = f" (HTTP {status})" if status else ""
-        super().__init__(f"gh api failed with exit code {exit_code}{http}: {path}")
+    def __init__(
+        self,
+        exit_code: int,
+        call: str,
+        status: int | None = None,
+        why: str = "no HTTP status",
+        attempts: int = 1,
+    ) -> None:
+        why = f"HTTP {status}" if status else why
+        tries = f" ({attempts} attempts)" if attempts > 1 else ""
+        super().__init__(f"gh api failed with exit code {exit_code} ({why}): {call}{tries}")
         self.status = status
 
 
@@ -195,28 +209,77 @@ def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedPro
     )
 
 
-def _call(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> str:
-    result = runner(args, stdin)
-    if result.returncode != 0:
-        status = re.search(r"\(HTTP (\d{3})\)", result.stderr)
-        raise GhError(result.returncode, path, int(status[1]) if status else None)
-    return result.stdout
+def _call(
+    runner: Runner, path: str, args: list[str], stdin: str | None = None, repeat: bool = False
+) -> str:
+    """Run `gh`, and again after a failure that can pass by itself.
+
+    The first try may have worked although its answer is an error. So a POST, which would
+    then be done twice, is tried once, unless `repeat` says that twice is the same as once.
+    After a PUT with a SHA the second try gives 409, see `_update` in cli.py.
+    """
+    method = _method(args)
+    pauses = PAUSES if repeat or method != "POST" else ()
+    for attempt in range(1, len(pauses) + 2):
+        result = runner(args, stdin)
+        if result.returncode == 0:
+            return result.stdout
+        status = _status(result.stderr)
+        # `gh api` writes "gh: " before an error that GitHub answered, which may have no status.
+        # Without both, no answer arrived, or only a part of it. The exit code 4 is a missing token.
+        answered = status or re.search(r"^gh: ", result.stderr, re.MULTILINE)
+        offline = result.returncode == 1 and not answered
+        # A rate limit (403, 429) lasts longer than the pauses.
+        if not (offline or status and status >= 500) or attempt > len(pauses):
+            break
+        sleep(pauses[attempt - 1] * random.uniform(1, 1.5))
+    why = "no HTTP status" + (", probably a network error" if offline else "")
+    raise GhError(result.returncode, f"{method} {path}".strip(), status, why, attempt)
 
 
-def _run(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> Any:
-    answer = _call(runner, path, args, stdin)
+def _method(args: list[str]) -> str:
+    """The HTTP method, or empty for a GraphQL query and a download, which only read.
+
+    Whatever else does not name its method first counts as a POST, which is not repeated.
+    """
+    if args[1] == "--method":
+        return args[2].upper()
+    if args[:2] == ["run", "download"]:
+        return ""
+    if args[:2] == ["api", "graphql"]:
+        text = "".join(a.removeprefix("query=") for a in args if a.startswith("query=")).lstrip()
+        if text.startswith("query") and not re.search(r"\bmutation\b", text):
+            return ""
+    return "POST"
+
+
+def _status(stderr: str) -> int | None:
+    """The HTTP status in an error of `gh`.
+
+    `gh api` ends with "<message> (HTTP 502)", or is only "gh: HTTP 502" when the answer is
+    not JSON, as from a gateway. `gh run download` says "HTTP 502: <message>".
+    """
+    found = re.findall(r"\bHTTP ([0-9]{3})\b", stderr)
+    return int(found[-1]) if found else None
+
+
+def _run(
+    runner: Runner, path: str, args: list[str], stdin: str | None = None, repeat: bool = False
+) -> Any:
+    answer = _call(runner, path, args, stdin, repeat)
     try:
         return json.loads(answer)
     except ValueError:
-        raise GhError(0, path) from None
+        call = f"{_method(args)} {path}".strip()
+        raise GhError(0, call, why="the answer is not JSON") from None
 
 
-def api(runner: Runner, method: str, path: str, payload: Any = None) -> Any:
-    """Call the REST API once and return the decoded answer."""
+def api(runner: Runner, method: str, path: str, payload: Any = None, repeat: bool = False) -> Any:
+    """Call the REST API and return the decoded answer. For `repeat` see `_call`."""
     args = ["api", "--method", method, path]
     if payload is None:
-        return _run(runner, path, args)
-    return _run(runner, path, [*args, "--input", "-"], json.dumps(payload))
+        return _run(runner, path, args, repeat=repeat)
+    return _run(runner, path, [*args, "--input", "-"], json.dumps(payload), repeat)
 
 
 def start_triage(runner: Runner, repo: str, number: int) -> None:
@@ -460,12 +523,13 @@ class GitHub:
             raise ValueError(f"label both added and removed: {sorted(add & remove)}")
         path = f"repos/{self._full_name(repo)}/issues/{n:d}/labels"
         if add:
-            api(self._runner, "POST", path, {"labels": sorted(add)})
+            api(self._runner, "POST", path, {"labels": sorted(add)}, repeat=True)
         for label in sorted(remove):
             try:
                 api(self._runner, "DELETE", f"{path}/{quote(label, safe='')}")
             except GhError as e:
-                # 404 can mean that the label is not set, which is fine.
+                # 404 can mean that the label is not set, which is fine, also after a first
+                # try that worked.
                 if e.status != 404 or label in self.issue(repo, n).labels:
                     raise
 
@@ -485,7 +549,11 @@ class GitHub:
         return f"https://github.com/{self._full_name(repo)}/issues/{n:d}#issuecomment-{id:d}"
 
     def post_comment(self, repo: str, n: int, marker: str, body: str) -> str:
-        """Post a new comment and return its address."""
+        """Post a new comment and return its address.
+
+        Never tried again: after an error the comment may be there, and the next triage
+        or a new start of the failed job finds it and edits it.
+        """
         login = self._check_comment(marker, body)
         path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments"
         posted = api(self._runner, "POST", path, {"body": body})

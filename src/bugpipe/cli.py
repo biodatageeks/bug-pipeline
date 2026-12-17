@@ -342,20 +342,43 @@ def _status(args: argparse.Namespace, env: Env) -> None:
 
 
 def _update(env: Env, change: Callable[[list[Entry]], list[Entry]]) -> None:
-    """Apply `change` to the saved entries, again on the new ones if another run saved first."""
+    """Apply `change` to the saved entries, again on the new ones if another run saved first.
+
+    A save may work although its answer is lost. The next try then names a version that is
+    gone, which is a conflict, or all tries end with an error. So after both we look whether
+    the change is there, because it must not be made again.
+    """
     state = State(runner=env.runner)
+    gone: set[Entry] = set()  # what the last try took away and added
+    new: set[Entry] = set()
+
+    def is_saved(entries: list[Entry]) -> bool:
+        return bool(gone or new) and new <= set(entries) and not gone & set(entries)
+
     for attempt in range(SAVE_ATTEMPTS):
         if attempt:
             env.sleep(random.uniform(*RETRY_SECONDS))
         before = state.load_entries()
+        if is_saved(before):
+            return
         after = change(before)
         if after == before:
             return
+        gone, new = set(before) - set(after), set(after) - set(before)
         try:
             state.save_entries(after, env.now)
             return
         except StateConflict:
             continue
+        except GhError as e:
+            if e.status and e.status < 500:
+                raise
+            try:
+                if is_saved(state.load_entries()):
+                    return
+            except (GhError, StateError):
+                pass  # the first error says more
+            raise
     raise CommandError("the state was changed by another run on every attempt to save it")
 
 

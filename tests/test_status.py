@@ -10,7 +10,7 @@ from bugpipe.config import Config
 from bugpipe.github import OpenIssue
 from bugpipe.limits import Entry
 from bugpipe.status import build, clean_title, must_write
-from fake_gh import FakeServer, http_error
+from fake_gh import FakeServer, gateway_error, http_error
 
 NOW = datetime(2026, 12, 17, 12, 0, 30, 123456, tzinfo=UTC)
 CONFIG = Config(
@@ -251,6 +251,26 @@ def test_a_write_at_the_same_time_is_left_to_the_next_scan(capsys):
     assert "next scan" in capsys.readouterr().out
 
 
+def test_a_write_whose_answer_is_lost():
+    server = FakeServer(entries=[record()])
+    # A new file has no version to name, so GitHub refuses the second try with 422 and not 409.
+    for minutes, exit_code in ((0, 1), (51, 0)):
+        server.lost["PUT", "/contents/status.json"] = [gateway_error(502)]
+        now = NOW + timedelta(minutes=minutes)
+        assert run(server, now=now) == exit_code
+        assert json.loads(server.status)["updated"] == now.isoformat(timespec="seconds")
+        writes = len(server.writes)
+        assert run(server, now=now + timedelta(minutes=10)) == 0
+        assert len(server.writes) == writes  # the next scan finds nothing to do
+    assert server.entries == [record()]
+
+
+def test_a_write_that_did_not_work_is_repeated():
+    server = FakeServer(entries=[])
+    server.failures["PUT", "/contents/status.json"] = [gateway_error(502)]
+    assert run(server) == 0 and json.loads(server.status)["version"] == 1
+
+
 @pytest.mark.parametrize(
     "method, part, error",
     [
@@ -263,7 +283,7 @@ def test_a_write_at_the_same_time_is_left_to_the_next_scan(capsys):
 )
 def test_wrong_numbers_are_never_written(method, part, error):
     server = FakeServer(entries=[])
-    server.failures[method, part] = [error]
+    server.failures[method, part] = [error] * 4  # every try
     assert run(server) == 1
     assert server.status is None
 

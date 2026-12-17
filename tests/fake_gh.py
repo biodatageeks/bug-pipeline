@@ -15,9 +15,16 @@ def http_error(status, message):
     return subprocess.CompletedProcess(["gh"], 1, body, f"gh: {message} (HTTP {status})\n")
 
 
+def gateway_error(status):
+    """The same when the answer is no JSON, as from a gateway: there are no brackets."""
+    return failure(1, f"gh: HTTP {status}\n", "<html>")
+
+
 def failure(code, stderr, stdout=""):
     return subprocess.CompletedProcess(["gh"], code, stdout, stderr)
 
+
+NO_NETWORK = failure(1, 'Post "https://api.github.com/x": EOF\n')
 
 # What GitHub answers when there is nothing to say (HTTP 204).
 NO_CONTENT = subprocess.CompletedProcess(["gh"], 0, "", "")
@@ -124,6 +131,7 @@ class FakeServer(FakeGh):
 
     `failures[method, part of the path]` holds answers that are given first,
     one per call, before the request has any effect; None lets one call through.
+    `lost` is the same for requests that work although the answer is a failure.
     `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts. `alerts` are the issues of
@@ -170,6 +178,7 @@ class FakeServer(FakeGh):
         self.status = None  # the text of status.json
         self.status_version = 0
         self.failures = defaultdict(list)
+        self.lost = defaultdict(list)
 
     def comment(self, login, body, at="2026-12-17T11:00:00Z"):
         n = len(self.comments) + 1
@@ -250,6 +259,13 @@ class FakeServer(FakeGh):
                 failed = answers.pop(0)
                 if failed is not None:
                     return failed
+        done = self._carry_out(method, path, payload)
+        for (failing, part), answers in self.lost.items():
+            if answers and failing == method and part in path:
+                return answers.pop(0)
+        return done
+
+    def _carry_out(self, method, path, payload):
         query = " ".join(self.calls[-1][2]) if path == "graphql" else ""
         if "states: OPEN" in query:
             return self._open_issues()
@@ -407,7 +423,10 @@ class FakeServer(FakeGh):
             self.labels |= set(payload["labels"])
             return []
         if method == "DELETE" and path.startswith(f"{issues}/7/labels/"):
-            self.labels.remove(path.rsplit("/", 1)[1].replace("%3A", ":"))
+            label = path.rsplit("/", 1)[1].replace("%3A", ":")
+            if label not in self.labels:
+                return http_error(404, "Label does not exist")
+            self.labels.remove(label)
             return []
         edited = re.fullmatch(f"{issues}/comments/([0-9]+)", path)
         assert method == "PATCH" and edited, (method, path)
