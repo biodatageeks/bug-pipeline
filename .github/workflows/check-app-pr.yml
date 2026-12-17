@@ -1,0 +1,68 @@
+name: check-app-pr (temporary)
+# Temporary, for docs/check-results.md. Opens a draft PR in functions as the App, looks
+# whether CI starts, and closes the PR. Checks out no code and runs no AI.
+on:
+  push:
+    branches: [checks-2]
+    paths: [.github/workflows/check-app-pr.yml]
+permissions: {}
+defaults:
+  run:
+    shell: bash
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    env:
+      R: repos/biodatageeks/datafusion-bio-functions
+      BRANCH: bugfix/check
+      FILE: datafusion/bio-function-pileup/src/filter.rs
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: datafusion-bio-functions
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+      - name: Open the draft PR
+        id: open
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          base=$(gh api "$R/git/ref/heads/master" --jq .object.sha)
+          gh api "$R/contents/$FILE?ref=$base" > file.json
+          jq -r .content file.json | base64 -d > old.rs
+          # The first comment line gets a full stop more.
+          sed '0,/\/\/.*/s/\(\/\/.*\)/\1./' old.rs > new.rs
+          diff old.rs new.rs || true
+          test "$(diff old.rs new.rs | grep -c '^>')" = 1
+          gh api "$R/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$base" --jq .ref
+          gh api -X PUT "$R/contents/$FILE" -f message="test: one comment line, please ignore" -f branch="$BRANCH" \
+            -f content="$(base64 -w0 new.rs)" -f sha="$(jq -r .sha file.json)" --jq .commit.sha
+          gh api "$R/pulls" -f title="Test of the pipeline, please ignore" -f head="$BRANCH" -f base=master \
+            -F draft=true -f body="Tests whether CI starts on a pull request of the pipeline. It is closed again at once." \
+            --jq '"number=\(.number)"' | tee -a "$GITHUB_OUTPUT"
+      - name: Look for the runs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          for _ in $(seq 20); do
+            date -u +%T
+            gh api "$R/actions/runs?branch=$BRANCH&event=pull_request" \
+              --jq '.workflow_runs[] | [.id, .name, .status, .conclusion, .actor.login, .created_at, .run_started_at] | map(tostring) | join(" ")' | tee runs.txt
+            if grep -qE ' CI (in_progress|completed) ' runs.txt; then break; fi
+            sleep 15
+          done
+      - name: Close the PR and delete the branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          NUMBER: ${{ steps.open.outputs.number }}
+        run: |
+          if [ -n "$NUMBER" ]; then gh api -X PATCH "$R/pulls/$NUMBER" -f state=closed --jq .state; fi
+          gh api -X DELETE "$R/git/refs/heads/$BRANCH"
