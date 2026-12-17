@@ -11,7 +11,7 @@ limit is 65,536) for anything the parsers in verdict.py can produce.
 import re
 import unicodedata
 
-from bugpipe.verdict import ReadResult, Run, Verdict
+from bugpipe.verdict import ISSUE_REPOS, IssueRepo, ReadResult, Run, Verdict
 
 MARKER = "<!-- bug-pipeline:triage -->"
 
@@ -31,6 +31,12 @@ _TARGETS = {
     "master": "current master",
     "upstream": "master with the newest upstream code",
 }
+# Where a repo differs, its own names are used.
+_REPO_TARGETS = {
+    "functions": {"upstream": "master with the newest datafusion-bio-formats code"},
+}
+# The language of the script, as the info string of its fence.
+_LANGUAGES = {"polars-bio": "python", "formats": "rust", "functions": "rust"}
 _STATUSES = {
     "present": "bug present",
     "absent": "bug not present",
@@ -113,16 +119,20 @@ def _fit(text: str, limit: int, block: int, keep_end: bool) -> tuple[str, bool]:
         n = min(n, len(content)) - over
 
 
-def _block(content: str) -> str:
+def _block(content: str, lang: str = "") -> str:
     f = _fence(content)
-    return f"{f}\n{content}\n{f}"
+    return f"{f}{lang}\n{content}\n{f}"
+
+
+def _target(target: str, issue_repo: str) -> str:
+    return _REPO_TARGETS.get(issue_repo, {}).get(target) or _TARGETS[target]
 
 
 def _repo_words(repos: tuple[str, ...]) -> str:
     return " and ".join(_REPOS[r] for r in repos)
 
 
-def _opening(v: Verdict) -> str:
+def _opening(v: Verdict, issue_repo: str) -> str:
     o = v.outcome
     if o == "reproduced":
         size = f"size {v.size} " if v.size else ""
@@ -134,9 +144,17 @@ def _opening(v: Verdict) -> str:
     if o == "fixed_on_master":
         return (
             "Thanks for the report. This bug is already fixed on the current master branch, "
-            "so you will get the fix with the next release of polars-bio."
+            f"so you will get the fix with the next release of {_REPOS[issue_repo]}."
         )
     if o == "fixed_upstream":
+        if issue_repo == "functions":
+            return (
+                "Thanks for the report. This bug is already fixed in a newer version of "
+                "datafusion-bio-formats, so datafusion-bio-functions only needs to update "
+                "to that version."
+            )
+        if issue_repo == "formats":
+            raise ValueError("fixed_upstream is not possible for a formats issue")
         return (
             "Thanks for the report. This bug is already fixed in a newer version of "
             "datafusion-bio-formats or datafusion-bio-functions, so polars-bio only needs "
@@ -177,11 +195,13 @@ def _opening(v: Verdict) -> str:
     raise ValueError(f"unknown outcome {o!r}")
 
 
-def _table(runs: list[Run]) -> str:
+def _table(runs: list[Run], issue_repo: str) -> str:
     rows = ["| Version tested | Result |", "| --- | --- |"]
     for r in runs:
+        if issue_repo == "formats" and r.target == "upstream":
+            continue  # nothing is upstream of formats
         try:
-            rows.append(f"| {_TARGETS[r.target]} | {_STATUSES[r.status]} |")
+            rows.append(f"| {_target(r.target, issue_repo)} | {_STATUSES[r.status]} |")
         except KeyError:
             raise ValueError(f"unknown run {r.target!r} / {r.status!r}") from None
     return "\n".join(rows)
@@ -209,23 +229,29 @@ def _missing(items: tuple[str, ...], run_url: str) -> str:
     return out
 
 
-def _details(script: str, runs: list[Run], run_url: str) -> str:
+def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str:
     parts: list[str] = []
     if script.strip():
-        content, cut = _fit(script.rstrip("\n"), SCRIPT_LIMIT, SCRIPT_BLOCK, keep_end=False)
+        lang = _LANGUAGES[issue_repo]
+        # The info string counts toward the block, so the limit still holds.
+        content, cut = _fit(
+            script.rstrip("\n"), SCRIPT_LIMIT, SCRIPT_BLOCK - len(lang), keep_end=False
+        )
         parts.append("**Script**")
         if cut:
             parts.append(
                 f"Only the first {len(content)} characters are shown. "
                 f"The rest is in the [run log]({run_url})."
             )
-        parts.append(_block(content))
+        parts.append(_block(content, lang))
     for r in runs:
+        if issue_repo == "formats" and r.target == "upstream":
+            continue
         out = _clean_output(r.output).strip("\n")
         if not out.strip():
             continue
         content, cut = _fit(out, OUTPUT_LIMIT, OUTPUT_BLOCK, keep_end=True)
-        parts.append(f"**Output on {_TARGETS[r.target]}**")
+        parts.append(f"**Output on {_target(r.target, issue_repo)}**")
         if cut:
             parts.append(
                 f"Only the last {len(content)} characters are shown. "
@@ -238,10 +264,14 @@ def _details(script: str, runs: list[Run], run_url: str) -> str:
     return f"<details>\n<summary>Script and run output</summary>\n\n{body}\n\n</details>"
 
 
-def render(v: Verdict, runs: list[Run], read: ReadResult, run_url: str) -> str:
-    sections = [MARKER, _opening(v)]
+def render(
+    v: Verdict, runs: list[Run], read: ReadResult, run_url: str, issue_repo: IssueRepo
+) -> str:
+    if issue_repo not in ISSUE_REPOS:
+        raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
+    sections = [MARKER, _opening(v, issue_repo)]
     if runs:
-        sections.append(_table(runs))
+        sections.append(_table(runs, issue_repo))
     if v.cause.strip():
         cause, cut = _plain(v.cause, CAUSE_BUDGET)
         note = f" (shortened; the full text is in the [run log]({run_url}))" if cut else ""
@@ -250,7 +280,7 @@ def render(v: Verdict, runs: list[Run], read: ReadResult, run_url: str) -> str:
         missing = _missing(v.missing, run_url)
         if missing:
             sections.append(missing)
-    details = _details(read.script, runs, run_url)
+    details = _details(read.script, runs, run_url, issue_repo)
     if details:
         sections.append(details)
     sections.append(f"Details: [run log]({run_url})")

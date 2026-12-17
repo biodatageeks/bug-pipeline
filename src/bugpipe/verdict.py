@@ -6,6 +6,7 @@ with the exit codes of the reproduction runs.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,12 @@ import jsonschema
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schemas"
 
 FORBIDDEN_TOKENS = ("sk-ant-", "ghp_", "gho_", "ghs_", "github_pat_")
+
+IssueRepo = Literal["polars-bio", "formats", "functions"]
+ISSUE_REPOS = ("polars-bio", "formats", "functions")
+# A crate folder in the repo of the issue; polars-bio issues have none.
+_CRATE_PREFIX = {"formats": "bio-format-", "functions": "bio-function-"}
+_CRATE_NAME = re.compile(r"[a-z0-9-]{1,60}")
 
 Kind = Literal["bug", "not_a_bug", "too_thin"]
 Target = Literal["release", "master", "upstream"]
@@ -31,6 +38,7 @@ class ReadResult:
     script: str
     repeat: int
     missing: tuple[str, ...]
+    crate: str | None
 
 
 @dataclass(frozen=True)
@@ -92,7 +100,29 @@ def _require_int(field: str, value: Any) -> None:
         raise InvalidAnswer(f"{field} must be a whole number written as an integer")
 
 
-def parse_read(raw: str) -> ReadResult:
+def _check_issue_repo(issue_repo: str) -> None:
+    # A caller bug, not Claude's fault: never an InvalidAnswer.
+    if issue_repo not in ISSUE_REPOS:
+        raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
+
+
+def _check_crate(kind: str, crate: str | None, issue_repo: str) -> None:
+    prefix = _CRATE_PREFIX.get(issue_repo)
+    if kind != "bug" or prefix is None:
+        if crate is not None:
+            raise InvalidAnswer("crate must be null here")
+        return
+    if crate is None:
+        raise InvalidAnswer("crate is required for a bug in this repo")
+    # fullmatch: "$" in a pattern would let a trailing newline through.
+    if not _CRATE_NAME.fullmatch(crate):
+        raise InvalidAnswer("crate is not a folder name")
+    if not crate.startswith(prefix) or len(crate) == len(prefix):
+        raise InvalidAnswer(f"crate must start with {prefix!r} and go on")
+
+
+def parse_read(raw: str, issue_repo: IssueRepo) -> ReadResult:
+    _check_issue_repo(issue_repo)
     data = _load(raw, "read.json")
     _require_int("repeat", data["repeat"])
     _refuse_secrets("script", data["script"])
@@ -102,15 +132,18 @@ def parse_read(raw: str) -> ReadResult:
         raise InvalidAnswer("script is empty for a bug report")
     if data["kind"] == "too_thin" and not data["missing"]:
         raise InvalidAnswer("missing is empty for a too_thin report")
+    _check_crate(data["kind"], data["crate"], issue_repo)
     return ReadResult(
         kind=data["kind"],
         script=data["script"],
         repeat=data["repeat"],
         missing=tuple(data["missing"]),
+        crate=data["crate"],
     )
 
 
-def parse_judge(raw: str, runs: list[Run]) -> Verdict:
+def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
+    _check_issue_repo(issue_repo)
     targets = [r.target for r in runs]
     if len(set(targets)) != len(targets):
         raise ValueError("each run target may appear at most once")
@@ -140,11 +173,14 @@ def parse_judge(raw: str, runs: list[Run]) -> Verdict:
                 "fixed_on_master needs the bug present in the release and absent on master"
             )
     elif outcome == "fixed_upstream":
+        if issue_repo == "formats":
+            raise InvalidAnswer("fixed_upstream is not possible for a formats issue")
         if master != "present" or upstream != "absent":
             raise InvalidAnswer(
                 "fixed_upstream needs the bug present on master and absent upstream"
             )
-        size, repos = "S", ("polars-bio",)
+        # The repo that must move its pin: polars-bio for polars-bio, functions for functions.
+        size, repos = "S", (issue_repo,)
     elif outcome == "not_reproduced":
         if master == "present":
             raise InvalidAnswer("not_reproduced contradicts the run on master")

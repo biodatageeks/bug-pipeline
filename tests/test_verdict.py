@@ -13,6 +13,7 @@ from bugpipe.verdict import (
     verdict_without_run,
 )
 
+PB = "polars-bio"
 RUNS = [Run("release", "present", ""), Run("master", "present", ""), Run("upstream", "present", "")]
 
 
@@ -22,41 +23,41 @@ def judge(**kw):
 
 
 def read(**kw):
-    base = dict(kind="bug", script="print(1)", repeat=1, missing=[])
+    base = dict(kind="bug", script="print(1)", repeat=1, missing=[], crate=None)
     return json.dumps(base | kw)
 
 
 def test_labels_for_a_confirmed_bug():
-    v = parse_judge(judge(size="M", repos=["formats", "polars-bio"]), RUNS)
+    v = parse_judge(judge(size="M", repos=["formats", "polars-bio"]), RUNS, PB)
     assert labels_for(v) == {"confirmed", "size:M", "repo:formats", "repo:polars-bio"}
 
 
 def test_fixed_upstream_is_a_small_polars_bio_change():
     runs = [RUNS[0], RUNS[1], Run("upstream", "absent", "")]
-    v = parse_judge(judge(outcome="fixed_upstream", size="L", repos=["formats"]), runs)
+    v = parse_judge(judge(outcome="fixed_upstream", size="L", repos=["formats"]), runs, PB)
     assert v.size == "S" and v.repos == ("polars-bio",)
     assert labels_for(v) == {"confirmed", "size:S", "repo:polars-bio"}
 
 
 def test_fixed_upstream_ignores_missing_size_and_repos():
     runs = [RUNS[0], RUNS[1], Run("upstream", "absent", "")]
-    v = parse_judge(judge(outcome="fixed_upstream", size=None, repos=[]), runs)
+    v = parse_judge(judge(outcome="fixed_upstream", size=None, repos=[]), runs, PB)
     assert labels_for(v) == {"confirmed", "size:S", "repo:polars-bio"}
 
 
 def test_reproduced_needs_a_run_that_showed_the_bug():
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(), [Run("release", "error", ""), Run("master", "error", "")])
+        parse_judge(judge(), [Run("release", "error", ""), Run("master", "error", "")], PB)
 
 
 def test_reproduced_needs_master_present_not_just_release():
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(), [Run("release", "present", ""), Run("master", "absent", "")])
+        parse_judge(judge(), [Run("release", "present", ""), Run("master", "absent", "")], PB)
 
 
 def test_fixed_on_master():
     runs = [Run("release", "present", ""), Run("master", "absent", "")]
-    v = parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs)
+    v = parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs, PB)
     assert labels_for(v) == {"confirmed", "fixed-on-master"}
 
 
@@ -71,7 +72,7 @@ def test_fixed_on_master():
 )
 def test_fixed_on_master_must_agree_with_runs(runs):
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs)
+        parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs, PB)
 
 
 @pytest.mark.parametrize(
@@ -85,45 +86,45 @@ def test_fixed_on_master_must_agree_with_runs(runs):
 )
 def test_fixed_upstream_must_agree_with_runs(runs):
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(outcome="fixed_upstream"), runs)
+        parse_judge(judge(outcome="fixed_upstream"), runs, PB)
 
 
 def test_not_reproduced_gives_needs_info():
     runs = [Run("release", "absent", ""), Run("master", "absent", "")]
-    v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[], missing=["input file"]), runs)
+    v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[], missing=["input file"]), runs, PB)
     assert labels_for(v) == {"needs-info"}
 
 
 def test_not_reproduced_is_refused_when_master_shows_the_bug():
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), RUNS)
+        parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), RUNS, PB)
 
 
 def test_not_reproduced_is_allowed_when_master_errored():
     runs = [Run("release", "error", ""), Run("master", "error", "")]
-    v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs)
+    v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
     assert labels_for(v) == {"needs-info"}
 
 
 @pytest.mark.parametrize("outcome", ["intended", "duplicate", "needs_private_or_large_data", "other_os"])
 def test_outcomes_for_the_maintainer(outcome):
-    v = parse_judge(judge(outcome=outcome, size=None, repos=[]), RUNS)
+    v = parse_judge(judge(outcome=outcome, size=None, repos=[]), RUNS, PB)
     assert labels_for(v) == {"needs-human"}
 
 
 @pytest.mark.parametrize("outcome", ["intended", "duplicate", "needs_private_or_large_data", "other_os"])
 def test_maintainer_outcomes_never_label_size_or_repos(outcome):
-    v = parse_judge(judge(outcome=outcome, size="XL", repos=["formats"]), RUNS)
+    v = parse_judge(judge(outcome=outcome, size="XL", repos=["formats"]), RUNS, PB)
     assert labels_for(v) == {"needs-human"}
 
 
 def test_duplicate_keeps_the_issue_number():
-    v = parse_judge(judge(outcome="duplicate", size=None, repos=[], duplicate_of=12), RUNS)
+    v = parse_judge(judge(outcome="duplicate", size=None, repos=[], duplicate_of=12), RUNS, PB)
     assert v.duplicate_of == 12
 
 
 def test_not_a_bug_has_no_labels():
-    v = parse_judge(judge(outcome="not_a_bug", size=None, repos=[]), [])
+    v = parse_judge(judge(outcome="not_a_bug", size=None, repos=[]), [], PB)
     assert labels_for(v) == frozenset()
 
 
@@ -151,34 +152,34 @@ def test_not_a_bug_has_no_labels():
 )
 def test_rejected_answers(bad):
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(**bad), RUNS)
+        parse_judge(judge(**bad), RUNS, PB)
 
 
 def test_missing_field_is_rejected():
     raw = json.loads(judge())
     del raw["cause"]
     with pytest.raises(InvalidAnswer):
-        parse_judge(json.dumps(raw), RUNS)
+        parse_judge(json.dumps(raw), RUNS, PB)
 
 
 @pytest.mark.parametrize("raw", ["", "not json", "[]", "null", "3", '"x"', "{", "[" * 100000])
 def test_not_a_json_object_is_invalid_answer(raw):
     with pytest.raises(InvalidAnswer):
-        parse_judge(raw, RUNS)
+        parse_judge(raw, RUNS, PB)
     with pytest.raises(InvalidAnswer):
-        parse_read(raw)
+        parse_read(raw, PB)
 
 
 def test_error_message_does_not_echo_the_rejected_text():
     secret = "sk-ant-oat01-SECRETVALUE"
     for raw, fn in [
-        (judge(cause=secret), lambda r: parse_judge(r, RUNS)),
-        (judge(size=secret), lambda r: parse_judge(r, RUNS)),
-        (judge(outcome=secret), lambda r: parse_judge(r, RUNS)),
-        (read(script=secret), parse_read),
-        (read(kind=secret), parse_read),
-        (read(script="ok", missing=[secret]), parse_read),
-        ("{" + secret, parse_read),
+        (judge(cause=secret), lambda r: parse_judge(r, RUNS, PB)),
+        (judge(size=secret), lambda r: parse_judge(r, RUNS, PB)),
+        (judge(outcome=secret), lambda r: parse_judge(r, RUNS, PB)),
+        (read(script=secret), lambda r: parse_read(r, PB)),
+        (read(kind=secret), lambda r: parse_read(r, PB)),
+        (read(script="ok", missing=[secret]), lambda r: parse_read(r, PB)),
+        ("{" + secret, lambda r: parse_read(r, PB)),
     ]:
         with pytest.raises(InvalidAnswer) as e:
             fn(raw)
@@ -187,20 +188,20 @@ def test_error_message_does_not_echo_the_rejected_text():
 
 
 def test_thin_report_has_no_script():
-    r = parse_read(json.dumps(dict(kind="too_thin", script="", repeat=1, missing=["input file"])))
+    r = parse_read(json.dumps(dict(kind="too_thin", script="", repeat=1, missing=["input file"], crate=None)), PB)
     assert r.kind == "too_thin"
     assert r.missing == ("input file",)
 
 
 def test_bug_read():
-    r = parse_read(read(repeat=3, missing=["x"]))
-    assert r == ReadResult("bug", "print(1)", 3, ("x",))
+    r = parse_read(read(repeat=3, missing=["x"]), PB)
+    assert r == ReadResult("bug", "print(1)", 3, ("x",), None)
 
 
 def test_bug_with_empty_script_is_rejected():
     for script in ["", "  \n"]:
         with pytest.raises(InvalidAnswer):
-            parse_read(read(script=script))
+            parse_read(read(script=script), PB)
 
 
 @pytest.mark.parametrize(
@@ -222,33 +223,33 @@ def test_bug_with_empty_script_is_rejected():
 )
 def test_rejected_reads(bad):
     with pytest.raises(InvalidAnswer):
-        parse_read(read(**bad))
+        parse_read(read(**bad), PB)
 
 
 def test_script_at_the_limit_is_accepted():
-    assert len(parse_read(read(script="a" * 20000)).script) == 20000
+    assert len(parse_read(read(script="a" * 20000), PB).script) == 20000
 
 
 def test_tokens_are_found_case_insensitively():
     with pytest.raises(InvalidAnswer):
-        parse_read(read(script="GHP_abc"))
+        parse_read(read(script="GHP_abc"), PB)
 
 
 def test_verdict_without_run_for_a_thin_report():
-    r = ReadResult("too_thin", "", 1, ("input file", "version"))
+    r = ReadResult("too_thin", "", 1, ("input file", "version"), None)
     v = verdict_without_run(r)
     assert v == Verdict("not_reproduced", None, (), "", ("input file", "version"), None)
     assert labels_for(v) == {"needs-info"}
 
 
 def test_verdict_without_run_for_not_a_bug():
-    v = verdict_without_run(ReadResult("not_a_bug", "", 1, ()))
+    v = verdict_without_run(ReadResult("not_a_bug", "", 1, (), None))
     assert v.outcome == "not_a_bug"
     assert labels_for(v) == frozenset()
 
 
 def test_verdict_without_run_for_a_bug_is_none():
-    assert verdict_without_run(ReadResult("bug", "x", 1, ())) is None
+    assert verdict_without_run(ReadResult("bug", "x", 1, (), None)) is None
 
 
 def test_types_are_frozen():
@@ -259,24 +260,24 @@ def test_types_are_frozen():
 @pytest.mark.parametrize("value", ["1.0", "3.0", "50.0", "1e0"])
 def test_float_repeat_is_refused(value):
     with pytest.raises(InvalidAnswer):
-        parse_read(read().replace('"repeat": 1', f'"repeat": {value}'))
+        parse_read(read().replace('"repeat": 1', f'"repeat": {value}'), PB)
 
 
 def test_repeat_is_a_real_int():
-    assert type(parse_read(read(repeat=2)).repeat) is int
+    assert type(parse_read(read(repeat=2), PB).repeat) is int
 
 
 @pytest.mark.parametrize("value", ["12.0", "1e1"])
 def test_float_duplicate_of_is_refused(value):
     raw = judge(outcome="duplicate", size=None, repos=[], duplicate_of=0).replace('"duplicate_of": 0', f'"duplicate_of": {value}')
     with pytest.raises(InvalidAnswer):
-        parse_judge(raw, RUNS)
+        parse_judge(raw, RUNS, PB)
 
 
 def test_duplicate_run_targets_are_a_caller_error():
     runs = [Run("release", "present", ""), Run("master", "present", ""), Run("master", "absent", "")]
     with pytest.raises(ValueError) as e:
-        parse_judge(judge(), runs)
+        parse_judge(judge(), runs, PB)
     assert not isinstance(e.value, InvalidAnswer)
 
 
@@ -284,19 +285,158 @@ def test_duplicate_run_targets_are_a_caller_error():
 def test_lone_surrogates_are_refused(text):
     # json.dumps escapes them as \ud800, which json.loads turns back into a lone surrogate
     with pytest.raises(InvalidAnswer):
-        parse_read(read(script=text))
+        parse_read(read(script=text), PB)
     with pytest.raises(InvalidAnswer):
-        parse_read(read(missing=[text]))
+        parse_read(read(missing=[text]), PB)
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(cause=text), RUNS)
+        parse_judge(judge(cause=text), RUNS, PB)
     with pytest.raises(InvalidAnswer):
-        parse_judge(judge(missing=[text]), RUNS)
+        parse_judge(judge(missing=[text]), RUNS, PB)
 
 
 def test_a_valid_surrogate_pair_is_accepted():
-    assert parse_read(read(script="\U0001f600")).script == "\U0001f600"
+    assert parse_read(read(script="\U0001f600"), PB).script == "\U0001f600"
 
 
 def test_too_thin_without_anything_missing_is_refused():
     with pytest.raises(InvalidAnswer):
-        parse_read(read(kind="too_thin", script="", missing=[]))
+        parse_read(read(kind="too_thin", script="", missing=[]), PB)
+
+
+# --- the repo the issue was reported in ---
+
+FMT, FUN = "formats", "functions"
+
+
+def fixed_upstream_runs(upstream="absent"):
+    return [RUNS[0], RUNS[1], Run("upstream", upstream, "")]
+
+
+@pytest.mark.parametrize("repo, crate", [(FMT, "bio-format-bed"), (FUN, "bio-function-vep")])
+def test_a_crate_is_read_for_formats_and_functions(repo, crate):
+    r = parse_read(read(crate=crate), repo)
+    assert r.crate == crate
+
+
+@pytest.mark.parametrize("repo", [FMT, FUN])
+def test_a_bug_in_formats_or_functions_needs_a_crate(repo):
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(crate=None), repo)
+
+
+def test_a_polars_bio_bug_with_a_crate_is_refused():
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(crate="bio-format-bed"), PB)
+
+
+@pytest.mark.parametrize("repo", [PB, FMT, FUN])
+@pytest.mark.parametrize("kind, missing", [("not_a_bug", []), ("too_thin", ["input file"])])
+def test_kinds_without_a_run_never_have_a_crate(repo, kind, missing):
+    ok = read(kind=kind, script="", missing=missing, crate=None)
+    assert parse_read(ok, repo).crate is None
+    prefix = {FMT: "bio-format-bed", FUN: "bio-function-vep", PB: "bio-format-bed"}[repo]
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(kind=kind, script="", missing=missing, crate=prefix), repo)
+
+
+@pytest.mark.parametrize(
+    "repo, crate",
+    [
+        (FMT, "bio-function-vep"),
+        (FUN, "bio-format-bed"),
+        (FMT, "bed"),
+        (FMT, "bio-format-"),
+        (FUN, "bio-function-"),
+        (FMT, "bio-format-../x"),
+        (FMT, "../bio-format-bed"),
+        (FMT, "bio-format-bed/src"),
+        (FMT, "bio-format-b\\ed"),
+        (FMT, "bio-format-Bed"),
+        (FMT, "bio-format-b_d"),
+        (FMT, "bio-format-b d"),
+        (FMT, "bio-format-bed\n"),
+        (FMT, "bio-format-" + "a" * 50),
+        (FMT, ""),
+        (FMT, "bio-format-b\u00e9d"),
+    ],
+)
+def test_bad_crate_names_are_refused(repo, crate):
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(crate=crate), repo)
+
+
+def test_a_crate_name_of_sixty_characters_is_accepted():
+    name = "bio-format-" + "a" * 49
+    assert len(name) == 60
+    assert parse_read(read(crate=name), FMT).crate == name
+
+
+def test_a_crate_must_be_a_string_or_null():
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(crate=5), FMT)
+
+
+def test_crate_is_a_required_field():
+    raw = json.loads(read())
+    del raw["crate"]
+    with pytest.raises(InvalidAnswer):
+        parse_read(json.dumps(raw), PB)
+
+
+@pytest.mark.parametrize("bad", [None, "", "polars_bio", "Formats", "datafusion-bio-formats", "functions "])
+def test_an_unknown_issue_repo_is_a_caller_error(bad):
+    with pytest.raises(ValueError) as e:
+        parse_read(read(), bad)
+    assert not isinstance(e.value, InvalidAnswer)
+    with pytest.raises(ValueError) as e:
+        parse_judge(judge(), RUNS, bad)
+    assert not isinstance(e.value, InvalidAnswer)
+
+
+def test_the_issue_repo_is_required():
+    with pytest.raises(TypeError):
+        parse_read(read())
+    with pytest.raises(TypeError):
+        parse_judge(judge(), RUNS)
+
+
+def test_fixed_upstream_in_functions_is_a_small_functions_change():
+    v = parse_judge(judge(outcome="fixed_upstream", size="XL", repos=["formats"]), fixed_upstream_runs(), FUN)
+    assert v.size == "S" and v.repos == ("functions",)
+    assert labels_for(v) == {"confirmed", "size:S", "repo:functions"}
+
+
+@pytest.mark.parametrize("upstream", ["present", "error", "unavailable"])
+def test_fixed_upstream_in_functions_must_agree_with_runs(upstream):
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(outcome="fixed_upstream"), fixed_upstream_runs(upstream), FUN)
+
+
+def test_fixed_upstream_in_functions_needs_master_present():
+    runs = [RUNS[0], Run("master", "absent", ""), Run("upstream", "absent", "")]
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(outcome="fixed_upstream"), runs, FUN)
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [fixed_upstream_runs(), fixed_upstream_runs("unavailable"), [RUNS[0], RUNS[1]]],
+)
+def test_fixed_upstream_in_formats_is_refused(runs):
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(outcome="fixed_upstream"), runs, FMT)
+
+
+@pytest.mark.parametrize("issue_repo", [PB, FMT, FUN])
+def test_a_confirmed_bug_may_name_any_repo(issue_repo):
+    v = parse_judge(judge(size="L", repos=["polars-bio", "formats", "functions"]), RUNS, issue_repo)
+    assert labels_for(v) == {"confirmed", "size:L", "repo:polars-bio", "repo:formats", "repo:functions"}
+
+
+@pytest.mark.parametrize("repo", [FMT, FUN])
+def test_the_other_outcomes_do_not_depend_on_the_repo(repo):
+    runs = [Run("release", "present", ""), Run("master", "absent", "")]
+    v = parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs, repo)
+    assert labels_for(v) == {"confirmed", "fixed-on-master"}
+    with pytest.raises(InvalidAnswer):
+        parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), RUNS, repo)
