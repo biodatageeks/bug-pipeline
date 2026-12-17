@@ -13,7 +13,7 @@ defaults:
 jobs:
   # What a job without AI could do on a timer: build once and save the result as a cache.
   warm:
-    if: github.event_name == 'workflow_dispatch'
+    if: false # the cache of run 50119468631 is used again
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -47,9 +47,9 @@ jobs:
             source/polars-bio/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: check-python-${{ github.run_id }}
+          key: check-python-50119468631
   claude:
-    needs: warm
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     permissions:
@@ -81,7 +81,7 @@ jobs:
             source/polars-bio/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: check-python-${{ github.run_id }}
+          key: check-python-50119468631
       - name: Build before Claude, with the cache
         run: |
           date -u +%T
@@ -111,6 +111,8 @@ jobs:
             9. Bash: bash bug-pipeline/checks/py.sh x change-formats
             10. Bash: bash bug-pipeline/checks/py.sh formats-changed build
             11. Bash: bash bug-pipeline/checks/py.sh formats-changed-test test
+            12. Bash: bash bug-pipeline/checks/probe4.sh
+            13. Bash: bash bug-pipeline/checks/probe5.sh
             Then stop, and say for each step whether it worked.
           claude_args: |
             --model sonnet
@@ -124,13 +126,14 @@ jobs:
         env:
           LOG: ${{ steps.claude.outputs.execution_file }}
         run: |
-          cat logs/results.txt || true
+          cat logs/results.txt logs/places.txt || true
+          diff logs/Cargo.lock.before source/polars-bio/Cargo.lock | head -20 || true
           echo "## what Claude ran and what came back"
           jq -r '.[] | select(.type=="assistant" or .type=="user") | .message.content[]?
             | if .type=="tool_use" then "RAN: " + (.input|tostring)
               elif .type=="tool_result" then "GOT: " + (.content|tostring)
               elif .type=="text" then "SAID: " + .text else empty end' "$LOG" | cut -c1-3000 || true
           echo "## from outside"
-          sudo find / -xdev -name 'made-up-marker*' 2>/dev/null || true
+          sudo find / /dev/shm -xdev -name 'made-up-marker*' 2>/dev/null || true
           sudo ls -la /etc/ssh/ssh_config.d
           df -h /

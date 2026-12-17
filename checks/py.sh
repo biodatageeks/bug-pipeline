@@ -5,6 +5,7 @@ cd "$W" || exit 1
 say() { echo "$*" | tee -a logs/results.txt; }
 free() { df -BM --output=avail "$W" | tail -1 | tr -d ' M'; }
 source venv/bin/activate
+if [ -n "$CLAUDECODE" ] && [ -z "$UV_CACHE_DIR" ]; then echo "UV_CACHE_DIR did not arrive"; export UV_CACHE_DIR=/tmp/uv-cache; fi
 SECONDS=0
 case $2 in
   build)
