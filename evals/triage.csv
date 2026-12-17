@@ -1,0 +1,16 @@
+repo,number,agent_outcome,agent_size,agent_repos,maintainer_outcome,maintainer_size,maintainer_repos
+polars-bio,538,reproduced,M,polars-bio,reproduced,M,polars-bio
+polars-bio,536,reproduced,L,polars-bio,reproduced,L,polars-bio
+polars-bio,520,reproduced,S,polars-bio,reproduced,S,polars-bio
+polars-bio,394,not_a_bug,,,not_a_bug,,
+polars-bio,123,fixed_in_release,,,fixed_in_release,,
+formats,304,reproduced,S,formats,reproduced,S,formats
+formats,302,reproduced,M,formats,reproduced,M,formats
+formats,299,reproduced,S,formats,reproduced,S,formats
+formats,287,reproduced,S,formats,reproduced,S,formats
+formats,284,reproduced,L,formats,reproduced,L,formats
+functions,344,reproduced,L,functions+polars-bio,reproduced,L,functions+polars-bio
+functions,244,intended,,,,,
+functions,147,reproduced,M,functions,reproduced,M,functions
+functions,112,needs_private_or_large_data,,,,,
+functions,68,needs_private_or_large_data,,,,,

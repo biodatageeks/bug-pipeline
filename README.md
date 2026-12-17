@@ -2,7 +2,7 @@
 
 Triages bug reports for three repositories: `polars-bio`, `datafusion-bio-formats` and `datafusion-bio-functions`.
 
-Status: under construction. Triage is not live: nothing runs on issues unless a maintainer starts it by hand.
+Status: triage is live since 2026-12-17 for issues opened after that. Older issues are only triaged when a maintainer starts it by hand. It writes comments and labels; nothing fixes bugs yet.
 
 ## How it works
 
@@ -57,6 +57,7 @@ GitHub disables the timer of `scan.yml` after 60 days without activity. While th
 - `repro/` - runs a reproduction in locked-down containers, and the images for it: a Python script against polars-bio (`run.sh`), or a Rust program against a crate of the other two repositories (`run-rust.sh`).
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
+- `evals/` - the trial on 15 issues (`triage.csv`): the last verdict of the pipeline next to the one the maintainer accepted. The maintainer looked at a table of verdicts from Claude and Codex and gave none of their own before. An empty cell means that the maintainer has not judged the last verdict.
 - `config/` - the limits (`pipeline.toml`) and what Claude may not read (`claude-settings.json`).
 - `.github/workflows/` - GitHub Actions workflows.
 
