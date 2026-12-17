@@ -129,7 +129,9 @@ class FakeServer(FakeGh):
         self.comments = []
         self.fix_prs = fix_prs
         self.transferred_at = None
-        self.more_issues = []  # numbers, each by another reporter, only in the list of issues
+        self.more_issues = []  # numbers, each by another reporter, without comments
+        self.more_created = self.issue["created_at"]
+        self.labelled = []  # (label, time) of every label that was ever added
         self.started = []  # inputs of the workflow runs
         self.enabled = []
         self.alerts = []
@@ -164,8 +166,13 @@ class FakeServer(FakeGh):
         query = " ".join(self.calls[-1][2]) if path == "graphql" else ""
         if "states: OPEN" in query:
             return self._open_issues()
+        if "LABELED_EVENT" in query:
+            events = [{"createdAt": at, "label": {"name": name}} for name, at in self.labelled]
+            found = events if self._number() == 7 else []
+            return {"data": {"repository": {"issue": {"timelineItems": {"nodes": found}}}}}
         if "TRANSFERRED_EVENT" in query:
-            return {"data": {"repository": {"issue": self._node()}}}
+            n = self._number()
+            return {"data": {"repository": {"issue": self._node() if n == 7 else self._other(n)}}}
         if "comments(" in query:
             return self._comment_pages()
         if path == "graphql":
@@ -190,10 +197,16 @@ class FakeServer(FakeGh):
 
         if "name=polars-bio" not in self.calls[-1][2]:
             return pages(page())
-        more = [issue_node(n, f"u{n}", self.issue["created_at"]) for n in self.more_issues]
+        more = [self._other(n) for n in self.more_issues]
         if self.issue["state"] != "open" or self.issue["number"] != 7:
             return pages(page(*more))
         return pages(page(self._node()), page(*more))
+
+    def _number(self):
+        return int(next(a for a in self.calls[-1][2] if a.startswith("number=")).split("=")[1])
+
+    def _other(self, number):
+        return issue_node(number, f"u{number}", self.more_created)
 
     def _node(self):
         login, created = self.issue["user"]["login"], self.issue["created_at"]
@@ -201,8 +214,7 @@ class FakeServer(FakeGh):
         return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked)
 
     def _comment_pages(self):
-        number = next(a for a in self.calls[-1][2] if a.startswith("number="))
-        mine = self.comments if number == "number=7" else []
+        mine = self.comments if self._number() == 7 else []
         return pages(*[comment_page((c["user"]["login"], c["created_at"])) for c in mine])
 
     def _state(self, method, path, payload):
@@ -248,6 +260,10 @@ class FakeServer(FakeGh):
         issues = "repos/biodatageeks/polars-bio/issues"
         if (method, path) == ("GET", f"{issues}/7"):
             return self.issue | {"labels": [{"name": name} for name in sorted(self.labels)]}
+        other = re.fullmatch(f"{issues}/([0-9]+)", path)
+        if method == "GET" and other and int(other[1]) in self.more_issues:
+            number = int(other[1])
+            return self.issue | {"number": number, "user": {"login": f"u{number}"}, "labels": []}
         if (method, path) == ("GET", f"{issues}/7/comments?per_page=100"):
             return pages(self.comments)
         if (method, path) == ("POST", f"{issues}/7/comments"):

@@ -5,7 +5,7 @@ import pytest
 from bugpipe.config import Config
 from bugpipe.github import OpenIssue
 from bugpipe.limits import Entry
-from bugpipe.scan import check, check_running, due, stuck, undecided
+from bugpipe.scan import check, check_running, due, dropped, stuck, undecided
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 SINCE = NOW - timedelta(days=10)
@@ -190,6 +190,29 @@ def test_an_issue_that_is_left_alone_is_not_stuck():
     assert found_stuck(*row, labels=["pipeline:skip"]) == []
     assert found_stuck(*row, locked=True) == []
     assert stuck([], row, NOW) == []  # closed
+
+
+def found_dropped(*entries, **change):
+    return [(s.repo, s.number, s.since) for s in dropped([issue(**change)], list(entries), NOW)]
+
+
+def test_an_issue_that_was_given_up_without_a_word():
+    failures = [entry("failed", days=n) for n in (2, 3)]
+    for last in ("failed", "started"):
+        assert found_dropped(*failures, entry(last, hours=6)) == [("formats", 7, ago(hours=6))]
+        # `give-up` may still be on its way.
+        assert found_dropped(*failures, entry(last, hours=5)) == []
+    assert found_dropped(*failures) == []
+
+
+def test_an_issue_that_somebody_takes_care_of_is_not_dropped():
+    failures = [entry("failed", days=n) for n in (2, 3, 4)]
+    assert found_dropped(*failures) != []
+    for label in ("needs-human", "pipeline:skip"):
+        assert found_dropped(*failures, labels=[label]) == []
+    assert found_dropped(*failures, locked=True) == []
+    assert found_dropped(*failures, entry("waiting", hours=1)) == []
+    assert found_dropped(*failures, entry("done", days=1)) == []
 
 
 def test_waiting_for_the_limit_of_the_day_is_not_stuck():

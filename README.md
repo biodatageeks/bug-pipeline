@@ -20,8 +20,9 @@ What happens next depends on how a triage ended:
 
 | End | Next |
 | --- | --- |
-| Failed | Tried again after 6 hours, at most three times in a row |
+| Failed, also because Claude refused the report or found no answer | Tried again after 6 hours, at most three times in a row |
 | No answer from Claude (limit, login, outage), or no wheel for master | Tried again every 6 hours and never given up. After 24 hours `scan.yml` opens an issue in this repository |
+| Given up, but the job `give-up` failed | The same issue names the report |
 | Closed, locked or given `pipeline:skip` meanwhile | Triaged again when it is open and not skipped |
 | The comment asks for details, or says that the latest release has the fix | Triaged again when the reporter replies |
 
@@ -38,7 +39,7 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 ## Going live
 
 1. Check that the secrets in [docs/setup.md](docs/setup.md) are there, and write down when Claude's login expires.
-2. Enable the timers and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the job `master` of that run is green. Without a wheel, every report about `polars-bio` waits.
+2. Enable the timers and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the whole run is finished, not only its job `master`: a triage takes the wheels of the newest run that has ended. Without a wheel, every report about `polars-bio` waits.
 3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty record of runs; without it every triage stops with an error.
 4. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
 5. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.

@@ -200,6 +200,8 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
             raise InvalidAnswer(
                 "fixed_in_release needs the bug absent in the release and on master"
             )
+        if upstream == "present":
+            raise InvalidAnswer("fixed_in_release contradicts the run on upstream")
     elif outcome == "fixed_upstream":
         if issue_repo == "formats":
             raise InvalidAnswer("fixed_upstream is not possible for a formats issue")

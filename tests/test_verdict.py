@@ -91,6 +91,17 @@ def test_fixed_in_release(repo):
     assert labels_for(v) == {"needs-human"}
 
 
+@pytest.mark.parametrize("upstream", ["present", "absent", "error", "unavailable"])
+def test_fixed_in_release_is_refused_when_upstream_has_the_bug(upstream):
+    runs = [Run("release", "absent", ""), Run("master", "absent", ""), Run("upstream", upstream, "")]
+    answer = judge(outcome="fixed_in_release", size=None, repos=[])
+    if upstream == "present":
+        with pytest.raises(InvalidAnswer, match="upstream"):
+            parse_judge(answer, runs, PB)
+    else:
+        assert parse_judge(answer, runs, PB).outcome == "fixed_in_release"
+
+
 @pytest.mark.parametrize("other", ["present", "error", "unavailable", None])
 @pytest.mark.parametrize("target", ["release", "master"])
 def test_fixed_in_release_must_agree_with_runs(target, other):

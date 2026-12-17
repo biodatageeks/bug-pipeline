@@ -3,10 +3,12 @@
 #
 #   scripts/claude_answer.sh <outcome of the action's step> <log> <answer.json>
 #
-# Fails if there is no answer. `waiting=true` goes to $GITHUB_OUTPUT if that says
-# nothing about the issue: the usage limit, an expired login or an outage. It does
-# not if Claude worked on the issue, but ran out of turns or never gave an answer
-# in the right form. Prints nothing from the log, which holds the issue.
+# Fails if there is no answer. `waiting=true` goes to $GITHUB_OUTPUT only if that is
+# surely not the fault of the issue: the usage limit, the login or an outage, which
+# the log shows as an HTTP status, or no log at all. Such an issue is tried again
+# without an end. Everything else counts as a failure, above all what a stranger can
+# cause with a report: one that Claude refuses, or that is too long.
+# Prints nothing from the log, which holds the issue.
 
 set -euo pipefail
 
@@ -22,12 +24,12 @@ if [ "$outcome" = success ]; then
     exit 0
   fi
   rm -f "$answer"
-elif ! last '(.subtype == "success" and .is_error == false)
-    or .subtype == "error_max_turns"
-    or .subtype == "error_max_structured_output_retries"' >/dev/null; then
+elif [ ! -e "$log" ] || last '.terminal_reason == "api_error" and
+    (.api_error_status | . == 401 or . == 403 or . == 429 or
+      (type == "number" and . >= 500 and . <= 599))' >/dev/null; then
   echo "waiting=true" >>"$GITHUB_OUTPUT"
   echo "claude_answer.sh: Claude did not work. Its usage limit may be reached, or its login expired." >&2
   exit 1
 fi
-echo "claude_answer.sh: Claude worked, but gave no answer that can be used" >&2
+echo "claude_answer.sh: Claude gave no answer that can be used" >&2
 exit 1

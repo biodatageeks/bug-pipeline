@@ -1,7 +1,8 @@
 name: scan
 
 # Starts triage.yml for every issue in the three repos that needs a triage, and
-# opens an issue here if triages have been waiting for Claude or a wheel for a day.
+# opens an issue here if triages have been waiting for Claude or a wheel for a day,
+# or if one was given up and nobody was told.
 
 on:
   schedule:

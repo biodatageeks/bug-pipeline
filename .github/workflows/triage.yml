@@ -93,7 +93,7 @@ jobs:
       run: ${{ steps.check.outputs.run }}
       repeat: ${{ steps.check.outputs.repeat }}
       crate: ${{ steps.check.outputs.crate }}
-      # `true` if Claude gave no answer. GitHub keeps the outputs of a job that failed.
+      # `true` if Claude's limit, its login or an outage is the reason. GitHub keeps the outputs of a job that failed.
       waiting: ${{ steps.answer.outputs.waiting }}
     steps:
       # Not at the top of the workspace, where Claude's action would write its
@@ -147,7 +147,7 @@ jobs:
             --json-schema '${{ steps.input.outputs.schema }}'
       - id: answer
         name: Take the answer out of the log
-        # Also if Claude failed, to tell its limit or login from a bad answer. From the
+        # Also if Claude failed, to tell its limit or login from a refused report. From the
         # file and not from the output of the step, which GitHub would print.
         if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
         env:

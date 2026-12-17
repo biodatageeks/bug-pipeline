@@ -65,7 +65,7 @@ The pipeline sets the labels and looks for open fix PRs itself. You choose one v
 - `reproduced`: `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_upstream`: `master` is `present` and `upstream` is `absent`. Not possible for a `formats` issue.
 - `fixed_on_master`: `release` is `present` and `master` is `absent`.
-- `fixed_in_release`: `release` and `master` are `absent`, and the source shows that the bug was there and was fixed. Name in `cause` what shows it: an entry in the changelog, a regression test, or the code that now handles this case, with the file. That the script finds no bug is not enough, and a guess is not either: without such evidence choose `not_reproduced`.
+- `fixed_in_release`: `release` and `master` are `absent`, `upstream` is not `present`, and the source shows that the bug was there and that the fix is in the released version. The folder `source/` holds `master`, so a regression test or the code there shows a fix, but not in which version it came. Look for that too, for example a changelog that names the fix under the version of `release` in `case/versions.json` or an older one. Name in `cause` what shows it, with the file. That the script finds no bug is not enough, and a guess is not either: without such evidence choose `not_reproduced`.
 - `not_reproduced`: the script tested the report, `master` is `absent` and `release` is not `present`. Also if the bug is only in `upstream`: say in `cause` that it appears with the newest code of the repos it uses.
 - `intended`: the software does what it documents.
 - `duplicate`: the report or a comment names another issue in the same repo about the same problem. Put its number in `duplicate_of`.

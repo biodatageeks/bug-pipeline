@@ -440,6 +440,9 @@ def test_the_judge_prompt_asks_for_evidence_of_a_fix():
     (rule,) = re.findall(r"- `fixed_in_release`: [^\n]*", prompt("judge.md"))
     assert "`release` and `master` are `absent`" in rule
     assert "`cause`" in rule and "source" in rule and "`not_reproduced`" in rule
+    assert "`upstream` is not `present`" in rule
+    # `source/` is master, so a fix there may be missing in the release.
+    assert "in the released version" in rule and "`case/versions.json`" in rule
 
 
 def test_the_judge_prompt_knows_the_notes_of_run_rust_sh():
@@ -565,36 +568,60 @@ def test_claude_s_answer(tmp_path):
     assert claude_answer(tmp_path, "success", *log) == (True, {}, ANSWER)
 
 
-@pytest.mark.parametrize(
-    "log",
-    [
-        [],  # the action did not even start Claude
-        [INIT],
-        [INIT, result(is_error=True)],  # the limit is reached, or the login has expired
-        [INIT, result("error_during_execution", is_error=True)],
-    ],
-)
-def test_claude_gave_no_answer(log, tmp_path):
-    assert claude_answer(tmp_path, "failure", *log) == (False, {"waiting": "true"}, None)
+def api_error(status, stop_reason="stop_sequence", terminal_reason="api_error"):
+    """What CLI 2.1.348 logs, seen with a fake API that gives this HTTP status."""
+    return result(
+        is_error=True,
+        terminal_reason=terminal_reason,
+        api_error_status=status,
+        stop_reason=stop_reason,
+    )
+
+
+REFUSAL = api_error(None, stop_reason="refusal")
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500, 503, 529])
+def test_the_limit_the_login_or_an_outage_make_an_issue_wait(status, tmp_path):
+    found = claude_answer(tmp_path, "failure", INIT, api_error(status))
+    assert found == (False, {"waiting": "true"}, None)
+
+
+def test_without_any_log_the_issue_waits(tmp_path):
+    # The action failed before it started Claude.
+    assert claude_answer(tmp_path, "failure") == (False, {"waiting": "true"}, None)
 
 
 @pytest.mark.parametrize(
-    "outcome, message",
+    "outcome, log",
     [
-        # Claude worked, so it is a failure like a refused answer.
-        ("failure", result("error_max_turns", is_error=True)),
-        ("failure", result("error_max_structured_output_retries", is_error=True)),
-        ("failure", result(structured_output=ANSWER)),  # with more turns than allowed
-        ("success", result()),
-        ("failure", result()),
+        # A stranger can cause these with a report, so they must end after three tries.
+        ("failure", [INIT, REFUSAL]),
+        ("failure", [INIT, api_error(400, terminal_reason="prompt_too_long")]),
+        ("failure", [INIT, api_error(413, terminal_reason="image_error")]),
+        ("failure", [INIT, api_error(400)]),
+        ("failure", [INIT, api_error(404)]),
+        ("failure", [INIT, api_error(None)]),  # no connection, which looks like a refusal
+        ("failure", [INIT, api_error("529")]),
+        ("failure", [INIT, api_error(529, terminal_reason="completed")]),
+        ("failure", [INIT, api_error(529), REFUSAL]),
+        ("failure", [INIT, result(is_error=True)]),
+        ("failure", [INIT, result("error_during_execution", is_error=True)]),
+        ("failure", [INIT]),
+        # Claude worked.
+        ("failure", [INIT, result("error_max_turns", is_error=True, terminal_reason="max_turns")]),
+        ("failure", [INIT, result("error_max_structured_output_retries", is_error=True)]),
+        ("failure", [INIT, result(structured_output=ANSWER)]),  # with more turns than allowed
+        ("success", [INIT, result()]),
+        ("failure", [INIT, result()]),
     ],
 )
-def test_claude_worked_but_there_is_no_good_answer(outcome, message, tmp_path):
-    assert claude_answer(tmp_path, outcome, INIT, message) == (False, {}, None)
+def test_everything_else_without_an_answer_is_a_failure(outcome, log, tmp_path):
+    assert claude_answer(tmp_path, outcome, *log) == (False, {}, None)
 
 
-@pytest.mark.parametrize("text", ["", "{", "[[]]", "{}", "[1]"])
-def test_a_damaged_log_is_no_answer(text, tmp_path):
+@pytest.mark.parametrize("text", ["", "{", "[]", "[[]]", "{}", "[1]"])
+def test_a_damaged_log_is_a_failure(text, tmp_path):
     (tmp_path / "log.json").write_text(text)
     (tmp_path / "out").touch()
     done = bash(
@@ -602,7 +629,7 @@ def test_a_damaged_log_is_no_answer(text, tmp_path):
         cwd=tmp_path,
         GITHUB_OUTPUT=str(tmp_path / "out"),
     )
-    assert done.returncode != 0 and outputs(tmp_path / "out") == {"waiting": "true"}
+    assert done.returncode != 0 and outputs(tmp_path / "out") == {}
 
 
 @pytest.mark.parametrize("name", ["read", "judge"])
@@ -932,5 +959,7 @@ def test_the_readme_tells_how_to_go_live():
     steps = text[text.index("## Going live") : text.index("## Layout")]
     order = ["docs/setup.md", "gh workflow run wheels.yml", "init-state", "TRIAGE_SINCE", "PIPELINE_ENABLED"]
     assert [steps.index(step) for step in order] == sorted(steps.index(step) for step in order)
+    # triage.yml takes the wheels of the newest run that has ended, with all its jobs.
+    assert "the whole run is finished" in steps
     # Claude's login expires, and nobody but this file knows when.
     assert re.search(r"CLAUDE_CODE_OAUTH_TOKEN`\) expires \| \S", (ROOT / "docs/setup.md").read_text())

@@ -112,6 +112,19 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 """
 
 
+_LABEL_TIMES = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      timelineItems(last: 100, itemTypes: LABELED_EVENT) {
+        nodes { ... on LabeledEvent { createdAt label { name } } }
+      }
+    }
+  }
+}
+"""
+
+
 class GhError(Exception):
     """A call to `gh` failed. The message never contains the request or the answer."""
 
@@ -309,6 +322,14 @@ class GitHub:
             if _actor(c["author"]) == issue.author
         ]
         return max(times, default=None)
+
+    def was_labelled(self, repo: str, n: int, label: str, since: datetime) -> bool:
+        """Whether somebody added the label after this time, also if it is gone again."""
+        answer = self._graphql(_LABEL_TIMES, repo, n, paginate=False)
+        return any(
+            e["label"]["name"] == label and datetime.fromisoformat(e["createdAt"]) > since
+            for e in answer["data"]["repository"]["issue"]["timelineItems"]["nodes"]
+        )
 
     def comments(self, repo: str, n: int) -> list[Comment]:
         path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments?per_page=100"

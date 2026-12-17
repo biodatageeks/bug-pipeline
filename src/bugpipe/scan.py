@@ -94,6 +94,24 @@ def stuck(issues: list[OpenIssue], entries: list[Entry], now: datetime) -> list[
     return found
 
 
+def dropped(issues: list[OpenIssue], entries: list[Entry], now: datetime) -> list[Stuck]:
+    """The open issues that were given up, but have no label that says so.
+
+    `give-up` sets the label a few minutes after the last run, or not at all if it failed.
+    """
+    found = []
+    for issue in issues:
+        own = entries_of(entries, issue.repo, issue.number)
+        if _left_alone(issue) or "needs-human" in issue.labels:
+            continue
+        if failures_in_a_row(own) < FAILURES_TO_GIVE_UP or any(e.status == "waiting" for e in own):
+            continue
+        last = max(e.at for e in own)
+        if now - last >= RUN_TIME:
+            found.append(Stuck(issue.repo, issue.number, last))
+    return found
+
+
 def _left_alone(issue: OpenIssue) -> str | None:
     if "pipeline:skip" in issue.labels:
         return "the issue has the label pipeline:skip"

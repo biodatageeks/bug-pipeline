@@ -11,6 +11,7 @@ from bugpipe.comment import MARKER
 from bugpipe.config import load_config
 from bugpipe.verdict import ISSUE_REPOS, ReadResult
 from fake_gh import FakeServer, http_error
+from test_workflows import INIT, REFUSAL, claude_answer
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 URL = "https://github.com/biodatageeks/bug-pipeline/actions/runs/1"
@@ -849,6 +850,14 @@ def test_a_success_in_between_starts_the_count_again(outputs):
     assert server.statuses[-1] == "waiting"
 
 
+def test_a_failure_is_recorded_also_if_the_issue_cannot_be_read(outputs):
+    server = FakeServer(entries=[entry("failed", days=n) for n in (2, 1)] + [entry(hours=1)])
+    server.failures["GET", "/issues/7"] = [http_error(502, "Bad Gateway")]
+    assert finish(server, "failed") == 0
+    assert outputs() == {"give_up": "true"}
+    assert server.statuses == ["failed"] * 3
+
+
 def test_admit_and_finish_until_giving_up(outputs):
     server = FakeServer()
     seen = []
@@ -1226,7 +1235,69 @@ def test_a_reply_after_fixed_in_the_release_starts_a_new_triage(days):
     assert not d.scan()
 
 
+def test_refused_reports_do_not_keep_a_new_one_waiting(tmp_path, outputs):
+    """15 old reports that Claude refuses fill the limit of a day, but only three times."""
+    refused = claude_answer(tmp_path, "failure", INIT, REFUSAL)[1]
+    result = refused.get("waiting") and "waiting" or "failed"
+    server = FakeServer(created_at="2026-12-17T11:00:00Z")
+    server.more_issues, server.more_created = range(100, 115), "2026-12-16T00:00:00Z"
+    tries, now = Counter(), NOW.replace(hour=0) + timedelta(days=1)
+    for _ in range(5 * 24 * 2):  # five days, a scan every half hour
+        server.started.clear()
+        assert run(server, "scan", now=now) == 0
+        for number in [s["inputs"]["number"] for s in server.started]:
+            issue = ["--repo", "polars-bio", "--number", number]
+            assert run(server, "admit", *issue, now=now) == 0
+            assert run(server, "finish", *issue, "--result", result, now=now) == 0
+            tries[number] += 1
+        if tries["7"]:
+            break
+        now += timedelta(minutes=30)
+    assert tries["7"] == 1
+    assert sorted(tries.values()) == [1] + [3] * 15
+    # Their last tries fill the third day, so the new one is the first of the fourth.
+    assert now == NOW.replace(hour=0) + timedelta(days=4)
+
+
 # --- scan looks after itself ---
+
+
+GIVEN_UP = [entry("failed", days=n) for n in (3, 2, 1)]
+
+
+def test_an_issue_that_was_given_up_without_a_word_is_in_the_alert(monkeypatch):
+    server = FakeServer(entries=GIVEN_UP, title=HOSTILE, body=HOSTILE)
+    server.more_issues = [10]
+    assert scan(server, monkeypatch) == 0
+    [alert] = server.alerts
+    assert "polars-bio 7, since 2026-12-16 12:00 UTC" in alert["body"]
+    assert "`give-up`" in alert["body"] and "Claude gave no" not in alert["body"]
+    assert "polars-bio 10" not in alert["body"]
+    assert not re.search(r"#\d|github\.com|@|touch", alert["body"])
+    scan(server, monkeypatch)
+    assert len(server.alerts) == 1
+
+
+def test_an_issue_that_was_given_up_properly_is_not_in_the_alert(monkeypatch):
+    server = FakeServer(entries=GIVEN_UP, labels=["needs-human"])
+    assert scan(server, monkeypatch) == 0 and server.alerts == []
+    # A maintainer has taken the label away since.
+    server.labels, server.labelled = set(), [("needs-human", "2026-12-16T13:00:00Z")]
+    assert scan(server, monkeypatch) == 0 and server.alerts == []
+    # That was before the last try, which failed without a word.
+    server.labelled = [("needs-human", "2026-12-15T13:00:00Z")]
+    assert scan(server, monkeypatch) == 0 and len(server.alerts) == 1
+
+
+def test_one_alert_names_both_kinds(monkeypatch):
+    server = FakeServer(entries=[*GIVEN_UP, entry("blocked", number=10, days=2)])
+    server.more_issues = [10]
+    assert scan(server, monkeypatch) == 0
+    [alert] = server.alerts
+    stuck, given_up = alert["body"].split("The triage of these reports failed")
+    assert "polars-bio 10" in stuck and "polars-bio 7" not in stuck and "polars-bio 7" in given_up
+
+
 
 
 def test_stuck_work_opens_one_issue_here(days, capsys):

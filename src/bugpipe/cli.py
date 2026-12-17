@@ -25,6 +25,7 @@ from bugpipe.github import (
     GhError,
     GitHub,
     Issue,
+    OpenIssue,
     Runner,
     WrongLogin,
     enable_workflow,
@@ -36,9 +37,9 @@ from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_st
 from bugpipe.publish import give_up, publish, skip_reason
 from bugpipe.scan import (
     ASKING_LABELS,
-    Stuck,
     check,
     check_running,
+    dropped,
     due,
     entries_of,
     stuck,
@@ -214,13 +215,27 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
         print("No issue needs a triage.")
     elif len(found) > STARTS_PER_SCAN:
         print(f"{len(found) - STARTS_PER_SCAN} more issues are left for the next scan.")
-    _report_stuck(stuck(issues, entries, env.now), env)
+    _report_stuck(hub, issues, entries, env)
     _keep_schedules_alive(env)
 
 
-def _report_stuck(found: list[Stuck], env: Env) -> None:
-    if found and open_alert(env.runner, alert.MARKER, alert.TITLE, alert.text(found)):
-        print(f"Opened an issue in this repository: {len(found)} triages are stuck.")
+def _report_stuck(
+    hub: GitHub, issues: list[OpenIssue], entries: list[Entry], env: Env
+) -> None:
+    waiting = stuck(issues, entries, env.now)
+    # A maintainer may have taken the label away since.
+    given_up = [
+        s
+        for s in dropped(issues, entries, env.now)
+        if not hub.was_labelled(s.repo, s.number, "needs-human", s.since)
+    ]
+    if not waiting and not given_up:
+        return
+    if open_alert(env.runner, alert.MARKER, alert.TITLE, alert.text(waiting, given_up)):
+        print(
+            f"Opened an issue in this repository: {len(waiting)} reports are stuck, "
+            f"and {len(given_up)} were given up without a word."
+        )
 
 
 def _keep_schedules_alive(env: Env) -> None:
@@ -324,8 +339,11 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
     status = "blocked" if args.result == "waiting" else args.result
     if status == "failed":
         hub = GitHub(load_config(CONFIG_FILE), runner=env.runner)
-        if skip_reason(hub.issue(args.repo, args.number)):
-            status = "skipped"  # nobody could be told, so it starts again when it is open
+        try:
+            if skip_reason(hub.issue(args.repo, args.number)):
+                status = "skipped"  # nobody could be told, so it starts again when it is open
+        except GhError:
+            print("The issue could not be read, so the failure counts.")
     giving_up = False
 
     def change(entries: list[Entry]) -> list[Entry]:
