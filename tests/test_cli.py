@@ -12,7 +12,7 @@ from bugpipe.cli import main
 from bugpipe.comment import MARKER, REPLACED
 from bugpipe.config import load_config
 from bugpipe.verdict import ISSUE_REPOS, ReadResult
-from fake_gh import WHEELS, FakeServer, http_error
+from fake_gh import NO_NETWORK, WHEELS, FakeServer, gateway_error, http_error
 from test_workflows import INIT, REFUSAL, claude_answer
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
@@ -792,7 +792,7 @@ def test_publish(files, capsys, outputs):
 
 def test_publishing_twice_keeps_one_comment(files):
     server = FakeServer(fix_prs=[12])
-    server.failures["POST", "/labels"] = [http_error(502, "Bad Gateway")]
+    server.failures["POST", "/labels"] = [http_error(502, "Bad Gateway")] * 4
     args = files(**PRESENT)
     assert run(server, "publish", *ISSUE, *args) == 1
     assert server.labels == set() and len(server.comments) == 1
@@ -800,6 +800,39 @@ def test_publishing_twice_keeps_one_comment(files):
     assert server.labels == {"confirmed", "repo:formats"}
     [comment] = server.comments
     assert "fix open: #12." in comment["body"]
+
+
+LOST = [http_error(502, "Bad Gateway"), gateway_error(502), NO_NETWORK]
+
+
+@pytest.mark.parametrize("lost", LOST)
+def test_publish_when_the_labels_are_set_but_the_answer_is_an_error(lost, files, outputs):
+    server = FakeServer()
+    server.lost["POST", "/issues/7/labels"] = [lost]
+    assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
+    assert outputs() == {"result": "done"}
+    assert server.labels == {"confirmed", "repo:formats", "size:S"} and len(server.comments) == 1
+
+
+@pytest.mark.parametrize("lost", LOST)
+def test_publish_when_a_label_is_removed_but_the_answer_is_an_error(lost, files):
+    server = FakeServer(labels=["needs-info"])
+    server.comment(BOT, f"{MARKER}\n\nolder")
+    server.lost["DELETE", "/labels/needs-info"] = [lost]
+    assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
+    assert server.labels == {"confirmed", "repo:formats", "size:S"}
+
+
+@pytest.mark.parametrize("lost", LOST)
+def test_a_comment_is_never_posted_twice(lost, files):
+    server = FakeServer()
+    server.lost["POST", "/comments"] = [lost]
+    args = files(**PRESENT)
+    assert run(server, "publish", *ISSUE, *args) == 1
+    assert len(server.comments) == 1 and server.labels == set()
+    # The failed job again, or the next triage.
+    assert run(server, "publish", *ISSUE, *args) == 0
+    assert len(server.comments) == 1 and "confirmed" in server.labels
 
 
 def test_unknown_status_counts_as_unavailable(files, capsys):
@@ -1112,7 +1145,7 @@ def test_a_failure_to_shorten_does_not_stop_anything(talk, outputs, capsys):
     talk(server, judge=None, read=ASKS)
     server.comment("alice", "here")
     outputs()
-    server.failures["PATCH", "/comments/1"] = [http_error(502, "Bad Gateway")]
+    server.failures["PATCH", "/comments/1"] = [http_error(502, "Bad Gateway")] * 4
     assert talk(server) == 3
     assert outputs() == {"result": "done"} and "confirmed" in server.labels
     assert "could not be shortened" in capsys.readouterr().out
@@ -1234,8 +1267,8 @@ def test_a_crash_after_the_answer_to_a_reply_during_a_triage(talk, last_reply):
     server.comment("alice", "during the first triage")
     talk(server, None, ASKS)
     read = last_reply(server)
-    server.failures["PATCH", "/comments/2"] = [http_error(502, "Bad Gateway")]
-    server.failures["POST", "/issues/7/labels"] = [http_error(502, "Bad Gateway")]
+    server.failures["PATCH", "/comments/2"] = [http_error(502, "Bad Gateway")] * 4
+    server.failures["POST", "/issues/7/labels"] = [http_error(502, "Bad Gateway")] * 4
     with pytest.raises(AssertionError):
         talk(server, last_reply=read)
     assert [is_result(b) for b in bodies(server)] == [False, True, True]
@@ -1419,7 +1452,7 @@ def test_a_success_in_between_starts_the_count_again(outputs):
 
 def test_a_failure_is_recorded_also_if_the_issue_cannot_be_read(outputs):
     server = FakeServer(entries=[entry("failed", days=n) for n in (2, 1)] + [entry(hours=1)])
-    server.failures["GET", "/issues/7"] = [http_error(502, "Bad Gateway")]
+    server.failures["GET", "/issues/7"] = [http_error(502, "Bad Gateway")] * 4
     assert finish(server, "failed") == 0
     assert outputs() == {"give_up": "true"}
     assert server.statuses == ["failed"] * 3
@@ -1450,6 +1483,136 @@ def test_finish_tries_again_after_a_conflict():
     server.failures["PUT", "triage.json"] = [http_error(409, "conflict")]
     assert finish(server, "done") == 0
     assert server.statuses == ["done"]
+
+
+# --- a save that worked, but whose answer was lost ---
+
+
+def others_save(server):
+    """Another run saves right after the first save here, before anything is read again."""
+
+    def answer(method, path, payload, normal=server.answer):
+        answered = normal(method, path, payload)
+        if method == "PUT" and server.version == 2:
+            server.state = json.dumps([*server.entries, entry(number=8)])
+            server.version = 3
+        return answered
+
+    server.answer = answer
+
+
+@pytest.mark.parametrize("others", [False, True])
+@pytest.mark.parametrize("lost", LOST)
+@pytest.mark.parametrize(
+    "result, after",
+    [
+        ("done", [entry("done", hours=1)]),
+        ("fixed", [entry("fixed", hours=1)]),
+        ("skipped", [entry("skipped", hours=1)]),
+        ("failed", [entry("failed", hours=1), entry("waiting")]),
+        ("waiting", [entry("blocked", hours=1), entry("waiting")]),
+    ],
+)
+def test_finish_when_the_answer_to_the_save_is_lost(result, after, lost, others, outputs):
+    server = FakeServer(entries=[entry(hours=1)])
+    server.lost["PUT", "triage.json"] = [lost]
+    if others:
+        others_save(server)
+    assert finish(server, result) == 0
+    assert outputs() == {"give_up": "false"}
+    assert server.entries == after + [entry(number=8)] * others
+
+
+def test_giving_up_when_the_answer_to_the_save_is_lost(outputs):
+    server = FakeServer(entries=[entry("failed", hours=h) for h in (3, 2)] + [entry(hours=1)])
+    server.lost["PUT", "triage.json"] = [gateway_error(502)]
+    assert finish(server, "failed") == 0
+    assert outputs() == {"give_up": "true"}
+    assert server.statuses == ["failed"] * 3
+
+
+@pytest.mark.parametrize("others", [False, True])
+@pytest.mark.parametrize("lost", LOST)
+def test_admit_when_the_answer_to_the_save_is_lost(lost, others, outputs):
+    server = FakeServer(entries=[entry("waiting", hours=1)])
+    server.lost["PUT", "triage.json"] = [lost]
+    if others:
+        others_save(server)
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "true"}
+    assert server.entries == [entry()] + [entry(number=8)] * others
+
+
+def test_admit_over_the_limit_when_the_answer_to_the_save_is_lost(outputs):
+    server = FakeServer(entries=[entry(number=n) for n in (1, 2, 3)])
+    server.lost["PUT", "triage.json"] = [gateway_error(502)]
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "false"}
+    assert server.statuses == ["started"] * 3 + ["waiting"]
+
+
+def lose_every_answer(server, lost):
+    """The first save works, and all its tries get an error."""
+    server.lost["PUT", "triage.json"] = [lost]
+    server.failures["PUT", "triage.json"] = [None, lost, lost, lost]
+
+
+@pytest.mark.parametrize("others", [False, True])
+@pytest.mark.parametrize("lost", LOST)
+def test_admit_when_every_answer_to_the_save_is_lost(lost, others, outputs):
+    server = FakeServer(entries=[entry("waiting", hours=1)])
+    lose_every_answer(server, lost)
+    if others:
+        others_save(server)
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "true"}
+    assert server.entries == [entry()] + [entry(number=8)] * others
+
+
+@pytest.mark.parametrize("lost", LOST)
+@pytest.mark.parametrize("result, give_up", [("done", "false"), ("failed", "true")])
+def test_finish_when_every_answer_to_the_save_is_lost(result, give_up, lost, outputs):
+    failed = [entry("failed", hours=h) for h in (3, 2)]
+    server = FakeServer(entries=[*failed, entry(hours=1)])
+    lose_every_answer(server, lost)
+    assert finish(server, result) == 0
+    assert outputs() == {"give_up": give_up}
+    assert server.entries == [*failed, entry(result, hours=1)]
+
+
+@pytest.mark.parametrize("read", [None, http_error(404, "Not Found"), http_error(403, "Forbidden")])
+def test_the_error_of_the_save_is_told_and_not_that_of_the_read_after_it(read, outputs, capsys):
+    server = FakeServer(entries=[entry()])
+    server.failures["PUT", "triage.json"] = [gateway_error(502)] * 4
+    server.failures["GET", "/contents/triage.json"] = [None, read]
+    assert finish(server, "done") == 1
+    assert outputs() == {} and server.statuses == ["started"]
+    assert "(HTTP 502): PUT " in capsys.readouterr().err
+
+
+def test_a_refused_save_is_not_looked_up():
+    server = FakeServer(entries=[entry()])
+    server.failures["PUT", "triage.json"] = [http_error(403, "Forbidden")]
+    assert finish(server, "done") == 1
+    assert [method for method, *_ in server.calls] == ["GET", "PUT"]
+
+
+def test_a_save_that_did_not_work_is_repeated():
+    server = FakeServer(entries=[entry()])
+    server.failures["PUT", "triage.json"] = [gateway_error(502), NO_NETWORK]
+    assert finish(server, "done") == 0
+    assert server.statuses == ["done"] and server.version == 2
+
+
+def test_a_save_that_never_works_says_so(capsys):
+    server = FakeServer(entries=[entry()])
+    server.failures["PUT", "triage.json"] = [gateway_error(502)] * 9
+    assert finish(server, "done") == 1
+    assert server.statuses == ["started"]
+    path = "repos/biodatageeks/bug-pipeline/contents/triage.json"
+    assert capsys.readouterr().err == (
+        f"gh api failed with exit code 1 (HTTP 502): PUT {path} (4 attempts)\n"
+    )
 
 
 # --- give-up ---
@@ -1596,7 +1759,7 @@ def test_scan_goes_on_when_the_comments_of_an_issue_cannot_be_read(monkeypatch, 
     server.comment("alice", HOSTILE)
     server.more_issues = [10]
     # The three lists of issues are read first.
-    server.failures["POST", "graphql"] = [None, None, None, http_error(502, "Bad Gateway")]
+    server.failures["POST", "graphql"] = [None] * 3 + [http_error(502, "Bad Gateway")] * 4
     assert scan(server, monkeypatch) == 0
     assert capsys.readouterr().out == (
         "Left out polars-bio 7: its comments could not be read.\n"
@@ -1607,7 +1770,7 @@ def test_scan_goes_on_when_the_comments_of_an_issue_cannot_be_read(monkeypatch, 
 @pytest.mark.parametrize("calls", [1, 2, 3])
 def test_scan_stops_when_a_list_of_issues_cannot_be_read(calls, monkeypatch):
     server = FakeServer()
-    server.failures["POST", "graphql"] = [None] * (calls - 1) + [http_error(502, "Bad Gateway")]
+    server.failures["POST", "graphql"] = [None] * (calls - 1) + [http_error(502, "Bad Gateway")] * 4
     assert scan(server, monkeypatch) == 1
     assert server.started == []
 
@@ -2083,7 +2246,9 @@ def test_a_broken_build_is_tried_four_times_a_day(broken, monkeypatch):
 def test_scan_goes_on_when_it_cannot_build_wheels(request_, monkeypatch, capsys):
     server = FakeServer(entries=[entry("blocked", days=2)])
     server.builds.clear()
-    server.failures[request_] = [http_error(502, "::error::Bad Gateway")]
+    # A start is not tried again.
+    tries = 1 if request_[0] == "POST" else 4
+    server.failures[request_] = [http_error(502, "::error::Bad Gateway")] * tries
     assert scan(server, monkeypatch, now=NOW.replace(hour=3, minute=37) + timedelta(days=1)) == 0
     assert len(server.started) == 1 and server.builds == []
     assert len(server.alerts) == 1 and server.enabled == ["scan.yml"]
@@ -2095,12 +2260,12 @@ def assert_one_warning(text):
     (line,) = [x for x in text.splitlines() if "heels" in x]
     start = f"::warning::{NOT_CHECKED}: gh api failed with exit code 1 (HTTP 502): "
     assert line.startswith(start)
-    assert re.fullmatch(r"repos/biodatageeks/[\w/.?&=%-]+", line.removeprefix(start))
+    assert re.fullmatch(r"(GET|POST) repos/biodatageeks/[\w/.?&=%-]+( \(4 attempts\))?", line.removeprefix(start))
 
 
 def test_scan_goes_on_when_it_cannot_see_the_artifacts(monkeypatch, capsys):
     server = build(at="2026-12-17T05:00:00Z", artifacts=["wheel-master"])
-    server.failures["GET", "/artifacts"] = [http_error(502, "::error::Bad Gateway")]
+    server.failures["GET", "/artifacts"] = [http_error(502, "::error::Bad Gateway")] * 4
     assert builds_started(server, monkeypatch) == []
     assert_one_warning(capsys.readouterr().out)
     assert builds_started(server, monkeypatch) == [WHEELS]

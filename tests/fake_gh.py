@@ -15,9 +15,16 @@ def http_error(status, message):
     return subprocess.CompletedProcess(["gh"], 1, body, f"gh: {message} (HTTP {status})\n")
 
 
+def gateway_error(status):
+    """The same when the answer is no JSON, as from a gateway: there are no brackets."""
+    return failure(1, f"gh: HTTP {status}\n", "<html>")
+
+
 def failure(code, stderr, stdout=""):
     return subprocess.CompletedProcess(["gh"], code, stdout, stderr)
 
+
+NO_NETWORK = failure(1, 'Post "https://api.github.com/x": EOF\n')
 
 # What GitHub answers when there is nothing to say (HTTP 204).
 NO_CONTENT = subprocess.CompletedProcess(["gh"], 0, "", "")
@@ -63,7 +70,11 @@ class FakeGh:
             answer = list(answer)
         else:
             assert "--paginate" not in args
-        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(answer), "")
+        text = json.dumps(answer)
+        if path == "graphql" and not re.search(r"\btitle\b", " ".join(args)):
+            # GitHub gives only what the query asks for.
+            text = json.dumps(json.loads(text, object_hook=_without_title))
+        return subprocess.CompletedProcess(["gh", *args], 0, text, "")
 
     def answer(self, method, path, payload):
         return self.answers[method, path]
@@ -78,6 +89,10 @@ class FakeGh:
         ]
 
 
+def _without_title(node):
+    return {k: v for k, v in node.items() if k != "title"}
+
+
 class Pages(tuple):
     """What `gh api --paginate --slurp` prints: one item per page."""
 
@@ -87,16 +102,32 @@ def pages(*items):
 
 
 def issue_node(
-    number, login, created, labels=(), transferred=None, kind="User", locked=False
+    number, login, created, labels=(), transferred=None, kind="User", locked=False,
+    title="", labelled=(), fix_prs=(), older_events=False,
 ):
-    """An issue in the GraphQL list of open issues."""
+    """An issue in the GraphQL list of open issues.
+
+    `labelled` has (label, login, kind of account) of every label that was added or, with
+    a "-" before the label, removed. With `older_events`, there were more before.
+    """
+    events = [
+        {
+            "__typename": "UnlabeledEvent" if name.startswith("-") else "LabeledEvent",
+            "actor": {"__typename": of, "login": by} if by else None,
+            "label": {"name": name.removeprefix("-")},
+        }
+        for name, by, of in labelled
+    ]
     return {
         "number": number,
+        "title": title,
         "createdAt": created,
         "locked": locked,
         "author": {"__typename": kind, "login": login} if login else None,
         "labels": {"nodes": [{"name": name} for name in sorted(labels)]},
         "timelineItems": {"nodes": [{"createdAt": transferred}] if transferred else []},
+        "labelEvents": {"pageInfo": {"hasPreviousPage": older_events}, "nodes": events},
+        "closedByPullRequestsReferences": {"nodes": list(fix_prs)},
     }
 
 
@@ -114,10 +145,11 @@ class FakeServer(FakeGh):
 
     `failures[method, part of the path]` holds answers that are given first,
     one per call, before the request has any effect; None lets one call through.
+    `lost` is the same for requests that work although the answer is a failure.
     `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts. `alerts` are the issues of
-    bug-pipeline itself, and `enabled` the workflows that were enabled. `runs` are
+    bug-pipeline itself, `status` is the text of status.json, and `enabled` the workflows that were enabled. `runs` are
     the runs of triage.yml, see `triage_run`, and `builds` those of wheels.yml, see
     `build`. At first there is one that worked, for the newest commits, which are `heads`.
     """
@@ -157,7 +189,10 @@ class FakeServer(FakeGh):
         self.build(WHEELS)
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
+        self.status = None  # the text of status.json
+        self.status_version = 0
         self.failures = defaultdict(list)
+        self.lost = defaultdict(list)
 
     def comment(self, login, body, at="2026-12-17T11:00:00Z"):
         n = len(self.comments) + 1
@@ -238,9 +273,19 @@ class FakeServer(FakeGh):
                 failed = answers.pop(0)
                 if failed is not None:
                     return failed
+        done = self._carry_out(method, path, payload)
+        for (failing, part), answers in self.lost.items():
+            if answers and failing == method and part in path:
+                return answers.pop(0)
+        return done
+
+    def _carry_out(self, method, path, payload):
         query = " ".join(self.calls[-1][2]) if path == "graphql" else ""
         if "states: OPEN" in query:
             return self._open_issues()
+        if "TRANSFERRED_EVENT" in query:
+            n = self._number()
+            return {"data": {"repository": {"issue": self._node() if n == 7 else self._other(n)}}}
         if "LABELED_EVENT" in query:
             # GitHub gives only the types that were asked for, and only fields of `... on` the type.
             types = re.search(r"itemTypes: \[?([A-Z_, ]+)", query)[1].split(", ")
@@ -252,9 +297,6 @@ class FakeServer(FakeGh):
                 if type in types and self._number() == 7
             ]
             return {"data": {"repository": {"issue": {"timelineItems": {"nodes": found}}}}}
-        if "TRANSFERRED_EVENT" in query:
-            n = self._number()
-            return {"data": {"repository": {"issue": self._node() if n == 7 else self._other(n)}}}
         if "comments(" in query:
             return self._comment_pages()
         if path == "graphql":
@@ -297,7 +339,8 @@ class FakeServer(FakeGh):
     def _node(self):
         login, created = self.issue["user"]["login"], self.issue["created_at"]
         locked = self.issue["locked"]
-        return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked)
+        return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked,
+                          title=self.issue["title"])
 
     def _comment_pages(self):
         mine = self.comments if self._number() == 7 else []
@@ -337,6 +380,8 @@ class FakeServer(FakeGh):
                 return http_error(404, "Not Found")
             content = base64.b64encode(self.state.encode()).decode()
             return {"encoding": "base64", "content": content, "sha": f"v{self.version}"}
+        if path.partition("?")[0].endswith("/contents/status.json"):
+            return self._status_file(method, path, payload)
         if method == "GET" and path.endswith("/git/ref/heads/state"):
             return http_error(404, "Not Found") if self.state is None else {}
         if method == "POST" and path.endswith("/git/trees"):
@@ -358,6 +403,23 @@ class FakeServer(FakeGh):
         self.version += 1
         return {"content": {"sha": f"v{self.version}"}}
 
+    def _status_file(self, method, path, payload):
+        sha = f"s{self.status_version}"
+        if method == "GET":
+            assert path.endswith("?ref=state")
+            if self.status is None:
+                return http_error(404, "Not Found")
+            content = base64.b64encode(self.status.encode("latin-1")).decode()
+            return {"encoding": "base64", "content": content, "sha": sha}
+        assert method == "PUT" and payload["branch"] == "state"
+        if self.status is not None and "sha" not in payload:
+            return http_error(422, "sha wasn't supplied")
+        if payload.get("sha", sha) != sha:
+            return http_error(409, "does not match")
+        self.status = base64.b64decode(payload["content"]).decode()
+        self.status_version += 1
+        return {"content": {"sha": f"s{self.status_version}"}}
+
     def _issue(self, method, path, payload):
         issues = "repos/biodatageeks/polars-bio/issues"
         if (method, path) == ("GET", f"{issues}/7"):
@@ -375,7 +437,10 @@ class FakeServer(FakeGh):
             self.labels |= set(payload["labels"])
             return []
         if method == "DELETE" and path.startswith(f"{issues}/7/labels/"):
-            self.labels.remove(path.rsplit("/", 1)[1].replace("%3A", ":"))
+            label = path.rsplit("/", 1)[1].replace("%3A", ":")
+            if label not in self.labels:
+                return http_error(404, "Label does not exist")
+            self.labels.remove(label)
             return []
         edited = re.fullmatch(f"{issues}/comments/([0-9]+)", path)
         assert method == "PATCH" and edited, (method, path)

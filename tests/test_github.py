@@ -13,12 +13,25 @@ from bugpipe.github import (
     Issue,
     OpenIssue,
     WrongLogin,
+    _call,
+    download_artifact,
     enable_workflow,
+    find_alert,
     open_alert,
     run_gh,
     start_triage,
 )
-from fake_gh import NO_CONTENT, FakeGh, comment_page, failure, http_error, issue_node, pages
+from fake_gh import (
+    NO_CONTENT,
+    NO_NETWORK,
+    FakeGh,
+    comment_page,
+    failure,
+    gateway_error,
+    http_error,
+    issue_node,
+    pages,
+)
 
 CONFIG = load_config(Path("config/pipeline.toml"))
 FORMATS = "repos/biodatageeks/datafusion-bio-formats"
@@ -276,7 +289,7 @@ def test_open_issues():
     hub, gh = github(
         {
             ("POST", "graphql"): pages(
-                issue_page(issue_node(1, "alice", created, ["bug"]), issue_node(2, None, created)),
+                issue_page(issue_node(1, "alice", created, ["bug"], title="A title"), issue_node(2, None, created)),
                 issue_page(issue_node(3, "bob", created, transferred=moved)),
                 issue_page(issue_node(4, "renovate", created, kind="Bot")),
             )
@@ -284,7 +297,7 @@ def test_open_issues():
     )
     first = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
     assert hub.open_issues("formats") == [
-        OpenIssue("formats", 1, "alice", first, frozenset({"bug"})),
+        OpenIssue("formats", 1, "alice", first, frozenset({"bug"}), title="A title"),
         OpenIssue("formats", 2, "ghost", first, frozenset()),
         OpenIssue("formats", 3, "bob", datetime(2026, 12, 16, 11, 30, tzinfo=UTC), frozenset()),
         # So that a person with the same name is somebody else.
@@ -304,6 +317,64 @@ def test_open_issue():
     )
     args = gh.calls[0][2]
     assert "name=datafusion-bio-formats" in args and args[args.index("number=299") - 1] == "-F"
+
+
+def test_who_set_a_label_last():
+    node = issue_node(
+        299, "alice", "2026-12-01T10:00:00Z", ["confirmed", "size:S", "bug"],
+        labelled=[
+            ("size:S", "biodatageeks-bug-pipeline", "Bot"),
+            ("confirmed", "mallory", "User"),
+            ("confirmed", "biodatageeks-bug-pipeline", "Bot"),
+            ("size:S", "biodatageeks-bug-pipeline", "User"),
+            ("bug", None, None),
+        ],
+    )
+    hub, gh = github({("POST", "graphql"): pages(issue_page(node))})
+    [issue] = hub.open_issues("formats")
+    assert issue.labelled_by == {
+        "confirmed": CONFIG.app,
+        "size:S": "biodatageeks-bug-pipeline",  # a person with the name of the App
+        "bug": "ghost",
+    }
+    assert issue.removed_by == {}
+    assert len(gh.calls) == 1
+
+
+def label_events(*labelled, labels=(), **kw):
+    node = issue_node(299, "alice", "2026-12-01T10:00:00Z", labels, labelled=labelled, **kw)
+    hub, gh = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    found = hub.open_issue("formats", 299)
+    assert "itemTypes: [LABELED_EVENT, UNLABELED_EVENT]" in " ".join(gh.calls[0][2])
+    return found
+
+
+def test_who_removed_a_label():
+    found = label_events(
+        ("needs-human", "biodatageeks-bug-pipeline", "Bot"),
+        ("-needs-human", "biodatageeks-bug-pipeline", "Bot"),
+        ("-needs-human", "mallory", "User"),
+        ("-pipeline:skip", None, None),
+        ("-confirmed", "mallory", "User"),
+        ("confirmed", "mwiewior", "User"),
+        labels=["confirmed"],
+    )
+    assert found.removed_by == {"needs-human": "mallory", "pipeline:skip": "ghost"}
+    assert found.labelled_by["confirmed"] == "mwiewior"
+
+
+def test_a_removal_that_is_too_old_to_be_seen_is_by_nobody_known():
+    # Otherwise, 100 new events would hide who removed the label.
+    skip = ("-pipeline:skip", "mwiewior", "User")
+    found = label_events(skip, labels=["needs-human"], older_events=True)
+    assert found.removed_by == {"pipeline:skip": "mwiewior", "fixed-on-master": "ghost"}
+
+
+def test_an_open_issue_knows_the_fix_prs_by_people():
+    prs = [pr(301), pr(302, state="MERGED"), pr(303, kind="Bot"), None, pr(304, repo="me/test")]
+    node = issue_node(299, "alice", "2026-12-01T10:00:00Z", fix_prs=prs)
+    hub, _ = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    assert hub.open_issue("formats", 299).fix_prs == (301,)
 
 
 def test_last_reply():
@@ -381,7 +452,9 @@ def test_open_alert():
 
 
 def test_open_alert_not_twice():
-    gh = alerts({"user": {"login": "github-actions[bot]"}, "title": "renamed", "body": ALERT})
+    mine = {"user": {"login": "github-actions[bot]"}, "title": "renamed", "body": ALERT}
+    gh = alerts(mine | {"number": 3})
+    assert find_alert(gh, "<!-- x -->") == 3
     assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is False
     assert gh.writes == []
 
@@ -392,6 +465,7 @@ def test_an_issue_of_a_stranger_does_not_hide_the_alert():
         {"user": None, "title": "Stuck", "body": None},
         {"user": {"login": "github-actions[bot]"}, "title": "Stuck", "body": None},
     )
+    assert find_alert(gh, "<!-- x -->") is None
     assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is True
 
 
@@ -484,7 +558,7 @@ def test_other_errors_while_removing_are_raised():
 # --- errors and the real runner ---
 
 
-def test_errors_name_the_path_and_exit_code_only():
+def test_errors_hold_nothing_of_the_request_or_the_answer():
     secret = "ghs_secret"
     answers = {
         ("GET", COMMENTS): pages([]),
@@ -493,9 +567,155 @@ def test_errors_name_the_path_and_exit_code_only():
     hub, _ = github(answers)
     with pytest.raises(GhError) as e:
         hub.post_comment("formats", 299, MARKER, BODY)
-    assert str(e.value) == f"gh api failed with exit code 4 (HTTP 401): {ISSUE}/comments"
+    assert str(e.value) == f"gh api failed with exit code 4 (HTTP 401): POST {ISSUE}/comments"
     assert e.value.status == 401
     assert secret not in repr(e.value) and "the verdict" not in repr(e.value)
+
+
+class InTurn(FakeGh):
+    """Gives the same request another answer each time."""
+
+    def answer(self, method, path, payload):
+        return self.answers[method, path].pop(0)
+
+
+def in_turn(method, path, *answers):
+    gh = InTurn({(method, path): list(answers)})
+    return GitHub(CONFIG, BOT, runner=gh), gh
+
+
+LABELS = f"{ISSUE}/labels"
+PASSING = [
+    http_error(502, "Bad Gateway"),
+    gateway_error(502),
+    gateway_error(500),
+    NO_NETWORK,
+    failure(1, "error connecting to api.github.com\ncheck your internet connection\n"),
+    failure(1, "unexpected end of JSON input\n"),
+]
+
+
+@pytest.mark.parametrize("failed", PASSING)
+def test_a_failure_that_passes(failed, pauses):
+    hub, gh = in_turn("POST", LABELS, failed, failed, failed, [])
+    hub.set_labels("formats", 299, {"confirmed"}, set())
+    assert gh.writes == [("POST", LABELS, {"labels": ["confirmed"]})] * 4
+    assert len(pauses) == 3 and pauses == sorted(pauses) and pauses[0] >= 1
+    assert sum(pauses) < 60
+
+
+def test_pauses_are_random(pauses):
+    for _ in range(2):
+        in_turn("GET", ISSUE, NO_NETWORK, issue_json())[0].issue("formats", 299)
+    assert len(set(pauses)) == 2
+
+
+@pytest.mark.parametrize(
+    "failed, why",
+    [
+        (http_error(502, "secret"), "HTTP 502"),
+        (gateway_error(503), "HTTP 503"),
+        (NO_NETWORK, "no HTTP status, probably a network error"),
+    ],
+)
+def test_a_failure_that_stays(failed, why, pauses):
+    hub, gh = in_turn("POST", LABELS, *[failed] * 9)
+    with pytest.raises(GhError) as e:
+        hub.set_labels("formats", 299, {"confirmed"}, set())
+    assert str(e.value) == f"gh api failed with exit code 1 ({why}): POST {LABELS} (4 attempts)"
+    assert len(gh.calls) == 4 and len(pauses) == 3
+
+
+@pytest.mark.parametrize(
+    "refused, status",
+    [
+        (http_error(403, "API rate limit exceeded"), 403),
+        (gateway_error(403), 403),
+        (http_error(404, "Not Found"), 404),
+        (http_error(409, "Conflict"), 409),
+        (http_error(422, "Validation Failed"), 422),
+        (http_error(429, "Too many requests, not HTTP 502"), 429),
+        (failure(1, "gh: Could not resolve to an Issue\n"), None),
+        (failure(4, "To use GitHub CLI in a workflow, set GH_TOKEN\n"), None),
+    ],
+)
+def test_an_answer_that_will_not_change(refused, status, pauses):
+    hub, gh = in_turn("POST", LABELS, *[refused] * 9)
+    with pytest.raises(GhError) as e:
+        hub.set_labels("formats", 299, {"confirmed"}, set())
+    assert e.value.status == status and "network" not in str(e.value)
+    assert len(gh.calls) == 1 and pauses == []
+
+
+@pytest.mark.parametrize("failed", PASSING)
+@pytest.mark.parametrize(
+    "path, call",
+    [
+        (f"{ISSUE}/comments", lambda gh: GitHub(CONFIG, BOT, gh).post_comment("formats", 299, MARKER, BODY)),
+        (DISPATCH, lambda gh: start_triage(gh, "formats", 299)),
+    ],
+)
+def test_what_would_be_there_twice_is_sent_once(path, call, failed, pauses):
+    _, gh = in_turn("POST", path, *[failed] * 9)
+    with pytest.raises(GhError, match=f"POST {path}$"):
+        call(gh)
+    assert len(gh.calls) == 1 and pauses == []
+
+
+@pytest.mark.parametrize(
+    "args, tries",
+    [
+        (["api", "graphql", "--paginate", "-f", "query=\nquery($n: Int!) { x }"], 4),
+        (["run", "download", "5", "--name", "read"], 4),
+        (["api", "--method", "GET", "x"], 4),
+        (["api", "--method", "post", "x"], 1),
+        (["api", "-X", "POST", "x"], 1),
+        (["api", "x", "--method", "POST"], 1),
+        (["api", "x", "-f", "body=query"], 1),
+        (["api", "x"], 1),
+        (["api", "graphql", "-f", "query=mutation { x }"], 1),
+        (["api", "graphql", "-f", "query=query A { x } mutation B { x }"], 1),
+        (["api", "graphql", "-F", "query=@file"], 1),
+        (["api", "graphql", "--input", "-"], 1),
+        (["workflow", "run", "triage.yml"], 1),
+    ],
+)
+def test_only_known_reads_are_repeated_without_a_method(args, tries):
+    calls = []
+
+    def gh(args, stdin=None):
+        calls.append(args)
+        return NO_NETWORK
+
+    with pytest.raises(GhError):
+        _call(gh, "x", args)
+    assert len(calls) == tries
+
+
+def test_reads_and_edits_are_repeated():
+    hub, gh = in_turn("GET", COMMENTS, gateway_error(502), pages([]))
+    assert hub.comments("formats", 299) == [] and len(gh.calls) == 2
+    page = {"data": {"repository": {"issues": {"nodes": []}}}}
+    hub, gh = in_turn("POST", "graphql", NO_NETWORK, pages(page))
+    assert hub.open_issues("formats") == [] and len(gh.calls) == 2
+    path = f"{FORMATS}/issues/comments/5"
+    hub, gh = in_turn("PATCH", path, gateway_error(502), {})
+    hub.edit_comment("formats", 5, MARKER, BODY)
+    assert gh.writes == [("PATCH", path, {"body": BODY})] * 2
+
+
+@pytest.mark.parametrize("status", [410, 502])
+def test_the_status_of_a_failed_download(status, tmp_path):
+    # `gh run download` has other messages than `gh api`.
+    calls = []
+
+    def gh(args, stdin=None):
+        calls.append(args)
+        return failure(1, f"error downloading read: HTTP {status}: x (https://api.github.com/x)\n")
+
+    with pytest.raises(GhError) as e:
+        download_artifact(gh, 5, "read", tmp_path)
+    assert e.value.status == status and len(calls) == (4 if status == 502 else 1)
 
 
 def test_an_answer_that_is_not_json_is_a_gh_error():

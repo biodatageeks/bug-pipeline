@@ -1,12 +1,13 @@
-"""The record of triage runs: `triage.json` on the branch `state`.
+"""The records on the branch `state`, and the one of triage runs, `triage.json`.
 
-It is read and written through the GitHub API, so no checkout is needed. A
+They are read and written through the GitHub API, so no checkout is needed. A
 missing record is an error: taken for an empty one, it would make every issue new.
 """
 
 import base64
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, get_args
 
@@ -28,8 +29,11 @@ class StateConflict(StateError):
     """Another run changed the record since it was loaded. Load it again and retry."""
 
 
-class State:
-    def __init__(self, repo: str = PIPELINE_REPO, runner: Runner = run_gh) -> None:
+class Record:
+    """A file on the branch that holds a list as JSON."""
+
+    def __init__(self, file: str, repo: str = PIPELINE_REPO, runner: Runner = run_gh) -> None:
+        self.file = file
         self._base = f"repos/{repo}"
         self._runner = runner
         self._sha: str | None = None  # version of the file that was loaded
@@ -37,46 +41,50 @@ class State:
     def _api(self, method: str, path: str, payload: Any = None) -> Any:
         return api(self._runner, method, f"{self._base}/{path}", payload)
 
-    def load_entries(self) -> list[Entry]:
+    def load[T](self, parse: Callable[[list[Any]], T]) -> T:
+        """Read the file. `parse` raises ValueError if the list is not as it should be."""
         self._sha = None
         try:
-            data = self._api("GET", f"contents/{FILE}?ref={BRANCH}")
+            data = self._api("GET", f"contents/{self.file}?ref={BRANCH}")
         except GhError as e:
             if e.status != 404:
                 raise
             raise StateError(
-                f"there is no {FILE} on the branch {BRANCH}; "
+                f"there is no {self.file} on the branch {BRANCH}; "
                 "if it was never created, run `bugpipe init-state`"
             ) from e
-        entries, self._sha = _parse(data), data["sha"]
-        return entries
+        try:
+            parsed = parse(_items(data))
+        except ValueError as e:
+            raise StateError(f"{self.file} is damaged: {e}") from e
+        self._sha = data["sha"]
+        return parsed
 
     def create(self) -> None:
-        """Create the record without entries. Never replaces one that exists."""
+        """Create the record with an empty list. Never replaces one that exists."""
         try:
             # Both ways fail when the file is there after all.
             if self._branch_exists():
-                self._put(_format([]))
+                self._put(_text([]))
             else:
-                self._create_branch(_format([]))
+                self._create_branch(_text([]))
         except GhError as e:
             if e.status in (409, 422):
-                raise StateError(f"{FILE} was not created, because it exists already") from e
+                raise StateError(f"{self.file} was not created, because it exists already") from e
             raise
 
-    def save_entries(self, entries: list[Entry], now: datetime | None = None) -> None:
-        """Replace the version that was loaded, without entries that are too old to matter.
+    def save(self, items: list[Any]) -> None:
+        """Replace the version that was loaded.
 
         Raises StateConflict when another run saved in the meantime.
         """
         if not self._sha:
-            raise StateError("load the entries before saving them")
-        text = _format(_without_old(entries, (now or datetime.now(UTC)) - KEEP))
+            raise StateError(f"load {self.file} before saving it")
         try:
-            self._sha = self._put(text, self._sha)
+            self._sha = self._put(_text(items), self._sha)
         except GhError as e:
             if e.status == 409:  # the SHA is outdated
-                raise StateConflict(f"{FILE} was changed by another run") from e
+                raise StateConflict(f"{self.file} was changed by another run") from e
             raise
 
     def _branch_exists(self) -> bool:
@@ -91,24 +99,53 @@ class State:
     def _put(self, text: str, replaces: str | None = None) -> str:
         """Write the file. Without the SHA it replaces, GitHub refuses when there is one."""
         payload = {
-            "message": "Update triage state",
+            "message": f"Update {self.file}",
             "content": base64.b64encode(text.encode()).decode(),
             "branch": BRANCH,
         }
         if replaces:
             payload["sha"] = replaces
-        return self._api("PUT", f"contents/{FILE}", payload)["content"]["sha"]
+        return self._api("PUT", f"contents/{self.file}", payload)["content"]["sha"]
 
     def _create_branch(self, text: str) -> None:
         """Create the branch with the file as its only content and no history."""
-        file = {"path": FILE, "mode": "100644", "type": "blob", "content": text}
+        file = {"path": self.file, "mode": "100644", "type": "blob", "content": text}
         tree = self._api("POST", "git/trees", {"tree": [file]})
         commit = self._api(
             "POST",
             "git/commits",
-            {"message": "Start triage state", "tree": tree["sha"], "parents": []},
+            {"message": f"Start {self.file}", "tree": tree["sha"], "parents": []},
         )
         self._api("POST", "git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": commit["sha"]})
+
+
+class State(Record):
+    """The triage runs."""
+
+    def __init__(self, repo: str = PIPELINE_REPO, runner: Runner = run_gh) -> None:
+        super().__init__(FILE, repo, runner)
+
+    def load_entries(self) -> list[Entry]:
+        return self.load(lambda items: [_entry(item) for item in items])
+
+    def save_entries(self, entries: list[Entry], now: datetime | None = None) -> None:
+        """Save the entries, without those that are too old to matter."""
+        kept = _without_old(entries, (now or datetime.now(UTC)) - KEEP)
+        self.save([_item(e) for e in kept])
+
+
+def _text(items: list[Any]) -> str:
+    return json.dumps(items, indent=2) + "\n"
+
+
+def _items(data: dict[str, Any]) -> list[Any]:
+    """The list in a file, from GitHub's answer."""
+    if data["encoding"] != "base64":
+        raise ValueError(f"unexpected encoding {data['encoding']!r}")
+    items = json.loads(base64.b64decode(data["content"]).decode())
+    if not isinstance(items, list):
+        raise ValueError("not a list")
+    return items
 
 
 def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
@@ -128,30 +165,14 @@ def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
     return [e for e in entries if e.status == "waiting" or e.at >= oldest or e in needed]
 
 
-def _format(entries: list[Entry]) -> str:
-    items = [
-        {
-            "repo": e.repo,
-            "number": e.number,
-            "reporter": e.reporter,
-            "at": e.at.astimezone(UTC).isoformat(),
-            "status": e.status,
-        }
-        for e in entries
-    ]
-    return json.dumps(items, indent=2) + "\n"
-
-
-def _parse(data: dict[str, Any]) -> list[Entry]:
-    try:
-        if data["encoding"] != "base64":
-            raise ValueError(f"unexpected encoding {data['encoding']!r}")
-        items = json.loads(base64.b64decode(data["content"]).decode())
-        if not isinstance(items, list):
-            raise ValueError("not a list")
-        return [_entry(item) for item in items]
-    except ValueError as e:
-        raise StateError(f"{FILE} is damaged: {e}") from e
+def _item(e: Entry) -> dict[str, Any]:
+    return {
+        "repo": e.repo,
+        "number": e.number,
+        "reporter": e.reporter,
+        "at": e.at.astimezone(UTC).isoformat(),
+        "status": e.status,
+    }
 
 
 def _entry(item: Any) -> Entry:

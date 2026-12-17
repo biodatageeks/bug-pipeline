@@ -53,6 +53,25 @@ only on this repository. GitHub's own timer in `scan.yml` is the fallback.
 
 `wheels.yml` has no timer. The scan starts it when it is needed, so nothing is built while the pipeline is switched off.
 
+## The status for a dashboard
+
+The job `status` of `scan.yml` writes `status.json` on the branch `state`. It needs no setup and no secret: the file is
+made at the first scan, and everybody can read it. GitHub caches it for about 5 minutes.
+
+What a reader must know:
+
+- The titles are written by strangers. Invisible characters are removed, but a reader must escape the titles, and must
+  check an address before it opens it. A title can be empty, so show the number too.
+- `waiting` has at most 20 items. The numbers in `repos.*.waiting` are not cut.
+- The item with the action `stuck` is an issue of this repository. Its `repo` is `bug-pipeline`, which is no key of
+  `repos`, so no number there counts it. It is always the first item.
+- `updated` is the time of the last write and not of the last scan. Without a change it can be about an hour old while
+  the scans run normally.
+- `enabled` is the stop switch.
+
+From a shell, use `bugpipe status --out`. Without `--out` the command refuses to write if `PIPELINE_ENABLED` is not set,
+because it would tell everybody that the pipeline is switched off. With `--out`, `enabled` is `false` then.
+
 ## Codex
 
 Code review is switched on for this repository in the Codex settings. Codex reviews when the maintainer asks, but refuses
@@ -64,6 +83,7 @@ the App, see [check-results.md](check-results.md). Triage does not use Codex.
 gh variable set PIPELINE_ENABLED -R biodatageeks/bug-pipeline --body false
 ```
 
-Then a scan does nothing, also one that Home Assistant starts, and no wheels are built.
+Then a scan starts nothing, also one that Home Assistant starts, and no wheels are built. Only `status.json` is still
+written, so that a dashboard shows that the pipeline is switched off.
 
 To keep the pipeline away from one issue, give that issue the label `pipeline:skip`.
