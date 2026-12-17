@@ -16,7 +16,7 @@ from bugpipe.github import (
     run_gh,
     start_triage,
 )
-from fake_gh import NO_CONTENT, FakeGh, failure, http_error, issue_node, pages
+from fake_gh import NO_CONTENT, FakeGh, comment_page, failure, http_error, issue_node, pages
 
 CONFIG = load_config(Path("config/pipeline.toml"))
 FORMATS = "repos/biodatageeks/datafusion-bio-formats"
@@ -284,23 +284,41 @@ def test_open_issues():
         OpenIssue("formats", 1, "alice", first, frozenset({"bug"})),
         OpenIssue("formats", 2, "ghost", first, frozenset()),
         OpenIssue("formats", 3, "bob", datetime(2026, 12, 16, 11, 30, tzinfo=UTC), frozenset()),
-        # The REST API, which the state gets its names from, adds [bot].
+        # So that a person with the same name is somebody else.
         OpenIssue("formats", 4, "renovate[bot]", first, frozenset()),
     ]
     args = gh.calls[0][2]
     assert "owner=biodatageeks" in args and "name=datafusion-bio-formats" in args
 
 
-def test_last_reply():
-    def at(id, login, time):
-        return comment_json(id, login, "text") | {"created_at": f"2026-12-{time}:00:00Z"}
+def test_open_issue():
+    node = issue_node(299, "copilot-swe-agent", "2026-12-01T10:00:00Z", ["bug"], kind="Bot")
+    hub, gh = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    created = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    # The REST API calls this bot "Copilot", so names come from one API only.
+    assert hub.open_issue("formats", 299) == OpenIssue(
+        "formats", 299, "copilot-swe-agent[bot]", created, frozenset({"bug"})
+    )
+    args = gh.calls[0][2]
+    assert "name=datafusion-bio-formats" in args and args[args.index("number=299") - 1] == "-F"
 
-    answers = {
-        ("GET", COMMENTS): pages([at(1, "alice", "16T10"), at(2, "alice", "17T09")], [at(3, "bob", "17T10")])
-    }
-    hub, _ = github(answers, login=None)
-    assert hub.last_reply("formats", 299, "alice") == datetime(2026, 12, 17, 9, tzinfo=UTC)
-    assert hub.last_reply("formats", 299, "carol") is None
+
+def test_last_reply():
+    first = [("alice", "2026-12-16T10:00:00Z"), (None, "2026-12-17T11:00:00Z")]
+    answer = pages(
+        comment_page(*first, ("alice", "2026-12-17T09:00:00Z")),
+        comment_page(("bob", "2026-12-17T10:00:00Z")),
+        comment_page(("copilot-swe-agent", "2026-12-17T08:00:00Z"), kind="Bot"),
+    )
+    hub, _ = github({("POST", "graphql"): answer}, login=None)
+
+    def reported_by(author):
+        return OpenIssue("formats", 299, author, datetime.now(UTC), frozenset())
+
+    assert hub.last_reply(reported_by("alice")) == datetime(2026, 12, 17, 9, tzinfo=UTC)
+    bot = hub.last_reply(reported_by("copilot-swe-agent[bot]"))
+    assert bot == datetime(2026, 12, 17, 8, tzinfo=UTC)
+    assert hub.last_reply(reported_by("carol")) is None
 
 
 DISPATCH = "repos/biodatageeks/bug-pipeline/actions/workflows/triage.yml/dispatches"

@@ -31,7 +31,7 @@ from bugpipe.github import (
 )
 from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
 from bugpipe.publish import give_up, publish, skip_reason
-from bugpipe.scan import due
+from bugpipe.scan import check, check_running, due, entries_of, undecided
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -102,10 +102,12 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--number", type=_issue_number, required=True)
         return p
 
+    add("init-state", _init_state, repo=False, number=False)
     add("scan", _scan, repo=False, number=False)
 
     p = add("admit", _admit)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--manual", action="store_true", help="a person started this")
 
     p = add("fetch", _fetch)
     p.add_argument("--out", type=Path, required=True)
@@ -180,12 +182,12 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
     # The entries are read last, so that an issue that is admitted meanwhile is not new.
     issues = [issue for repo in config.repos for issue in hub.open_issues(repo)]
     entries = State(runner=env.runner).load_entries()
-    known = {(e.repo, e.number) for e in entries}
-    replies = {
-        (i.repo, i.number): hub.last_reply(i.repo, i.number, i.author)
-        for i in issues
-        if "needs-info" in i.labels and (i.repo, i.number) in known
-    }
+    replies = {}
+    for i in undecided(issues, entries, env.now, config):
+        try:
+            replies[i.repo, i.number] = hub.last_reply(i)
+        except GhError:
+            print(f"Left out {i.repo} {i.number}: its comments could not be read.")
     found = due(issues, entries, replies, since, env.now, config)
     for repo, number, reason in found[:STARTS_PER_SCAN]:
         start_triage(env.runner, repo, number)
@@ -228,6 +230,12 @@ def _update(env: Env, change: Callable[[list[Entry]], list[Entry]]) -> None:
     raise CommandError("the state was changed by another run on every attempt to save it")
 
 
+def _init_state(args: argparse.Namespace, env: Env) -> None:
+    """create the empty record of runs, once"""
+    State(runner=env.runner).create()
+    print("Created an empty record.")
+
+
 def _admit(args: argparse.Namespace, env: Env) -> None:
     """decide whether a triage may start, and record it"""
     start, reason = _decide(args, env)
@@ -238,29 +246,42 @@ def _admit(args: argparse.Namespace, env: Env) -> None:
 def _decide(args: argparse.Namespace, env: Env) -> tuple[bool, str]:
     if not args.dry_run and not _switched_on():
         return False, "the pipeline is switched off"
+    by_rule = not args.dry_run and not args.manual
+    since = _triage_since() if by_rule else None
     config = load_config(CONFIG_FILE)
-    issue = GitHub(config, runner=env.runner).issue(args.repo, args.number)
-    reason = skip_reason(issue)
+    hub = GitHub(config, runner=env.runner)
+    reason = skip_reason(hub.issue(args.repo, args.number))
     if reason:
         return False, reason
     if args.dry_run:
         return True, "this is a dry run"
 
-    start = False
+    issue = hub.open_issue(args.repo, args.number)
+    reply = hub.last_reply(issue) if by_rule and "needs-info" in issue.labels else None
+    start, why = False, ""
 
     def change(entries: list[Entry]) -> list[Entry]:
-        nonlocal start
+        nonlocal start, why
+        own = entries_of(entries, args.repo, args.number)
+        # An earlier run may have done the work since this one was asked for.
+        if by_rule:
+            start, why = check(issue, own, reply, since, env.now)
+        else:
+            start, why = check_running(own, env.now)
+        if not start:
+            return entries
         start = may_start(entries, issue.author, env.now, config)
-        waiting = [e for e in entries if _is_of(e, args) and e.status == "waiting"]
+        waiting = [e for e in own if e.status == "waiting"]
         if start:
             started = Entry(args.repo, args.number, issue.author, env.now, "started")
             return [e for e in entries if e not in waiting] + [started]
+        why = "over the limit of the day, so it waits"
         if waiting:
             return entries
         return [*entries, Entry(args.repo, args.number, issue.author, env.now, "waiting")]
 
     _update(env, change)
-    return start, "within the limits" if start else "over the limit of the day, so it waits"
+    return start, "started by a person" if start and args.manual else why
 
 
 def _finish(args: argparse.Namespace, env: Env) -> None:
@@ -269,7 +290,7 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
 
     def change(entries: list[Entry]) -> list[Entry]:
         nonlocal giving_up
-        runs = sorted((e for e in entries if _is_of(e, args)), key=lambda e: e.at)
+        runs = sorted(entries_of(entries, args.repo, args.number), key=lambda e: e.at)
         started = [e for e in runs if e.status == "started"]
         if not started:
             raise CommandError("the issue has no started entry")
@@ -286,10 +307,6 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
 
     _update(env, change)
     _output(give_up=_true_or_false(giving_up))
-
-
-def _is_of(entry: Entry, args: argparse.Namespace) -> bool:
-    return (entry.repo, entry.number) == (args.repo, args.number)
 
 
 # --- Claude's input and answer ---

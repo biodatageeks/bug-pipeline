@@ -84,11 +84,21 @@ def issue_node(number, login, created, labels=(), transferred=None, kind="User")
     }
 
 
+def comment_page(*comments, kind="User"):
+    """A page of comments in GraphQL, from (login, time)."""
+    nodes = [
+        {"createdAt": at, "author": {"__typename": kind, "login": login} if login else None}
+        for login, at in comments
+    ]
+    return {"data": {"repository": {"issue": {"comments": {"nodes": nodes}}}}}
+
+
 class FakeServer(FakeGh):
     """A small GitHub with one issue, its comments and the `state` branch.
 
     `failures[method, part of the path]` holds answers that are given first,
-    one per call, before the request has any effect. With `moved_to`, a repo and
+    one per call, before the request has any effect; None lets one call through.
+    `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts.
     """
@@ -96,7 +106,7 @@ class FakeServer(FakeGh):
     LOGIN = "bug-pipeline[bot]"
 
     def __init__(
-        self, labels=(), entries=None, fix_prs=(), moved_to=None, poster=LOGIN, **issue
+        self, labels=(), entries=(), fix_prs=(), moved_to=None, poster=LOGIN, **issue
     ):
         super().__init__({})
         self.poster = poster
@@ -135,9 +145,16 @@ class FakeServer(FakeGh):
     def answer(self, method, path, payload):
         for (failing, part), answers in self.failures.items():
             if answers and failing == method and part in path:
-                return answers.pop(0)
-        if path == "graphql" and any("TRANSFERRED_EVENT" in a for a in self.calls[-1][2]):
+                failed = answers.pop(0)
+                if failed is not None:
+                    return failed
+        query = " ".join(self.calls[-1][2]) if path == "graphql" else ""
+        if "states: OPEN" in query:
             return self._open_issues()
+        if "TRANSFERRED_EVENT" in query:
+            return {"data": {"repository": {"issue": self._node()}}}
+        if "comments(" in query:
+            return self._comment_pages()
         if path == "graphql":
             nodes = [
                 {
@@ -163,9 +180,16 @@ class FakeServer(FakeGh):
         more = [issue_node(n, f"u{n}", self.issue["created_at"]) for n in self.more_issues]
         if self.issue["state"] != "open" or self.issue["number"] != 7:
             return pages(page(*more))
+        return pages(page(self._node()), page(*more))
+
+    def _node(self):
         login, created = self.issue["user"]["login"], self.issue["created_at"]
-        node = issue_node(7, login, created, self.labels, self.transferred_at)
-        return pages(page(node), page(*more))
+        return issue_node(7, login, created, self.labels, self.transferred_at)
+
+    def _comment_pages(self):
+        number = next(a for a in self.calls[-1][2] if a.startswith("number="))
+        mine = self.comments if number == "number=7" else []
+        return pages(*[comment_page((c["user"]["login"], c["created_at"])) for c in mine])
 
     def _state(self, method, path, payload):
         if method == "POST" and path.endswith("/actions/workflows/triage.yml/dispatches"):
@@ -177,9 +201,21 @@ class FakeServer(FakeGh):
             content = base64.b64encode(self.state.encode()).decode()
             return {"encoding": "base64", "content": content, "sha": f"v{self.version}"}
         if method == "GET" and path.endswith("/git/ref/heads/state"):
-            return {"ref": "refs/heads/state"}
+            return http_error(404, "Not Found") if self.state is None else {}
+        if method == "POST" and path.endswith("/git/trees"):
+            self.tree = payload["tree"]
+            return {"sha": "tree1", "tree": [{"sha": "v1"}]}
+        if method == "POST" and path.endswith("/git/commits"):
+            return {"sha": "commit1"}
+        if method == "POST" and path.endswith("/git/refs"):
+            if self.state is not None:
+                return http_error(422, "Reference already exists")
+            self.state = self.tree[0]["content"]
+            return {}
         assert method == "PUT" and path.endswith("/contents/triage.json")
-        if self.state is not None and payload.get("sha") != f"v{self.version}":
+        if "sha" not in payload:
+            return http_error(422, "sha wasn't supplied")
+        if payload["sha"] != f"v{self.version}":
             return http_error(409, "does not match")
         self.state = base64.b64decode(payload["content"]).decode()
         self.version += 1

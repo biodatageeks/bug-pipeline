@@ -5,7 +5,7 @@ import pytest
 from bugpipe.config import Config
 from bugpipe.github import OpenIssue
 from bugpipe.limits import Entry
-from bugpipe.scan import due
+from bugpipe.scan import check, due, undecided
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 SINCE = NOW - timedelta(days=10)
@@ -135,3 +135,36 @@ def test_the_found_issues_count_for_the_limit():
 def test_the_found_issues_count_for_the_total(count, left):
     today = [entry("done", number=n, reporter=f"r{n}", hours=1) for n in range(100, 100 + count)]
     assert len(find([issue(number=n, author=f"u{n}") for n in range(20)], today)) == left
+
+
+@pytest.mark.parametrize(
+    "entries, change, why",
+    [
+        ([], {"labels": ["pipeline:skip"]}, "pipeline:skip"),
+        ([], {"arrived": SINCE}, "TRIAGE_SINCE"),
+        ([entry("started", hours=1)], {}, "6 hours"),
+        ([entry("started", days=n) for n in (1, 2, 3)], {}, "3 triages"),
+        ([entry("done", days=1)], {}, "triaged already"),
+    ],
+)
+def test_the_reason_why_not(entries, change, why):
+    answer = check(issue(**change), entries, None, SINCE, NOW)
+    assert not answer.due and why in answer.reason
+
+
+def test_replies_are_needed_only_when_they_decide():
+    asked = issue(labels=["needs-info"])
+    skipped = issue(labels=["needs-info", "pipeline:skip"])
+    done = entry("done", days=1)
+
+    def needed(one, *entries):
+        return undecided([one], list(entries), NOW, CONFIG) == [one]
+
+    assert needed(asked, done)
+    assert not needed(asked)
+    assert not needed(issue(), done)
+    assert not needed(skipped, done)
+    assert not needed(asked, done, entry("waiting", hours=1))
+    assert not needed(asked, done, entry("started", hours=1))
+    assert not needed(asked, *[entry("started", days=n) for n in (1, 2, 3)])
+    assert not needed(asked, done, *[entry("done", number=n, hours=1) for n in (1, 2, 3)])

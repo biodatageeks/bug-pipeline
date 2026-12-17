@@ -56,21 +56,53 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 """
 
 
-# GraphQL, because one request also tells when an issue was transferred.
-# Unlike the REST API, this list has no pull requests.
-_OPEN_ISSUES = """
+# What scan and admit decide with comes from GraphQL only: it tells when an issue
+# was transferred, its list of issues has no pull requests, and REST has other
+# names for some bots ("Copilot" is "copilot-swe-agent" here).
+_ISSUE_FIELDS = """
+fragment fields on Issue {
+  number
+  createdAt
+  author { __typename login }
+  labels(first: 100) { nodes { name } }
+  timelineItems(last: 1, itemTypes: TRANSFERRED_EVENT) {
+    nodes { ... on TransferredEvent { createdAt } }
+  }
+}
+"""
+
+_OPEN_ISSUES = (
+    """
 query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     issues(first: 100, after: $endCursor, states: OPEN) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        createdAt
-        author { __typename login }
-        labels(first: 100) { nodes { name } }
-        timelineItems(last: 1, itemTypes: TRANSFERRED_EVENT) {
-          nodes { ... on TransferredEvent { createdAt } }
-        }
+      nodes { ...fields }
+    }
+  }
+}
+"""
+    + _ISSUE_FIELDS
+)
+
+_ONE_ISSUE = (
+    """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { ...fields }
+  }
+}
+"""
+    + _ISSUE_FIELDS
+)
+
+_COMMENT_TIMES = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      comments(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { createdAt author { __typename login } }
       }
     }
   }
@@ -105,7 +137,7 @@ class Issue:
 
 @dataclass(frozen=True)
 class OpenIssue:
-    """An issue in the list of open issues of a repository."""
+    """What decides whether an open issue needs a triage."""
 
     repo: str  # short name, such as "formats"
     number: int
@@ -167,17 +199,19 @@ def _login(user: dict[str, Any] | None) -> str:
     return user["login"] if user else "ghost"
 
 
+def _actor(node: dict[str, Any] | None) -> str:
+    """The name of an author in GraphQL. A person may have the same login as a bot."""
+    return _login(node) + ("[bot]" if node and node["__typename"] == "Bot" else "")
+
+
 def _open_issue(repo: str, node: dict[str, Any]) -> OpenIssue:
-    author = _login(node["author"])
-    if node["author"] and node["author"]["__typename"] == "Bot":
-        author += "[bot]"  # as in the REST API
     # A transferred issue keeps the time when it was created in the old repository.
     transfers = node["timelineItems"]["nodes"]
     arrived = transfers[0]["createdAt"] if transfers else node["createdAt"]
     return OpenIssue(
         repo=repo,
         number=node["number"],
-        author=author,
+        author=_actor(node["author"]),
         arrived=datetime.fromisoformat(arrived),
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
     )
@@ -217,44 +251,53 @@ class GitHub:
             is_moved=not same_repo or data["number"] != n,
         )
 
-    def open_issues(self, repo: str) -> list[OpenIssue]:
+    def _graphql(
+        self, query: str, repo: str, n: int | None = None, paginate: bool = True
+    ) -> Any:
         owner, name = self._full_name(repo).split("/")
-        args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={_OPEN_ISSUES}"]
-        args += ["-f", f"owner={owner}", "-f", f"name={name}"]
+        args = ["api", "graphql", *(["--paginate", "--slurp"] if paginate else [])]
+        args += ["-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        if n is not None:
+            args += ["-F", f"number={n:d}"]
+        return _run(self._runner, "graphql", args)
+
+    def open_issues(self, repo: str) -> list[OpenIssue]:
         return [
             _open_issue(repo, node)
-            for page in _run(self._runner, "graphql", args)
+            for page in self._graphql(_OPEN_ISSUES, repo)
             for node in page["data"]["repository"]["issues"]["nodes"]
         ]
 
-    def _comments(self, repo: str, n: int) -> list[dict[str, Any]]:
-        path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments?per_page=100"
-        args = ["api", "--method", "GET", path, "--paginate", "--slurp"]
-        return [c for page in _run(self._runner, path, args) for c in page]
+    def open_issue(self, repo: str, n: int) -> OpenIssue:
+        """One issue of that list. The caller knows that it is open and was not moved away."""
+        answer = self._graphql(_ONE_ISSUE, repo, n, paginate=False)
+        return _open_issue(repo, answer["data"]["repository"]["issue"])
 
-    def comments(self, repo: str, n: int) -> list[Comment]:
-        return [
-            Comment(c["id"], _login(c["user"]), c["body"] or "") for c in self._comments(repo, n)
-        ]
-
-    def last_reply(self, repo: str, n: int, login: str) -> datetime | None:
-        """When this account wrote its newest comment on the issue."""
+    def last_reply(self, issue: OpenIssue) -> datetime | None:
+        """When the reporter wrote the newest comment on the issue."""
         times = [
-            datetime.fromisoformat(c["created_at"])
-            for c in self._comments(repo, n)
-            if _login(c["user"]) == login
+            datetime.fromisoformat(c["createdAt"])
+            for page in self._graphql(_COMMENT_TIMES, issue.repo, issue.number)
+            for c in page["data"]["repository"]["issue"]["comments"]["nodes"]
+            if _actor(c["author"]) == issue.author
         ]
         return max(times, default=None)
+
+    def comments(self, repo: str, n: int) -> list[Comment]:
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments?per_page=100"
+        args = ["api", "--method", "GET", path, "--paginate", "--slurp"]
+        return [
+            Comment(c["id"], _login(c["user"]), c["body"] or "")
+            for page in _run(self._runner, path, args)
+            for c in page
+        ]
 
     def open_fix_prs(self, repo: str, n: int) -> list[int]:
         """Open pull requests by people, in the same repository, that would close the issue."""
         full = self._full_name(repo)
-        owner, name = full.split("/")
-        args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={_FIX_PRS}"]
-        args += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={n:d}"]
         return [
             pr["number"]
-            for page in _run(self._runner, "graphql", args)
+            for page in self._graphql(_FIX_PRS, repo, n)
             for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
             if pr  # null when the token may not see it
             and pr["state"] == "OPEN"

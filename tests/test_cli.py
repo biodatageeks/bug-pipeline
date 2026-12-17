@@ -26,6 +26,7 @@ def actions(tmp_path, monkeypatch):
         (tmp_path / name).touch()
         monkeypatch.setenv(name, str(tmp_path / name))
     monkeypatch.setenv("PIPELINE_ENABLED", "true")
+    monkeypatch.setenv("TRIAGE_SINCE", "2026-12-10T00:00:00Z")
 
 
 @pytest.fixture
@@ -217,6 +218,140 @@ def test_a_damaged_state_stops_admit(outputs):
     server = FakeServer(entries={})
     assert run(server, "admit", *ISSUE) == 1
     assert outputs() == {} and server.writes == []
+
+
+def test_a_missing_state_stops_admit(outputs, capsys):
+    server = FakeServer(entries=[entry("done", days=1)])
+    server.failures["GET", "/contents/triage.json"] = [http_error(404, "Not Found")]
+    assert run(server, "admit", *ISSUE) == 1
+    assert outputs() == {} and server.writes == []
+    assert "init-state" in capsys.readouterr().err
+
+
+FAILED_THREE_TIMES = [entry(days=n) for n in (1, 2, 3)]
+
+
+@pytest.mark.parametrize(
+    "server, why",
+    [
+        (lambda: FakeServer(entries=[entry("done", hours=1)]), "triaged already"),
+        (lambda: FakeServer(entries=[entry(hours=1)]), "6 hours"),
+        (lambda: FakeServer(entries=[entry(hours=1), entry("waiting")]), "6 hours"),
+        (lambda: FakeServer(entries=FAILED_THREE_TIMES), "3 triages"),
+        (lambda: FakeServer(created_at="2026-12-01T00:00:00Z"), "TRIAGE_SINCE"),
+    ],
+)
+def test_admit_refuses_an_issue_that_is_not_due(server, why, outputs, capsys):
+    server = server()
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "false"}
+    assert server.writes == []
+    assert why in capsys.readouterr().out
+
+
+def test_admit_lets_the_same_issues_through_as_scan(outputs):
+    asked = {"labels": ["needs-info"], "entries": [entry("done", days=1)]}
+    server = FakeServer(**asked)
+    run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "false"}
+    server.comment("alice", "here is the file")
+    run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "true"}
+    moved_here = FakeServer(created_at="2026-12-01T00:00:00Z")
+    moved_here.transferred_at = "2026-12-16T00:00:00Z"
+    run(moved_here, "admit", *ISSUE)
+    assert outputs() == {"start": "true"}
+
+
+def test_admit_decides_on_fresh_entries(outputs):
+    """Another run finishes the issue between the load and the save."""
+    server = FakeServer()
+
+    def answer(method, path, payload, normal=server.answer):
+        if method == "PUT" and server.version == 1:
+            server.state, server.version = json.dumps([entry("done")]), 2
+        return normal(method, path, payload)
+
+    server.answer = answer
+    assert run(server, "admit", *ISSUE) == 0
+    assert outputs() == {"start": "false"}
+    assert server.entries == [entry("done")]
+
+
+def test_admit_needs_the_start_time_unless_it_decides_nothing(monkeypatch, outputs, capsys):
+    monkeypatch.delenv("TRIAGE_SINCE")
+    server = FakeServer()
+    assert run(server, "admit", *ISSUE) == 1
+    assert server.calls == [] and outputs() == {}
+    assert "TRIAGE_SINCE" in capsys.readouterr().err
+    for flag in ("--dry-run", "--manual"):
+        assert run(FakeServer(), "admit", *ISSUE, flag) == 0
+        assert outputs() == {"start": "true"}
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        lambda: FakeServer(entries=[entry("done", hours=1)]),
+        lambda: FakeServer(entries=FAILED_THREE_TIMES),
+        lambda: FakeServer(created_at="2026-12-01T00:00:00Z"),
+    ],
+)
+def test_a_person_may_start_an_issue_that_is_not_due(server, outputs):
+    server = server()
+    before = server.entries
+    assert run(server, "admit", *ISSUE, "--manual") == 0
+    assert outputs() == {"start": "true"}
+    assert server.entries == [*before, entry()]
+
+
+@pytest.mark.parametrize(
+    "server, why",
+    [
+        (lambda: FakeServer(labels=["pipeline:skip"]), "pipeline:skip"),
+        (lambda: FakeServer(state="closed"), "closed"),
+        (lambda: FakeServer(entries=[entry(hours=5)]), "6 hours"),
+    ],
+)
+def test_a_person_may_not_start_everything(server, why, outputs, capsys):
+    server = server()
+    assert run(server, "admit", *ISSUE, "--manual") == 0
+    assert outputs() == {"start": "false"}
+    assert server.writes == []
+    assert why in capsys.readouterr().out
+
+
+def test_a_start_by_a_person_has_the_same_limits(monkeypatch, outputs):
+    full = [entry("done", number=n) for n in (1, 2, 3)]
+    server = FakeServer(entries=full)
+    assert run(server, "admit", *ISSUE, "--manual") == 0
+    assert outputs() == {"start": "false"}
+    assert server.entries == [*full, entry("waiting")]
+    monkeypatch.setenv("PIPELINE_ENABLED", "false")
+    run(FakeServer(), "admit", *ISSUE, "--manual")
+    assert outputs() == {"start": "false"}
+
+
+# --- init-state ---
+
+
+def test_init_state_works_once(capsys):
+    server = FakeServer(entries=None)
+    assert run(server, "init-state") == 0
+    assert server.entries == []
+    assert run(server, "admit", *ISSUE) == 0
+    before = server.entries
+    assert before
+    assert run(server, "init-state") == 1
+    assert "exists already" in capsys.readouterr().err
+    assert server.entries == before
+
+
+def test_init_state_does_not_believe_one_404():
+    server = FakeServer(entries=[entry("done")])
+    server.failures["GET", "/git/ref/heads/state"] = [http_error(404, "Not Found")]
+    assert run(server, "init-state") == 1
+    assert server.entries == [entry("done")]
 
 
 # --- fetch ---
@@ -663,6 +798,63 @@ def test_scan_fails_when_github_does(request_, monkeypatch):
     server.failures[request_] = [http_error(403, "Forbidden")]
     assert scan(server, monkeypatch) == 1
     assert server.started == []
+
+
+def test_a_missing_state_stops_scan(monkeypatch, capsys):
+    server = FakeServer(entries=[entry("done", days=1)])
+    server.failures["GET", "/contents/triage.json"] = [http_error(404, "Not Found")]
+    assert scan(server, monkeypatch) == 1
+    assert server.started == []
+    assert "init-state" in capsys.readouterr().err
+
+
+def test_a_start_that_fails_after_one_that_worked(monkeypatch, capsys):
+    server = FakeServer()
+    server.more_issues = [10, 11]
+    server.failures["POST", "/dispatches"] = [None, http_error(500, "Server Error")]
+    assert scan(server, monkeypatch) == 1
+    assert [s["inputs"]["number"] for s in server.started] == ["7"]
+    assert server.entries == []  # only admit records a run
+    printed = capsys.readouterr()
+    assert printed.out == "Started polars-bio 7: it is new.\n"
+    assert "HTTP 500" in printed.err
+
+
+def test_scan_goes_on_when_the_comments_of_an_issue_cannot_be_read(monkeypatch, capsys):
+    server = FakeServer(labels=["needs-info"], title=HOSTILE, entries=[entry("done", days=1)])
+    server.comment("alice", HOSTILE)
+    server.more_issues = [10]
+    # The three lists of issues are read first.
+    server.failures["POST", "graphql"] = [None, None, None, http_error(502, "Bad Gateway")]
+    assert scan(server, monkeypatch) == 0
+    assert capsys.readouterr().out == (
+        "Left out polars-bio 7: its comments could not be read.\n"
+        "Started polars-bio 10: it is new.\n"
+    )
+
+
+@pytest.mark.parametrize("calls", [1, 2, 3])
+def test_scan_stops_when_a_list_of_issues_cannot_be_read(calls, monkeypatch):
+    server = FakeServer()
+    server.failures["POST", "graphql"] = [None] * (calls - 1) + [http_error(502, "Bad Gateway")]
+    assert scan(server, monkeypatch) == 1
+    assert server.started == []
+
+
+def test_an_issue_started_twice_is_triaged_once(monkeypatch, outputs):
+    server = FakeServer()
+    scan(server, monkeypatch)
+    scan(server, monkeypatch)  # the first run has not recorded itself yet
+    assert len(server.started) == 2
+    run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "true"}
+    run(server, "finish", *ISSUE, "--result", "done")
+    outputs()
+    run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "false"}
+    assert server.statuses == ["done"]
+    scan(server, monkeypatch)
+    assert len(server.started) == 2
 
 
 def test_scan_and_admit_agree(monkeypatch, outputs):

@@ -39,9 +39,14 @@ def state(answers, **kw):
 
 
 @pytest.mark.parametrize("answer", [NO_FILE, NO_BRANCH])
-def test_nothing_saved_yet(answer):
-    s, _ = state({LOAD: answer})
-    assert s.load_entries() == []
+def test_a_missing_record_is_an_error_and_not_an_empty_one(answer):
+    # GitHub may also answer 404 for a moment when the file is there.
+    s, gh = state({LOAD: answer})
+    with pytest.raises(StateError, match="init-state"):
+        s.load_entries()
+    with pytest.raises(StateError, match="load"):
+        s.save_entries([], now=NOW)
+    assert gh.writes == []
 
 
 def test_round_trip():
@@ -148,55 +153,59 @@ def test_a_change_by_another_run_is_a_conflict():
         s.save_entries([STARTED], now=NOW)
 
 
-def test_first_save_on_an_existing_branch():
-    s, gh = state({LOAD: NO_FILE, REF: {"ref": "refs/heads/state"}, PUT: {"content": {"sha": "d"}}})
-    s.load_entries()
-    s.save_entries([STARTED], now=NOW)
-    assert [(m, p) for m, p, _ in gh.writes] == [PUT]
-    assert "sha" not in gh.writes[0][2]
-
-
-def test_first_save_after_another_run_created_the_file():
-    # Without a SHA, GitHub refuses to replace a file that exists.
-    refusal = http_error(422, 'Invalid request.\n\n"sha" wasn\'t supplied.')
-    s, _ = state({LOAD: NO_FILE, REF: {"ref": "refs/heads/state"}, PUT: refusal})
-    s.load_entries()
-    with pytest.raises(StateConflict):
-        s.save_entries([STARTED], now=NOW)
-
+# --- creating the record ---
 
 NEW_BRANCH = {
-    LOAD: NO_BRANCH,
     REF: NO_FILE,
     ("POST", f"{REPO}/git/trees"): {"sha": "tree1", "tree": [{"path": "triage.json", "sha": "blob1"}]},
     ("POST", f"{REPO}/git/commits"): {"sha": "commit1"},
     ("POST", f"{REPO}/git/refs"): {"ref": "refs/heads/state"},
 }
+BRANCH_EXISTS = {REF: {"ref": "refs/heads/state"}}
 
 
-def test_first_save_creates_a_branch_that_holds_only_the_file():
-    s, gh = state(NEW_BRANCH | {PUT: {"content": {"sha": "d"}}})
-    s.load_entries()
-    s.save_entries([STARTED], now=NOW)
+def test_create_makes_a_branch_that_holds_only_the_file():
+    s, gh = state(NEW_BRANCH)
+    s.create()
     (_, trees, tree), (_, commits, commit), (_, refs, ref) = gh.writes
     assert trees == f"{REPO}/git/trees" and set(tree) == {"tree"}
     [file] = tree["tree"]
     assert (file["path"], file["mode"], file["type"]) == ("triage.json", "100644", "blob")
-    assert json.loads(file["content"])[0]["number"] == 7
+    assert json.loads(file["content"]) == []
     assert commits == f"{REPO}/git/commits"
     assert (commit["tree"], commit["parents"]) == ("tree1", [])
     assert (refs, ref) == (f"{REPO}/git/refs", {"ref": "refs/heads/state", "sha": "commit1"})
 
-    s.save_entries([STARTED], now=NOW)
-    assert gh.writes[-1][2]["sha"] == "blob1"
+
+def test_create_on_a_branch_without_the_file():
+    s, gh = state(BRANCH_EXISTS | {PUT: {"content": {"sha": "d"}}})
+    s.create()
+    [(_, _, payload)] = gh.writes
+    assert saved(payload) == [] and "sha" not in payload
 
 
-def test_another_run_created_the_branch_first():
-    refusal = {("POST", f"{REPO}/git/refs"): http_error(422, "Reference already exists")}
-    s, _ = state(NEW_BRANCH | refusal)
-    s.load_entries()
-    with pytest.raises(StateConflict):
-        s.save_entries([STARTED], now=NOW)
+@pytest.mark.parametrize(
+    "answers",
+    [
+        # Without a SHA, GitHub refuses to replace a file that exists.
+        BRANCH_EXISTS | {PUT: http_error(422, 'Invalid request.\n\n"sha" wasn\'t supplied.')},
+        # The branch is there, although the read before said 404.
+        NEW_BRANCH | {("POST", f"{REPO}/git/refs"): http_error(422, "Reference already exists")},
+    ],
+)
+def test_create_never_replaces_a_record(answers):
+    s, _ = state(answers)
+    with pytest.raises(StateError, match="exists already"):
+        s.create()
+
+
+def test_other_errors_while_creating():
+    s, _ = state(NEW_BRANCH | {("POST", f"{REPO}/git/refs"): http_error(403, "Forbidden")})
+    with pytest.raises(GhError):
+        s.create()
+
+
+# --- what is saved ---
 
 
 def test_other_errors_while_saving_are_not_conflicts():
@@ -236,5 +245,6 @@ def test_three_old_failures_in_a_row_are_not_forgotten():
 
 
 def test_another_repo():
-    s, gh = state({("GET", "repos/me/test/contents/triage.json?ref=state"): NO_FILE}, repo="me/test")
+    path = "repos/me/test/contents/triage.json?ref=state"
+    s, _ = state({("GET", path): file_json("[]")}, repo="me/test")
     assert s.load_entries() == []

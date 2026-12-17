@@ -1,6 +1,7 @@
 """The record of triage runs: `triage.json` on the branch `state`.
 
-It is read and written through the GitHub API, so no checkout is needed.
+It is read and written through the GitHub API, so no checkout is needed. A
+missing record is an error: taken for an empty one, it would make every issue new.
 """
 
 import base64
@@ -32,44 +33,50 @@ class State:
     def __init__(self, repo: str = PIPELINE_REPO, runner: Runner = run_gh) -> None:
         self._base = f"repos/{repo}"
         self._runner = runner
-        self._loaded = False
-        self._sha: str | None = None  # version of the file; None when there is no file
+        self._sha: str | None = None  # version of the file that was loaded
 
     def _api(self, method: str, path: str, payload: Any = None) -> Any:
         return api(self._runner, method, f"{self._base}/{path}", payload)
 
     def load_entries(self) -> list[Entry]:
-        """The saved entries; none when the branch or the file does not exist yet."""
-        self._loaded = False
+        self._sha = None
         try:
             data = self._api("GET", f"contents/{FILE}?ref={BRANCH}")
         except GhError as e:
             if e.status != 404:
                 raise
-            entries, sha = [], None
-        else:
-            entries, sha = _parse(data), data["sha"]
-        self._loaded, self._sha = True, sha
+            raise StateError(
+                f"there is no {FILE} on the branch {BRANCH}; "
+                "if it was never created, run `bugpipe init-state`"
+            ) from e
+        entries, self._sha = _parse(data), data["sha"]
         return entries
+
+    def create(self) -> None:
+        """Create the record without entries. Never replaces one that exists."""
+        try:
+            # Both ways fail when the file is there after all.
+            if self._branch_exists():
+                self._put(_format([]))
+            else:
+                self._create_branch(_format([]))
+        except GhError as e:
+            if e.status in (409, 422):
+                raise StateError(f"{FILE} was not created, because it exists already") from e
+            raise
 
     def save_entries(self, entries: list[Entry], now: datetime | None = None) -> None:
         """Replace the version that was loaded, without entries that are too old to matter.
 
         Raises StateConflict when another run saved in the meantime.
         """
-        if not self._loaded:
+        if not self._sha:
             raise StateError("load the entries before saving them")
         text = _format(_without_old(entries, (now or datetime.now(UTC)) - KEEP))
-        # GitHub answers 409 when the SHA is outdated, and 422 when the file or
-        # the branch should not exist yet but does.
-        conflicts = (409,) if self._sha else (409, 422)
         try:
-            if self._sha or self._branch_exists():
-                self._sha = self._put(text)
-            else:
-                self._sha = self._create_branch(text)
+            self._sha = self._put(text, self._sha)
         except GhError as e:
-            if e.status in conflicts:
+            if e.status == 409:  # the SHA is outdated
                 raise StateConflict(f"{FILE} was changed by another run") from e
             raise
 
@@ -82,17 +89,18 @@ class State:
             return False
         return True
 
-    def _put(self, text: str) -> str:
+    def _put(self, text: str, replaces: str | None = None) -> str:
+        """Write the file. Without the SHA it replaces, GitHub refuses when there is one."""
         payload = {
             "message": "Update triage state",
             "content": base64.b64encode(text.encode()).decode(),
             "branch": BRANCH,
         }
-        if self._sha:
-            payload["sha"] = self._sha
+        if replaces:
+            payload["sha"] = replaces
         return self._api("PUT", f"contents/{FILE}", payload)["content"]["sha"]
 
-    def _create_branch(self, text: str) -> str:
+    def _create_branch(self, text: str) -> None:
         """Create the branch with the file as its only content and no history."""
         file = {"path": FILE, "mode": "100644", "type": "blob", "content": text}
         tree = self._api("POST", "git/trees", {"tree": [file]})
@@ -102,7 +110,6 @@ class State:
             {"message": "Start triage state", "tree": tree["sha"], "parents": []},
         )
         self._api("POST", "git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": commit["sha"]})
-        return tree["tree"][0]["sha"]
 
 
 def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
