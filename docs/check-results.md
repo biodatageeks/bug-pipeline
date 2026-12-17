@@ -161,8 +161,11 @@ Also done on 2026-12-17. All times are UTC.
 | Check | Result |
 | --- | --- |
 | 6. CI on a PR of the App | Passed: it starts without an approval |
-| 7. Claude builds in its sandbox | @@ |
+| 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. More of the home folder had to be closed. |
 | Codex with a token of the maintainer, approvals, new commits | Not done yet: they wait for the App `biodatageeks-codex-request` |
+
+The temporary workflows and scripts are gone from the files, but remain in the history:
+[workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/9a9d97c).
 
 ## 6. CI on a PR of the App
 
@@ -180,3 +183,57 @@ The workflow `Claude Code Review` of functions started too, and
 
 **For the later plans.** Every PR of the App in functions will show this red check. Look only at the checks that are
 needed, not at all of them, or leave the App out in that workflow. Not tested: polars-bio and formats.
+
+## 7. Claude builds in its sandbox
+
+**Question.** Can Claude build and test the source repositories in its sandbox, within 60 minutes and with at least
+2 GB of disk left?
+
+**Result.** Yes, on `ubuntu-24.04` with 4 cores, one after the other in [one job](https://github.com/biodatageeks/bug-pipeline/actions/runs/50098153700). Nothing was cached.
+
+| Command | Time | Lowest free disk | `target` |
+| --- | --- | --- | --- |
+| `cargo test --locked -p datafusion-bio-function-pileup` in functions | 295 s, 97 tests passed | 95.5 GB | 8.4 GB |
+| `cargo check --locked` in polars-bio | 260 s | 92.5 GB | 2.2 GB |
+
+The job had removed .NET, Android, GHC and CodeQL from the runner before. That took between 38 seconds and 2 minutes.
+
+**Refused hosts.** None during the builds: Claude Code lists refusals after a command, and there was no such list.
+A script that tried some hosts was refused `codeload.github.com`, `objects.githubusercontent.com`,
+`static.rust-lang.org` and `example.com`. So Rust itself and files in Git LFS must be there before Claude starts.
+
+**What a command could write.** With the settings of check 5 and only the folder `bug-pipeline` closed, much of the home
+folder was open. [Seen from outside](https://github.com/biodatageeks/bug-pipeline/actions/runs/50105497104), files written in `~`, `~/.cargo`, `~/.local`, `~/.config` and
+`~/work` were really there. A command could write in `~/.rustup` too. It could replace the compiler, or add a Python
+package that a later step loads outside the sandbox. Why the home folder is open was not looked into.
+
+`config/fix-settings.json` closes what is loaded from there. [Last run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50106690378), with the tests of functions
+passing again in 249 seconds:
+
+| Place | Can be written |
+| --- | --- |
+| `source/`, the rest of the workspace, `/tmp` | yes |
+| `~`, `~/work` and `~/.cargo`, for new files | yes |
+| `bug-pipeline/`, `~/.rustup`, `~/.local`, `~/.config`, `~/.claude`, `~/.profile`, `~/.bashrc`, `~/work/_actions` | no |
+| `bin`, `env`, `config` and `config.toml` in `~/.cargo` | no |
+| `$RUNNER_TEMP` | Only seemingly: the command sees an empty folder of its own. A file there [was unchanged](https://github.com/biodatageeks/bug-pipeline/actions/runs/50102169153) afterwards. |
+
+Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and could not read `/proc/version` or
+`~/.claude/settings.json`.
+
+**For the later plans.**
+
+- The job must run `touch ~/.cargo/config ~/.cargo/config.toml` before Claude starts. Without these files the `deny`
+  rules stop cargo: `could not load Cargo configuration`.
+- It must install the Rust version of each repository (`rustup toolchain install` in its folder) and
+  `protobuf-compiler` before.
+- After Claude, no step of the job may run cargo, or a program or script from the workspace, `~` or `/tmp`. The
+  downloaded crates in `~/.cargo/registry` can be changed as well. Take the patch, and test it in another job.
+- A clean git folder in `$RUNNER_TEMP` is safe from Claude's commands, as Plan 2 needs.
+- The `env` block of the settings sets the time limits: a command of 640 seconds ran to its end without a `timeout`.
+  But `CARGO_HOME` set there did not reach the commands.
+- The action refuses a `push` event. A temporary workflow on a branch can be registered with one push, and then be
+  started with `workflow_dispatch` on that branch.
+
+**Limits of this check.** `cargo check` in polars-bio ran before the last folders were closed, and was not repeated. The
+other crates of functions, formats, and the Python build and tests of polars-bio were not tried.
