@@ -1,0 +1,26 @@
+name: check-cache-mode (temporary)
+# Temporary, for docs/check-results.md. Can a job with `cache-mode: read` restore, but not save?
+on:
+  push:
+    branches: [checks-2]
+    paths: [.github/workflows/check-cache-mode.yml]
+permissions: {}
+jobs:
+  read-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    cache-mode: read
+    permissions: {}
+    steps:
+      - run: mkdir -p small && date > small/file
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: small
+          key: check-cache-mode-${{ github.run_id }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            source/polars-bio/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: check-python-50119468631
