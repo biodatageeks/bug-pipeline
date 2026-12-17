@@ -273,6 +273,15 @@ def test_one_login():
         assert re.search(rf'bugpipe {command} [^\n]*(\\\n[^\n]*)*--login "\$BOT_LOGIN"', text)
 
 
+def test_publish_learns_which_reply_was_read():
+    (fetch,) = [s for s in triage()["read"]["steps"] if "bugpipe fetch" in s.get("run", "")]
+    assert fetch["id"] == "issue"
+    assert triage()["read"]["outputs"]["last_reply"] == "${{ steps.issue.outputs.last_reply }}"
+    (publish,) = [s for s in triage()["publish"]["steps"] if s.get("id") == "publish"]
+    assert publish["env"]["LAST_REPLY"] == "${{ needs.read.outputs.last_reply }}"
+    assert '${LAST_REPLY:+--last-reply "$LAST_REPLY"}' in publish["run"]
+
+
 @pytest.mark.parametrize(
     "job_name, turns, schema", [("read", 40, "read.json"), ("judge", 80, "judge.json")]
 )

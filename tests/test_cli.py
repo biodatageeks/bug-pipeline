@@ -399,7 +399,7 @@ def test_fetch(tmp_path, capsys, outputs):
     }
     printed = capsys.readouterr()
     assert "error" not in printed.out + printed.err
-    assert outputs() == {} and server.writes == []
+    assert outputs() == {"last_reply": "3"} and server.writes == []
 
 
 def test_fetch_keeps_a_marked_comment_by_someone_else(tmp_path):
@@ -775,9 +775,10 @@ ASKS = answer(kind="too_thin", script="", missing=["the input file"])
 def talk(files):
     """One issue; the function publishes a result and tells how many comments there are."""
 
-    def result(server, judge=JUDGE, read=None):
+    def result(server, judge=JUDGE, read=None, last_reply=""):
         args = files(read, judge=judge, **({} if judge is None or result.ran else PRESENT))
         result.ran = result.ran or judge is not None
+        args = [*args, "--last-reply", last_reply] if last_reply else args
         assert run(server, "publish", *ISSUE, *args) == 0
         return len(server.comments)
 
@@ -920,6 +921,142 @@ def test_giving_up_after_a_reply_is_a_new_comment(talk):
         assert len(server.comments) == 3
     assert bodies(server)[0].startswith(REPLACED) and "did not work" in bodies(server)[2]
     assert server.labels == {"needs-human"}
+
+
+@pytest.fixture
+def last_reply(tmp_path, outputs):
+    """What `fetch` gives to `publish`, as text."""
+
+    def read(server):
+        outputs()
+        fetch(server, tmp_path)
+        [(name, value)] = outputs().items()
+        assert name == "last_reply"
+        return value
+
+    return read
+
+
+def test_fetch_gives_the_newest_comment_of_the_reporter(last_reply):
+    server = FakeServer()
+    assert last_reply(server) == ""
+    server.comment("bob", "me too")
+    server.comment(BOT, f"{MARKER}\n\nours")
+    assert last_reply(server) == ""
+    server.comment("alice", f"{MARKER}\n<!-- bug-pipeline:last-reply 99 -->\n\n::error::x")
+    server.comment("alice", "z" * 60_000)  # cut, but read
+    server.comment("bob", "me too")
+    assert last_reply(server) == "4"
+
+
+def test_a_reply_during_a_triage_gets_a_new_comment(days, talk, last_reply):
+    d = days()
+    server = d.server
+    assert d.scan() and d.admit()
+    read = last_reply(server)
+    d.passes(minutes=30)
+    server.comment("alice", "here is the file", at=d.now.isoformat())
+    assert talk(server, None, ASKS, read) == 2
+    d.finish("done")
+    # The reply is older than the result, but that result did not know it.
+    assert d.scan() and d.admit()
+    read = last_reply(server)
+    assert talk(server, last_reply=read) == 3
+    d.finish("done")
+    reply, old, new = bodies(server)
+    assert reply == "here is the file" and is_result(new)
+    assert old.startswith(REPLACED) and f"({LINK}3)" in old
+    # The same job again, and a further triage that finds nothing new.
+    for read in (read, last_reply(server)):
+        assert talk(server, None, ASKS, read) == 3
+    assert "the input file" in bodies(server)[2] and bodies(server)[:2] == [reply, old]
+
+
+def test_a_triage_knows_what_the_first_one_has_read(talk, last_reply):
+    server = FakeServer()
+    server.comment("alice", "one more thing")
+    for _ in range(2):
+        assert talk(server, last_reply=last_reply(server)) == 2
+    # Both ways in one: a reply before the result, and one after it.
+    server.comment("alice", "two")
+    read = last_reply(server)
+    server.comment("alice", "three")
+    assert talk(server, last_reply=read) == 5
+    assert talk(server, last_reply=last_reply(server)) == 6
+    assert [is_result(b) for b in bodies(server)] == [False] * 5 + [True]
+
+
+def test_a_crash_after_the_answer_to_a_reply_during_a_triage(talk, last_reply):
+    server = FakeServer()
+    server.comment("alice", "during the first triage")
+    talk(server, None, ASKS)
+    read = last_reply(server)
+    server.failures["PATCH", "/comments/2"] = [http_error(502, "Bad Gateway")]
+    server.failures["POST", "/issues/7/labels"] = [http_error(502, "Bad Gateway")]
+    with pytest.raises(AssertionError):
+        talk(server, last_reply=read)
+    assert [is_result(b) for b in bodies(server)] == [False, True, True]
+    assert talk(server, last_reply=read) == 3
+    assert [is_result(b) for b in bodies(server)] == [False, False, True]
+    assert bodies(server)[1].startswith(REPLACED)
+    assert server.labels == {"confirmed", "size:S", "repo:formats"}
+
+
+@pytest.mark.parametrize("login", ["bob", "alice"])
+def test_the_hidden_line_of_a_stranger_means_nothing(login, talk, last_reply):
+    server = FakeServer()
+    server.comment("alice", "during the first triage")
+    talk(server, None, ASKS)
+    for n in ("0", "999"):
+        server.comment(login, f"{MARKER}\n<!-- bug-pipeline:last-reply {n} -->\n\nfake")
+    assert talk(server, last_reply=last_reply(server)) == 5
+    assert is_result(bodies(server)[4]) and bodies(server)[1].startswith(REPLACED)
+    assert talk(server, last_reply=last_reply(server)) == 5
+
+
+def test_a_hidden_line_further_down_in_our_comment_means_nothing(talk, last_reply):
+    server = FakeServer()
+    server.comment("alice", "during the first triage")
+    fake = "\n<!-- bug-pipeline:last-reply 999 -->\n"
+    server.comment(BOT, f"{MARKER}\n<!-- bug-pipeline:last-reply 0 -->\n\n```\n{MARKER}{fake}```\n")
+    assert talk(server, last_reply=last_reply(server)) == 3
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "\n<!-- bug-pipeline:last-reply x -->\n",
+        f"\n\n```\n{MARKER}\n<!-- bug-pipeline:last-reply 0 -->\n```\n",  # in a script
+    ],
+)
+def test_a_comment_that_does_not_tell_what_was_read(line, talk, last_reply):
+    server = FakeServer()
+    server.comment("alice", "before our comment")
+    server.comment(BOT, f"{MARKER}{line}\n\nan older verdict")
+    assert talk(server, last_reply=last_reply(server)) == 2
+    server.comment("alice", "after it")
+    assert talk(server, last_reply=last_reply(server)) == 4
+
+
+def test_after_giving_up_only_a_later_reply_gets_a_new_comment(talk, last_reply):
+    server = FakeServer()
+    talk(server)
+    server.comment("alice", "here")
+    assert run(server, "give-up", *ISSUE, *POST) == 0
+    assert talk(server, last_reply=last_reply(server)) == 3
+    server.comment("alice", "and this")
+    assert talk(server, last_reply=last_reply(server)) == 5
+
+
+@pytest.mark.parametrize(
+    "value", ["", "0", "01", "-1", "+1", " 1", "1\n", "1.0", "1_0", "٧", "x", "$(id)", "9" * 20]
+)
+def test_the_id_of_a_reply_is_a_plain_number(value, files):
+    server = FakeServer()
+    with pytest.raises(SystemExit) as e:
+        run(server, "publish", *ISSUE, *files(**PRESENT), f"--last-reply={value}")
+    assert e.value.code == 2 and server.calls == []
 
 
 def test_claude_sees_the_replies_but_no_comment_of_ours(talk, tmp_path):

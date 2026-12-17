@@ -284,7 +284,8 @@ def test_worst_case_stays_under_the_limit(ch):
     v = verdict(outcome="not_reproduced", cause=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
     runs = [Run(t, "present", nasty) for t in ("release", "master", "upstream")]
     for script in (nasty, "`" * 8_000, "``a" * 6_000):
-        body = render(v, runs, ReadResult("bug", script, 50, (), None), URL, PB)
+        read = ReadResult("bug", script, 50, (), None)
+        body = render(v, runs, read, URL, PB, last_reply=10**18)
         assert len(body) < 20_000
 
 

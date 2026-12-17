@@ -139,6 +139,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--runs", type=Path, required=True)
         p.add_argument("--run-url", required=True)
         p.add_argument("--login", required=True)
+    p.add_argument("--last-reply", type=_comment_id, default=0, help="what `fetch` gave, if any")
     p.add_argument("--dry-run", action="store_true")
 
     p = add("finish", _finish)
@@ -156,6 +157,12 @@ def _parser() -> argparse.ArgumentParser:
 def _issue_number(text: str) -> int:
     if not re.fullmatch(r"[0-9]{1,10}", text):
         raise argparse.ArgumentTypeError("not an issue number")
+    return int(text)
+
+
+def _comment_id(text: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
+        raise argparse.ArgumentTypeError("not the id of a comment")
     return int(text)
 
 
@@ -371,11 +378,13 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
 
 
 def _fetch(args: argparse.Namespace, env: Env) -> None:
-    """write the issue and its comments to a JSON file"""
+    """write the issue and its comments to a JSON file, and give the id of the last reply"""
     hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     issue = hub.issue(args.repo, args.number)
     comments = [c for c in hub.comments(args.repo, args.number) if not hub.is_own(c, MARKER)]
     args.out.write_text(_report(args.repo, issue, comments), encoding="utf-8")
+    replies = [c.id for c in comments if c.author == issue.author]
+    _output(last_reply=f"{max(replies):d}" if replies else "")
 
 
 def _report(repo: str, issue: Issue, comments: list[Comment]) -> str:
@@ -498,12 +507,23 @@ def _result(args: argparse.Namespace) -> Result:
     return Result(verdict, [], read, None)
 
 
-def _comment(args: argparse.Namespace, env: Env, r: Result, dry_run: bool) -> str | None:
+def _comment(
+    args: argparse.Namespace, env: Env, r: Result, dry_run: bool, last_reply: int = 0
+) -> str | None:
     if r.verdict.outcome == "script_invalid":
         raise CommandError("the script did not test the report, so it needs a new script")
     hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     return publish(
-        hub, args.repo, args.number, r.verdict, r.runs, r.read, args.run_url, dry_run, r.versions
+        hub,
+        args.repo,
+        args.number,
+        r.verdict,
+        r.runs,
+        r.read,
+        args.run_url,
+        dry_run,
+        r.versions,
+        last_reply,
     )
 
 
@@ -527,7 +547,7 @@ def _publish(args: argparse.Namespace, env: Env) -> None:
     """write the verdict to the issue"""
     result = _result(args)
     verdict = result.verdict
-    text = _comment(args, env, result, args.dry_run)
+    text = _comment(args, env, result, args.dry_run, args.last_reply)
     if args.dry_run:
         repos = ", ".join(verdict.repos) or "none"
         found = f"Outcome: {verdict.outcome}. Size: {verdict.size or 'none'}. Repos: {repos}."

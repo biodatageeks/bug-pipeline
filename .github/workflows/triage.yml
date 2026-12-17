@@ -93,6 +93,7 @@ jobs:
       run: ${{ steps.check.outputs.run }}
       repeat: ${{ steps.check.outputs.repeat }}
       crate: ${{ steps.check.outputs.crate }}
+      last_reply: ${{ steps.issue.outputs.last_reply }} # the id of a comment, empty if there is none
       # `true` if Claude's limit, its login or an outage is the reason. GitHub keeps the outputs of a job that failed.
       waiting: ${{ steps.answer.outputs.waiting }}
     steps:
@@ -109,7 +110,8 @@ jobs:
       - name: Install bugpipe
         run: uv sync --locked --no-dev --project bug-pipeline
       # Into the temp folder, which Claude may not read: the issue is only in the prompt.
-      - name: Get the issue
+      - id: issue
+        name: Get the issue
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -391,11 +393,12 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           JUDGE: ${{ needs.read.outputs.run == 'true' && 'answers/judge/judge.json' || '' }}
+          LAST_REPLY: ${{ needs.read.outputs.last_reply }}
         run: |
           uv run --no-sync --project bug-pipeline bugpipe publish \
             --repo "$REPO" --number "$NUMBER" --read answers/read/read.json \
             ${JUDGE:+--judge "$JUDGE" --versions answers/versions/versions.json} \
-            --runs answers/runs \
+            --runs answers/runs ${LAST_REPLY:+--last-reply "$LAST_REPLY"} \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --login "$BOT_LOGIN" ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}
 

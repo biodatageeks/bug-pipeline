@@ -18,6 +18,9 @@ from bugpipe.versions import REPOS, Versions, short
 MARKER = "<!-- bug-pipeline:triage -->"
 # The start of a comment that was shortened, because a newer one holds the result.
 REPLACED = f"{MARKER}\n<!-- bug-pipeline:replaced -->"
+# The second line of a result: the id of the reporter's newest comment that the triage
+# has read, or 0. Only there, because further down is text of strangers.
+_LAST_REPLY = re.compile(rf"{re.escape(MARKER)}\n<!-- bug-pipeline:last-reply ([0-9]{{1,19}}) -->\n")
 
 ZWSP = "\u200b"
 DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
@@ -307,11 +310,16 @@ def render(
     issue_repo: IssueRepo,
     fix_prs: Sequence[int] = (),
     versions: Versions | None = None,
+    last_reply: int = 0,
 ) -> str:
-    """The comment text. `fix_prs` are open pull requests in the repo of the issue."""
+    """The comment text. `fix_prs` are open pull requests in the repo of the issue.
+
+    `last_reply` is the id of the reporter's newest comment that was read, or 0.
+    """
     if issue_repo not in ISSUE_REPOS:
         raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
-    sections = [MARKER, _opening(v, issue_repo, bool(fix_prs), versions)]
+    start = f"{MARKER}\n<!-- bug-pipeline:last-reply {last_reply:d} -->"
+    sections = [start, _opening(v, issue_repo, bool(fix_prs), versions)]
     if fix_prs:
         sections.append(_open_fixes(fix_prs))
     if runs:
@@ -331,6 +339,12 @@ def render(
     sections.append(f"Details: [run log]({run_url})")
     sections.append(DISCLAIMER)
     return "\n\n".join(sections) + "\n"
+
+
+def last_reply_of(body: str) -> int | None:
+    """The `last_reply` in a comment of ours, or None if the comment does not tell."""
+    found = _LAST_REPLY.match(body)
+    return int(found[1]) if found else None
 
 
 def replaced(url: str) -> str:
