@@ -1,0 +1,333 @@
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from bugpipe.config import load_config
+from bugpipe.github import Comment, GhError, GitHub, Issue, run_gh
+from fake_gh import FakeGh, failure, http_error, pages
+
+CONFIG = load_config(Path("config/pipeline.toml"))
+FORMATS = "repos/biodatageeks/datafusion-bio-formats"
+ISSUE = f"{FORMATS}/issues/299"
+COMMENTS = f"{ISSUE}/comments?per_page=100"
+BOT = "bug-pipeline[bot]"
+MARKER = "<!-- bug-pipeline:triage -->"
+BODY = f"{MARKER}\n\nthe verdict"
+
+
+def github(answers, login=BOT):
+    gh = FakeGh(answers)
+    return GitHub(CONFIG, login, runner=gh), gh
+
+
+def issue_json(**change):
+    data = {
+        "number": 299,
+        "state": "open",
+        "user": {"login": "alice", "type": "User"},
+        "body": "it crashes",
+        "labels": [{"id": 1, "name": "bug"}, {"id": 2, "name": "needs-info"}],
+    }
+    return data | change
+
+
+def comment_json(id, login, body):
+    return {"id": id, "user": {"login": login}, "body": body}
+
+
+# --- reading an issue ---
+
+
+def test_issue():
+    hub, gh = github({("GET", ISSUE): issue_json()})
+    assert hub.issue("formats", 299) == Issue(
+        number=299,
+        author="alice",
+        body="it crashes",
+        labels=frozenset({"bug", "needs-info"}),
+        is_open=True,
+        is_pull_request=False,
+    )
+    assert gh.writes == []
+
+
+def test_issue_without_a_body():
+    hub, _ = github({("GET", ISSUE): issue_json(body=None)})
+    assert hub.issue("formats", 299).body == ""
+
+
+def test_issue_of_a_deleted_account():
+    hub, _ = github({("GET", ISSUE): issue_json(user=None)})
+    assert hub.issue("formats", 299).author == "ghost"
+
+
+def test_closed_pull_request():
+    data = issue_json(state="closed", pull_request={"url": "x"})
+    hub, _ = github({("GET", ISSUE): data})
+    issue = hub.issue("formats", 299)
+    assert not issue.is_open and issue.is_pull_request
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda hub, repo: hub.issue(repo, 1),
+        lambda hub, repo: hub.comments(repo, 1),
+        lambda hub, repo: hub.open_fix_prs(repo, 1),
+        lambda hub, repo: hub.set_labels(repo, 1, {"confirmed"}, set()),
+        lambda hub, repo: hub.upsert_comment(repo, 1, MARKER, BODY),
+    ],
+)
+@pytest.mark.parametrize("repo", ["nope", "biodatageeks/polars-bio", ""])
+def test_unknown_repo(call, repo):
+    hub, gh = github({})
+    with pytest.raises(ValueError, match="unknown repo"):
+        call(hub, repo)
+    assert gh.calls == []
+
+
+# --- comments ---
+
+
+def test_comments_of_every_page():
+    hub, _ = github(
+        {
+            ("GET", COMMENTS): pages(
+                [comment_json(1, "alice", "one"), comment_json(2, "bob", None)],
+                [{"id": 3, "user": None, "body": "three"}],
+            )
+        }
+    )
+    assert hub.comments("formats", 299) == [
+        Comment(1, "alice", "one"),
+        Comment(2, "bob", ""),
+        Comment(3, "ghost", "three"),
+    ]
+
+
+def upsert(*comments, login=BOT):
+    answers = {
+        ("GET", COMMENTS): pages(list(comments[:1]), list(comments[1:])),
+        ("POST", f"{ISSUE}/comments"): {"id": 100},
+    }
+    for c in comments:
+        answers["PATCH", f"{FORMATS}/issues/comments/{c['id']}"] = c
+    hub, gh = github(answers, login)
+    hub.upsert_comment("formats", 299, MARKER, BODY)
+    return gh
+
+
+def test_first_comment_is_created():
+    gh = upsert(comment_json(1, "alice", "me too"))
+    assert gh.writes == [("POST", f"{ISSUE}/comments", {"body": BODY})]
+
+
+def test_second_comment_replaces_the_first():
+    gh = upsert(comment_json(1, "alice", "hi"), comment_json(2, BOT, f"{MARKER}\nold"))
+    assert gh.writes == [("PATCH", f"{FORMATS}/issues/comments/2", {"body": BODY})]
+
+
+def test_newest_of_several_is_updated():
+    gh = upsert(
+        comment_json(5, BOT, f"{MARKER}\nolder"),
+        comment_json(9, BOT, f"{MARKER}\nnewest"),
+        comment_json(7, BOT, f"{MARKER}\nmiddle"),
+    )
+    assert [path for _, path, _ in gh.writes] == [f"{FORMATS}/issues/comments/9"]
+
+
+@pytest.mark.parametrize(
+    "login,body",
+    [
+        ("mallory", f"{MARKER}\nfake"),
+        ("bug-pipeline", f"{MARKER}\nfake"),
+        (BOT, f"> {MARKER}\nquoted"),
+        (BOT, "another comment"),
+    ],
+)
+def test_other_comments_are_left_alone(login, body):
+    gh = upsert(comment_json(1, login, body))
+    assert gh.writes == [("POST", f"{ISSUE}/comments", {"body": BODY})]
+
+
+def test_comment_text_is_never_on_the_command_line():
+    gh = upsert(comment_json(2, BOT, f"{MARKER}\nold"))
+    assert not any("the verdict" in a for _, _, args, _ in gh.calls for a in args)
+
+
+def test_posting_needs_the_login():
+    hub, gh = github({}, login=None)
+    with pytest.raises(ValueError, match="login"):
+        hub.upsert_comment("formats", 299, MARKER, BODY)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("marker,body", [(MARKER, "no marker"), ("", "text")])
+def test_a_comment_that_could_not_be_found_again_is_refused(marker, body):
+    hub, gh = github({})
+    with pytest.raises(ValueError, match="marker"):
+        hub.upsert_comment("formats", 299, marker, body)
+    assert gh.calls == []
+
+
+# --- pull requests that fix the issue ---
+
+
+def pr(number, state="OPEN", kind="User", repo="biodatageeks/datafusion-bio-formats"):
+    author = {"__typename": kind, "login": "someone"} if kind else None
+    return {
+        "number": number,
+        "state": state,
+        "author": author,
+        "repository": {"nameWithOwner": repo},
+    }
+
+
+def linked(*nodes):
+    refs = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": list(nodes)}
+    return {"data": {"repository": {"issue": {"closedByPullRequestsReferences": refs}}}}
+
+
+def test_open_fix_prs():
+    hub, gh = github(
+        {
+            ("POST", "graphql"): pages(
+                linked(
+                    pr(301),
+                    pr(302, state="MERGED"),
+                    pr(303, state="CLOSED"),
+                    pr(304, kind="Bot"),
+                    pr(305, kind=None),
+                ),
+                linked(pr(306, repo="biodatageeks/polars-bio"), None, pr(307)),
+            )
+        }
+    )
+    assert hub.open_fix_prs("formats", 299) == [301, 307]
+    args = gh.calls[0][2]
+    assert "owner=biodatageeks" in args and "name=datafusion-bio-formats" in args
+    assert args[args.index("number=299") - 1] == "-F"
+
+
+def test_no_fix_prs():
+    hub, _ = github({("POST", "graphql"): pages(linked())})
+    assert hub.open_fix_prs("formats", 299) == []
+
+
+def test_fix_prs_of_something_that_is_not_an_issue():
+    hub, _ = github(
+        {("POST", "graphql"): failure(1, "gh: Could not resolve to an Issue\n")}
+    )
+    with pytest.raises(GhError, match="graphql"):
+        hub.open_fix_prs("formats", 299)
+
+
+# --- labels ---
+
+
+def test_set_labels():
+    hub, gh = github(
+        {
+            ("POST", f"{ISSUE}/labels"): [],
+            ("DELETE", f"{ISSUE}/labels/needs-info"): [],
+            ("DELETE", f"{ISSUE}/labels/size%3AS"): [],
+        }
+    )
+    hub.set_labels("formats", 299, {"size:M", "confirmed"}, {"size:S", "needs-info"})
+    assert gh.writes == [
+        ("POST", f"{ISSUE}/labels", {"labels": ["confirmed", "size:M"]}),
+        ("DELETE", f"{ISSUE}/labels/needs-info", None),
+        ("DELETE", f"{ISSUE}/labels/size%3AS", None),
+    ]
+
+
+def test_no_label_changes():
+    hub, gh = github({})
+    hub.set_labels("formats", 299, set(), set())
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("label", ["pipeline:skip", "bug", "size:XS", "Confirmed", ""])
+@pytest.mark.parametrize("side", ["add", "remove"])
+def test_other_labels_are_refused(label, side):
+    hub, gh = github({})
+    change = {"add": {"confirmed"}, "remove": {"needs-info"}}
+    change[side] = change[side] | {label}
+    with pytest.raises(ValueError, match="label"):
+        hub.set_labels("formats", 299, **change)
+    assert gh.calls == []
+
+
+def test_a_label_cannot_be_added_and_removed():
+    hub, gh = github({})
+    with pytest.raises(ValueError, match="label"):
+        hub.set_labels("formats", 299, {"confirmed"}, {"confirmed"})
+    assert gh.calls == []
+
+
+def test_removing_a_missing_label_is_fine():
+    hub, _ = github(
+        {
+            ("DELETE", f"{ISSUE}/labels/confirmed"): http_error(404, "Label does not exist"),
+            ("GET", ISSUE): issue_json(),
+        }
+    )
+    hub.set_labels("formats", 299, set(), {"confirmed"})
+
+
+def test_a_404_for_a_label_that_is_there_is_an_error():
+    hub, _ = github(
+        {
+            ("DELETE", f"{ISSUE}/labels/needs-info"): http_error(404, "Not Found"),
+            ("GET", ISSUE): issue_json(),
+        }
+    )
+    with pytest.raises(GhError):
+        hub.set_labels("formats", 299, set(), {"needs-info"})
+
+
+def test_other_errors_while_removing_are_raised():
+    hub, _ = github(
+        {("DELETE", f"{ISSUE}/labels/confirmed"): http_error(403, "Forbidden")}
+    )
+    with pytest.raises(GhError):
+        hub.set_labels("formats", 299, set(), {"confirmed"})
+
+
+# --- errors and the real runner ---
+
+
+def test_errors_name_the_path_and_exit_code_only():
+    secret = "ghs_secret"
+    answers = {
+        ("GET", COMMENTS): pages([]),
+        ("POST", f"{ISSUE}/comments"): failure(4, f"gh: {secret} the verdict (HTTP 401)"),
+    }
+    hub, _ = github(answers)
+    with pytest.raises(GhError) as e:
+        hub.upsert_comment("formats", 299, MARKER, BODY)
+    assert str(e.value) == f"gh api failed with exit code 4 (HTTP 401): {ISSUE}/comments"
+    assert e.value.status == 401
+    assert secret not in repr(e.value) and "the verdict" not in repr(e.value)
+
+
+def test_an_answer_that_is_not_json_is_a_gh_error():
+    hub, _ = github({("GET", ISSUE): failure(0, "", stdout="<html>")})
+    with pytest.raises(GhError, match="299"):
+        hub.issue("formats", 299)
+
+
+def test_run_gh_uses_a_list_and_stdin(monkeypatch):
+    seen = {}
+
+    def run(args, **kw):
+        seen.update(kw, args=args)
+        return subprocess.CompletedProcess(args, 0, "{}", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    run_gh(["api", "x; rm -rf /"], json.dumps({"body": "$(id)"}))
+    assert seen["args"] == ["gh", "api", "x; rm -rf /"]
+    assert seen["input"] == '{"body": "$(id)"}'
+    assert not seen.get("shell")

@@ -1,0 +1,208 @@
+"""Access to GitHub. The only module that runs `gh`.
+
+Text goes to `gh` through stdin as JSON, never on the command line, and no
+shell is involved.
+"""
+
+import json
+import re
+import subprocess
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+from bugpipe.config import Config
+
+# The labels the pipeline sets and removes. `pipeline:skip` is set by people only.
+TRIAGE_LABELS = frozenset(
+    {
+        "confirmed",
+        "needs-info",
+        "fixed-on-master",
+        "needs-human",
+        "size:S",
+        "size:M",
+        "size:L",
+        "size:XL",
+        "repo:polars-bio",
+        "repo:formats",
+        "repo:functions",
+    }
+)
+
+# Takes the arguments after `gh` and the text for stdin.
+Runner = Callable[[list[str], str | None], subprocess.CompletedProcess[str]]
+
+_FIX_PRS = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          number
+          state
+          author { __typename }
+          repository { nameWithOwner }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GhError(Exception):
+    """A call to `gh` failed. The message never contains the request or the answer."""
+
+    def __init__(self, exit_code: int, path: str, status: int | None = None) -> None:
+        http = f" (HTTP {status})" if status else ""
+        super().__init__(f"gh api failed with exit code {exit_code}{http}: {path}")
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Issue:
+    number: int
+    author: str
+    body: str
+    labels: frozenset[str]
+    is_open: bool
+    is_pull_request: bool
+
+
+@dataclass(frozen=True)
+class Comment:
+    id: int
+    author: str
+    body: str
+
+
+def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run `gh`, which takes its token from the environment."""
+    return subprocess.run(
+        ["gh", *args], input=stdin or "", capture_output=True, encoding="utf-8"
+    )
+
+
+def _run(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> Any:
+    result = runner(args, stdin)
+    if result.returncode != 0:
+        status = re.search(r"\(HTTP (\d{3})\)", result.stderr)
+        raise GhError(result.returncode, path, int(status[1]) if status else None)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise GhError(result.returncode, path) from None
+
+
+def api(runner: Runner, method: str, path: str, payload: Any = None) -> Any:
+    """Call the REST API once and return the decoded answer."""
+    args = ["api", "--method", method, path]
+    if payload is None:
+        return _run(runner, path, args)
+    return _run(runner, path, [*args, "--input", "-"], json.dumps(payload))
+
+
+def _login(user: dict[str, Any] | None) -> str:
+    # GitHub shows content of deleted accounts as written by "ghost".
+    return user["login"] if user else "ghost"
+
+
+class GitHub:
+    """Issues and pull requests of the repositories in the settings.
+
+    `login` is the account that posts comments, for a GitHub App
+    "<app-slug>[bot]". Only `upsert_comment` needs it.
+    """
+
+    def __init__(self, config: Config, login: str | None = None, runner: Runner = run_gh) -> None:
+        self._repos = config.repos
+        self._login = login
+        self._runner = runner
+
+    def _full_name(self, repo: str) -> str:
+        try:
+            return self._repos[repo]
+        except KeyError:
+            raise ValueError(f"unknown repo {repo!r}") from None
+
+    def issue(self, repo: str, n: int) -> Issue:
+        data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/issues/{n:d}")
+        return Issue(
+            number=data["number"],
+            author=_login(data["user"]),
+            body=data["body"] or "",
+            labels=frozenset(label["name"] for label in data["labels"]),
+            is_open=data["state"] == "open",
+            is_pull_request="pull_request" in data,
+        )
+
+    def comments(self, repo: str, n: int) -> list[Comment]:
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments?per_page=100"
+        args = ["api", "--method", "GET", path, "--paginate", "--slurp"]
+        return [
+            Comment(c["id"], _login(c["user"]), c["body"] or "")
+            for page in _run(self._runner, path, args)
+            for c in page
+        ]
+
+    def open_fix_prs(self, repo: str, n: int) -> list[int]:
+        """Open pull requests by people, in the same repository, that would close the issue."""
+        full = self._full_name(repo)
+        owner, name = full.split("/")
+        args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={_FIX_PRS}"]
+        args += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={n:d}"]
+        return [
+            pr["number"]
+            for page in _run(self._runner, "graphql", args)
+            for pr in page["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]
+            if pr  # null when the token may not see it
+            and pr["state"] == "OPEN"
+            and pr["repository"]["nameWithOwner"].lower() == full.lower()
+            and pr["author"]
+            and pr["author"]["__typename"] == "User"
+        ]
+
+    def set_labels(
+        self, repo: str, n: int, add: Collection[str], remove: Collection[str]
+    ) -> None:
+        """Add and remove triage labels. All other labels are refused."""
+        add, remove = set(add), set(remove)
+        refused = (add | remove) - TRIAGE_LABELS
+        if refused:
+            raise ValueError(f"not a triage label: {sorted(refused)}")
+        if add & remove:
+            raise ValueError(f"label both added and removed: {sorted(add & remove)}")
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/labels"
+        if add:
+            api(self._runner, "POST", path, {"labels": sorted(add)})
+        for label in sorted(remove):
+            try:
+                api(self._runner, "DELETE", f"{path}/{quote(label, safe='')}")
+            except GhError as e:
+                # 404 can mean that the label is not set, which is fine.
+                if e.status != 404 or label in self.issue(repo, n).labels:
+                    raise
+
+    def upsert_comment(self, repo: str, n: int, marker: str, body: str) -> None:
+        """Replace the comment this account posted earlier, or post the first one.
+
+        Anyone can write a comment with the marker, so the author must match too.
+        """
+        if self._login is None:
+            raise ValueError("posting a comment needs the login of the posting account")
+        if not marker or not body.startswith(marker):
+            raise ValueError("the comment must start with the marker")
+        base = f"repos/{self._full_name(repo)}/issues"
+        earlier = [
+            c.id
+            for c in self.comments(repo, n)
+            if c.author == self._login and c.body.startswith(marker)
+        ]
+        if earlier:
+            # Ids grow over time, so the highest one is the newest comment.
+            api(self._runner, "PATCH", f"{base}/comments/{max(earlier)}", {"body": body})
+        else:
+            api(self._runner, "POST", f"{base}/{n:d}/comments", {"body": body})
