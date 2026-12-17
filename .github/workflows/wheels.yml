@@ -13,6 +13,11 @@ on:
 
 permissions: {}
 
+# bash with pipefail, so that a failing command at the start of a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 # Runs never overlap: a new one waits for the one that is building.
 concurrency:
   group: wheels
@@ -42,8 +47,6 @@ jobs:
           python-version: "3.12"
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: System packages for the polars-bio build
-        run: sudo apt-get update && sudo apt-get install -y libbz2-dev liblzma-dev libcurl4-openssl-dev zlib1g-dev libdeflate-dev
       - name: Get polars-bio master
         run: git clone --depth 1 --branch master "$POLARS_BIO_URL" polars-bio
       - name: Record the commits
@@ -53,14 +56,30 @@ jobs:
           uv run --no-dev --project bug-pipeline python -m bugpipe.repin polars-bio/Cargo.toml --show \
             | jq --arg polars_bio "$pb" '. + {polars_bio: $polars_bio}' > out/commits.json
           cat out/commits.json
+      - name: Check that the build contains the commits in commits.json
+        # The graph that is built: default features, the Linux target, no dev
+        # dependencies, the lockfile as it is. Fails on two copies of a crate.
+        run: |
+          cd polars-bio
+          cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build \
+            --prefix none --format '{p}' > "$RUNNER_TEMP/tree.txt"
+          cd ..
+          read -r formats functions < <(jq -r '[.formats, .functions] | @tsv' out/commits.json)
+          uv run --no-dev --project bug-pipeline python -m bugpipe.cargo_graph "$RUNNER_TEMP/tree.txt" \
+            --formats "$formats" --functions "$functions"
       - name: Build the wheel
         working-directory: polars-bio
-        run: uvx --from 'maturin>=1.7.5,<2' maturin build --release --out ../out --interpreter python3.12
-      - name: Install the wheel and import it
+        run: uvx --from 'maturin>=1.7.5,<2' maturin build --locked --release --out ../out --interpreter python3.12
+      # In the image the reproductions run in (base image and digest are the FROM
+      # line of repro/Dockerfile), with nothing installed beyond the wheel's own
+      # dependencies. Prints the shared libraries the extension needs and runs a
+      # range overlap, so a wheel that links something this image lacks fails here.
+      - name: Install the wheel in a clean reproduction image and run it
         run: |
-          uv venv smoke
-          uv pip install --python smoke out/*.whl
-          smoke/bin/python -c "import polars_bio; print(polars_bio.__file__)"
+          image=$(sed -n 's/^FROM //p' bug-pipeline/repro/Dockerfile)
+          docker run --rm --user 65534:65534 -e HOME=/tmp \
+            -v "$PWD/out:/wheel:ro" -v "$PWD/bug-pipeline/scripts:/smoke:ro" "$image" \
+            sh -c 'python -m venv /tmp/v && /tmp/v/bin/pip install --no-cache-dir --only-binary :all: /wheel/*.whl && /tmp/v/bin/python /smoke/smoke_wheel.py'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-master
@@ -91,8 +110,6 @@ jobs:
           python-version: "3.12"
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: System packages for the polars-bio build
-        run: sudo apt-get update && sudo apt-get install -y libbz2-dev liblzma-dev libcurl4-openssl-dev zlib1g-dev libdeflate-dev
       - name: Get polars-bio master
         run: git clone --depth 1 --branch master "$POLARS_BIO_URL" polars-bio
       - name: Re-pin to the newest formats and functions commits
@@ -113,14 +130,30 @@ jobs:
         run: |
           cargo metadata --format-version 1 > /dev/null
           git diff --stat -- Cargo.toml Cargo.lock
+      - name: Check that the build contains the commits in commits.json
+        # The graph that is built: default features, the Linux target, no dev
+        # dependencies, the lockfile as it is. Fails on two copies of a crate.
+        run: |
+          cd polars-bio
+          cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build \
+            --prefix none --format '{p}' > "$RUNNER_TEMP/tree.txt"
+          cd ..
+          read -r formats functions < <(jq -r '[.formats, .functions] | @tsv' out/commits.json)
+          uv run --no-dev --project bug-pipeline python -m bugpipe.cargo_graph "$RUNNER_TEMP/tree.txt" \
+            --formats "$formats" --functions "$functions"
       - name: Build the wheel
         working-directory: polars-bio
-        run: uvx --from 'maturin>=1.7.5,<2' maturin build --release --out ../out --interpreter python3.12
-      - name: Install the wheel and import it
+        run: uvx --from 'maturin>=1.7.5,<2' maturin build --locked --release --out ../out --interpreter python3.12
+      # In the image the reproductions run in (base image and digest are the FROM
+      # line of repro/Dockerfile), with nothing installed beyond the wheel's own
+      # dependencies. Prints the shared libraries the extension needs and runs a
+      # range overlap, so a wheel that links something this image lacks fails here.
+      - name: Install the wheel in a clean reproduction image and run it
         run: |
-          uv venv smoke
-          uv pip install --python smoke out/*.whl
-          smoke/bin/python -c "import polars_bio; print(polars_bio.__file__)"
+          image=$(sed -n 's/^FROM //p' bug-pipeline/repro/Dockerfile)
+          docker run --rm --user 65534:65534 -e HOME=/tmp \
+            -v "$PWD/out:/wheel:ro" -v "$PWD/bug-pipeline/scripts:/smoke:ro" "$image" \
+            sh -c 'python -m venv /tmp/v && /tmp/v/bin/pip install --no-cache-dir --only-binary :all: /wheel/*.whl && /tmp/v/bin/python /smoke/smoke_wheel.py'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-upstream

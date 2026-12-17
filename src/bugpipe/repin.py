@@ -81,16 +81,27 @@ def repin(cargo_toml: str, formats: str | None, functions: str | None) -> str:
 
 
 def pins(cargo_toml: str) -> dict[str, str]:
-    """Current pin per repo; several different pins come comma-joined, none is ''."""
+    """The pin of each repo: one commit or tag, the same on every line.
+
+    Raises ValueError when a repo has no pin, a branch, or different pins, so
+    that the result can always be written to commits.json as is.
+    """
     lines = cargo_toml.splitlines()
     out = {}
     for name, repo in REPOS.items():
         found = set()
         for i in _dependency_lines(cargo_toml, repo):
             m = _PIN.search(lines[i])
-            if m:
-                found.add(m.group(4))
-        out[name] = ",".join(sorted(found))
+            if not m or m.group(1) == "branch":
+                raise ValueError(f"{name}: no tag or rev on line {lines[i]!r}")
+            found.add(m.group(4))
+        if len(found) != 1:
+            raise ValueError(
+                f"{name}: expected exactly one pin, found {sorted(found) or 'none'}"
+            )
+        (value,) = found
+        _check(name, value)
+        out[name] = value
     return out
 
 

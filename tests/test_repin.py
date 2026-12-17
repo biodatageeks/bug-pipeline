@@ -127,10 +127,28 @@ def test_pins_reads_what_is_there():
     assert pins(repin(CARGO, SHA, None))["formats"] == SHA
 
 
-def test_pins_with_mixed_values_lists_both():
+def test_pins_with_mixed_values_raises():
     text = f'a = {{ git = "{FORMATS}", rev = "{SHA2}" }}\nb = {{ git = "{FORMATS}", tag = "v1.0.0" }}\n'
-    assert pins(text)["formats"] == f"{SHA2},v1.0.0"
-    assert pins(text)["functions"] == ""
+    with pytest.raises(ValueError, match="formats"):
+        pins(text)
+
+
+def test_pins_without_a_pin_raises():
+    text = f'a = {{ git = "{FORMATS}", tag = "v1.0.0" }}\n'
+    with pytest.raises(ValueError, match="functions"):
+        pins(text)
+
+
+def test_pins_with_a_branch_raises():
+    text = f'a = {{ git = "{FORMATS}", branch = "main" }}\n' + f'b = {{ git = "{FUNCTIONS}", tag = "v0.1.0" }}\n'
+    with pytest.raises(ValueError, match="formats"):
+        pins(text)
+
+
+def test_pins_with_the_same_value_everywhere_is_fine():
+    text = f'a = {{ git = "{FORMATS}", rev = "{SHA2}" }}\nb = {{ git = "{FORMATS}", rev = "{SHA2}" }}\n'
+    text += f'c = {{ git = "{FUNCTIONS}", tag = "v0.1.0" }}\n'
+    assert pins(text) == {"formats": SHA2, "functions": "v0.1.0"}
 
 
 def test_command_line_rewrites_the_file(tmp_path, capsys):
