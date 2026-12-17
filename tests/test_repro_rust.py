@@ -754,8 +754,9 @@ fn main() {
     assert result.status == "absent", result.output
 
 
-@docker
-def test_lockfile_that_is_out_of_date(containers, run, checkout):
+@pytest.fixture
+def old_lockfile(checkout):
+    """The crate has a dependency that is not in the lockfile."""
     with (checkout / "datafusion" / CRATE / "Cargo.toml").open("a") as manifest:
         manifest.write('\n[dependencies]\nitoa = "1"\n')
     (checkout / "Cargo.lock").write_text(
@@ -768,6 +769,10 @@ name = "{CRATE}"
 version = "0.1.0"
 """
     )
+
+
+@docker
+def test_lockfile_that_is_out_of_date(containers, run, old_lockfile):
     result = run('fn main() { println!("{}", itoa::Buffer::new().format(7)) }')
     assert (result.status, result.output) == ("absent", "7\n" + LOCKFILE_CHANGED)
     result = run("fn main() { missing() }")
@@ -775,6 +780,23 @@ version = "0.1.0"
     assert result.output.endswith(
         LOCKFILE_CHANGED + step_line("compile", "failed with exit code 101")
     )
+
+
+@docker
+def test_changed_lockfile_when_stderr_is_late(
+    containers, run, old_lockfile, stub_docker
+):
+    """Docker does not keep the order between the two streams of a container."""
+    path = stub_docker(
+        f"""
+if [ "$step" = fetch ]; then
+  exec 2> >(text=$(cat); sleep 1; printf '%s' "$text" >&2)
+fi
+exec "{shutil.which("docker")}" "$@"
+"""
+    )
+    result = run("fn main() {}", PATH=path)
+    assert (result.status, result.output) == ("absent", LOCKFILE_CHANGED)
 
 
 @docker
@@ -802,6 +824,24 @@ def test_crate_that_does_not_build_with_all_features(containers, run, checkout):
     with (crate / "src" / "lib.rs").open("a") as library:
         library.write('#[cfg(feature = "broken")]\ncompile_error!("broken");\n')
     result = run(USES_CRATE)
+    assert (result.status, result.output) == ("present", DEFAULT_FEATURES)
+
+
+@docker
+@pytest.mark.parametrize("library", ["bio_function_tiny", "another_name"])
+def test_feature_that_needs_a_missing_system_library(
+    containers, run, checkout, library
+):
+    """The crate itself compiles, but no program that uses it can be linked."""
+    crate = checkout / "datafusion" / CRATE
+    with (crate / "Cargo.toml").open("a") as manifest:
+        manifest.write(f'\n[lib]\nname = "{library}"\n[features]\nnative = []\n')
+    with (crate / "src" / "lib.rs").open("a") as source:
+        source.write(
+            '#[cfg(feature = "native")]\n#[link(name = "not_installed")]\n'
+            'extern "C" {}\n'
+        )
+    result = run(USES_CRATE.replace("bio_function_tiny", library))
     assert (result.status, result.output) == ("present", DEFAULT_FEATURES)
 
 

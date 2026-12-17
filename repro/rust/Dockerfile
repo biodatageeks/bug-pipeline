@@ -5,10 +5,10 @@
 # checkout wants another one, run-rust.sh downloads it with the dependencies.
 FROM rust:1.94.0-slim-trixie@sha256:f7bf1c266d9e48c8d724733fd97ba60464c44b743eb4f46f935577d3242d81d0
 
-# What the build scripts of the dependencies need.
+# What the build scripts of the dependencies need, and jq for run-rust.sh.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        cmake g++ libssl-dev make perl pkg-config protobuf-compiler \
+        cmake g++ jq libssl-dev make perl pkg-config protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 # run-rust.sh mounts new volumes here. Docker gives a new volume the owner of

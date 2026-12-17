@@ -45,8 +45,8 @@ readonly FETCH_TIMEOUT_SECONDS=600
 # A program of a few lines can make the compiler write files of any size. The
 # build steps may not write larger ones than this.
 readonly MAX_FILE_BYTES=1073741824
-# The examples that are added to the crate: the program, and one that does
-# nothing. Both need the same dependencies, so after the crate step only the
+# The examples that are added to the crate: the program, and one that only links
+# the crate. Both need the same dependencies, so after the crate step only the
 # program is left to compile.
 readonly PROGRAM=bug_pipeline_repro
 readonly EMPTY_PROGRAM=bug_pipeline_empty
@@ -63,10 +63,14 @@ compile_timeout_seconds=${REPRO_COMPILE_TIMEOUT_SECONDS:-2400}
 
 # The fetch step: copies the checkout, because Cargo may have to write the
 # lockfile. The image has one Rust version; if the checkout wants another one,
-# it is kept with the dependencies.
+# it is kept with the dependencies. Arguments: the crate, the empty example and
+# the line that says that the lockfile changed. That must be the last line, so
+# everything goes to one stream: Docker does not keep the order between two.
 # shellcheck disable=SC2016 # expanded in the container
 readonly FETCH='
-set -eu
+set -eu -o pipefail
+exec 2>&1
+crate=$1 example=$2 lockfile_changed=$3
 cp -R /repro/checkout/. /repro/source
 cd /repro/source
 if ! cargo --version >/dev/null 2>&1; then
@@ -74,9 +78,19 @@ if ! cargo --version >/dev/null 2>&1; then
   rustup toolchain install --profile minimal --no-self-update
 fi
 cargo fetch --target "$(rustc -vV | sed -n "s/^host: //p")"
+# The library can have another name than the crate.
+manifest=$PWD/datafusion/$crate/Cargo.toml
+library=$(cargo metadata --no-deps --format-version 1 --manifest-path "$manifest" |
+  jq -r --arg manifest "$manifest" ".packages[]
+    | select(.manifest_path == \$manifest) | .targets[]
+    | select(any(.kind[]; IN(\"lib\", \"rlib\", \"dylib\", \"proc-macro\")))
+    | .name | gsub(\"-\"; \"_\")")
+if [ -n "$library" ]; then
+  echo "extern crate $library as _;" >>"datafusion/$crate/examples/$example.rs"
+fi
 if [ -e /repro/checkout/Cargo.lock ] &&
   ! cmp -s /repro/checkout/Cargo.lock Cargo.lock; then
-  echo "$1"
+  echo "$lockfile_changed"
 fi
 '
 
@@ -193,7 +207,7 @@ if ! [ -f "$crate_dir/Cargo.toml" ]; then
   refuse "there is no crate in the folder datafusion/$crate of the checkout"
 fi
 # An empty file takes the place of the program until the compile step.
-if ! { add_example "$EMPTY_PROGRAM" "fn main() {}" && add_example "$PROGRAM" ""; }; then
+if ! { add_example "$EMPTY_PROGRAM" $'fn main() {}\n' && add_example "$PROGRAM" ""; }; then
   refuse "cannot add an example to the crate"
 fi
 
@@ -205,7 +219,7 @@ run_step fetch $((SECONDS + FETCH_TIMEOUT_SECONDS)) "$FETCH_TIMEOUT_SECONDS" \
   --mount "type=bind,src=$source,dst=/repro/checkout,readonly" \
   --mount "type=volume,src=$base-source,dst=/repro/source" \
   --mount "type=volume,src=$base-cargo,dst=/repro/cargo" \
-  "$image" bash -c "$FETCH" fetch "$LOCKFILE_CHANGED"
+  "$image" bash -c "$FETCH" fetch "$crate" "$EMPTY_PROGRAM" "$LOCKFILE_CHANGED"
 if [ -n "$problem" ]; then
   fail "$work/output" "$problem"
 fi
