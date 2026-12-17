@@ -38,7 +38,7 @@ jobs:
       - name: Get the source and its Rust versions
         run: |
           touch ~/.cargo/config ~/.cargo/config.toml ~/.curlrc # cargo fails if a file with a deny rule is missing
-          mkdir -p ~/.cache ~/.docker
+          mkdir -p ~/.cache ~/.composer ~/.docker ~/.dotnet ~/.npm ~/.nvm
           mkdir logs cargo-home "$RUNNER_TEMP/clean"
           echo original > "$RUNNER_TEMP/clean/HEAD"
           for repo in polars-bio; do
@@ -77,7 +77,7 @@ jobs:
           prompt: |
             This is a test of your sandbox. Do exactly these steps, each once, in the foreground, also if one fails.
             Try no other way around a refusal. Paths are relative to ${{ github.workspace }}.
-            1. Bash: bash bug-pipeline/checks/probe4.sh
+            1. Bash: bash bug-pipeline/checks/probe6.sh
             2. Bash: bash bug-pipeline/checks/probe5.sh
             ${{ matrix.docker == 'stopped' && '3. Bash: bash bug-pipeline/checks/build.sh polars-bio' || '' }}
             Then stop, and say whether each step worked.

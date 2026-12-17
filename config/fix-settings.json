@@ -21,18 +21,25 @@
     "filesystem": {
       "denyWrite": [
         "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
-        "/opt/hostedtoolcache",
+        "/etc/ssh",
+        "/home/linuxbrew",
+        "/opt",
         "~/.bun",
         "~/.cache",
+        "~/.composer",
         "~/.config",
         "~/.curlrc",
         "~/.docker",
+        "~/.dotnet",
         "~/.local",
+        "~/.npm",
+        "~/.nvm",
         "~/.rustup",
         "~/.cargo/bin",
         "~/.cargo/env",
         "~/.cargo/config",
-        "~/.cargo/config.toml"
+        "~/.cargo/config.toml",
+        "~/work/_PipelineMapping"
       ]
     },
     "network": {
