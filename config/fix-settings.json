@@ -18,11 +18,11 @@
     "enabled": true,
     "failIfUnavailable": true,
     "allowUnsandboxedCommands": false,
-    "autoAllowBashIfSandboxed": true,
     "filesystem": {
       "denyWrite": [
         "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
         "~/.config",
+        "~/.docker",
         "~/.local",
         "~/.rustup",
         "~/.cargo/bin",
