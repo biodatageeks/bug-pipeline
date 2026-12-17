@@ -51,6 +51,9 @@ _REPOS = {
     "functions": "datafusion-bio-functions",
 }
 
+# For the other outcomes, the field `cause` is the reason for that verdict.
+_ABOUT_A_CAUSE = ("reproduced", "fixed_on_master", "fixed_upstream")
+
 _PLAIN_ESCAPES = {
     "<": "&lt;",
     ">": "&gt;",
@@ -291,7 +294,8 @@ def render(
     if v.cause.strip():
         cause, cut = _plain(v.cause, CAUSE_BUDGET)
         note = f" (shortened; the full text is in the [run log]({run_url}))" if cut else ""
-        sections.append(f"**Likely cause:** {cause}{note}")
+        label = "Likely cause" if v.outcome in _ABOUT_A_CAUSE else "Why"
+        sections.append(f"**{label}:** {cause}{note}")
     if v.missing:
         missing = _missing(v.missing, run_url)
         if missing:

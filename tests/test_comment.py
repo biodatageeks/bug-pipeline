@@ -340,6 +340,14 @@ def test_source_has_no_invisible_literals():
 # --- the repo the issue was reported in ---
 
 FMT, FUN = "formats", "functions"
+@pytest.mark.parametrize("outcome", OUTCOMES)
+def test_the_label_of_the_cause_fits_the_outcome(outcome):
+    body = render(verdict(outcome=outcome, cause="because"), RUNS, READ, URL, PB)
+    about_a_cause = outcome in ("reproduced", "fixed_on_master", "fixed_upstream")
+    assert ("**Likely cause:** because" in body) == about_a_cause
+    assert ("**Why:** because" in body) == (not about_a_cause)
+
+
 BIO = ReadResult("bug", "fn main() {}", 1, (), "bio-format-bed")
 FULL = {"polars-bio": "polars-bio", FMT: "datafusion-bio-formats", FUN: "datafusion-bio-functions"}
 

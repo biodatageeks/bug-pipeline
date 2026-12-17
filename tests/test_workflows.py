@@ -711,8 +711,8 @@ esac""",
     return functions
 
 
-def triage_versions(bench, repo, wheel_run="77"):
-    done = subprocess.run(
+def run_triage_versions(bench, repo, wheel_run="77"):
+    return subprocess.run(
         [sys.executable, bench / "bug-pipeline/scripts/triage_versions.py", repo, bench / "out"],
         cwd=bench,
         capture_output=True,
@@ -724,11 +724,16 @@ def triage_versions(bench, repo, wheel_run="77"):
             "WHEEL_RUN": wheel_run,
         },
     )
+
+
+def triage_versions(bench, repo):
+    done = run_triage_versions(bench, repo)
     assert done.returncode == 0, done.stderr
     return json.loads((bench / "out/versions.json").read_text())
 
 
 def test_versions_for_polars_bio(bench, lookups):
+    """There is a wheel for master only, so upstream is not tested."""
     assert triage_versions(bench, "polars-bio") == {
         "release": {"polars-bio": "0.38.0"},
         "master": {"polars-bio": "b" * 40, "formats": "v1.17.1", "functions": "c" * 40},
@@ -737,11 +742,19 @@ def test_versions_for_polars_bio(bench, lookups):
     assert [p.name for p in (bench / "out/wheels").iterdir()] == ["master"]
 
 
-def test_versions_without_any_wheels(bench, lookups):
-    head = {"polars-bio": lookups, "formats": lookups, "functions": lookups}
-    found = triage_versions(bench, "polars-bio", wheel_run="")
-    assert found["master"] == head and found["upstream"] is None
-    assert not (bench / "out/wheels").exists()
+@pytest.mark.parametrize("problem", ["no run", "no artifact", "no file"])
+def test_a_polars_bio_triage_stops_without_a_master_wheel(problem, bench, lookups):
+    gh = bench / "bin/gh"
+    old, new = {
+        "no run": ("", ""),
+        "no artifact": ("echo wheel-master", "echo wheel-upstream"),
+        "no file": ("p.whl", "p.txt"),
+    }[problem]
+    gh.write_text(gh.read_text().replace(old, new))
+    done = run_triage_versions(bench, "polars-bio", "" if problem == "no run" else "77")
+    assert done.returncode == 1
+    assert done.stderr == "There is no wheel for polars-bio master. Look at the runs of wheels.yml.\n"
+    assert not (bench / "out/versions.json").exists()
 
 
 def test_versions_for_functions(bench, lookups):

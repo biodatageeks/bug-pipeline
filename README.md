@@ -37,7 +37,7 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 - `repro/` - runs a reproduction script in a locked-down container (`run.sh`) and the image for it.
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
-- `config/` - the limits (`pipeline.toml`) and what the judge may not read (`claude-settings.json`).
+- `config/` - the limits (`pipeline.toml`) and what Claude may not read (`claude-settings.json`).
 - `.github/workflows/` - GitHub Actions workflows.
 
 ## Running the tests

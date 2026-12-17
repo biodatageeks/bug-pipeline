@@ -193,6 +193,8 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
         # A script that failed proves nothing. The triage fails and is tried again.
         if master != "absent":
             raise InvalidAnswer("not_reproduced needs the bug absent on master")
+        if release == "present":
+            raise InvalidAnswer("not_reproduced contradicts the run on the release")
 
     return Verdict(
         outcome=outcome,

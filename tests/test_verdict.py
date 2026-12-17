@@ -108,6 +108,19 @@ def test_not_reproduced_is_refused_when_master_gave_no_answer(release, master):
         parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
 
 
+def test_not_reproduced_is_refused_when_the_release_shows_the_bug():
+    runs = [Run("release", "present", ""), Run("master", "absent", "")]
+    with pytest.raises(InvalidAnswer, match="release"):
+        parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
+
+
+@pytest.mark.parametrize("release", ["absent", "error", "unavailable"])
+def test_not_reproduced_does_not_need_the_release(release):
+    runs = [Run("release", release, ""), Run("master", "absent", "")]
+    v = parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), runs, PB)
+    assert labels_for(v) == {"needs-info"}
+
+
 @pytest.mark.parametrize("upstream", ["present", "absent", "error", "unavailable"])
 def test_not_reproduced_does_not_depend_on_upstream(upstream):
     runs = [Run("release", "absent", ""), Run("master", "absent", ""), Run("upstream", upstream, "")]

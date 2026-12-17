@@ -8,8 +8,10 @@ The second form only checks a file that another job has passed on.
 Writes to <out-dir>:
   versions.json    for `release`, `master` and `upstream` the tag or commit of each
                    repo, or null if there is no such version
-  wheels/<target>  for a polars-bio issue, the newest wheels of wheels.yml; a
-                   folder is missing if there is no wheel
+  wheels/<target>  for a polars-bio issue, the newest wheels of wheels.yml
+
+Fails if there is no wheel for `master`, because there is no verdict without it.
+Without one for `upstream`, that target is not tested.
 
 `master` always names all three repos, because the judge reads their source.
 Needs GH_TOKEN with `actions: read` for the wheels.
@@ -49,7 +51,7 @@ def head(repo: str) -> str:
 
 def polars_bio(out: Path) -> dict:
     release = json.loads(run("curl", "-fsSL", "--retry", "3", PYPI))["info"]["version"]
-    found = {"release": {"polars-bio": release}, "master": None, "upstream": None}
+    found = {"release": {"polars-bio": release}, "upstream": None}
     here = os.environ["GITHUB_REPOSITORY"]
     newest = run(
         *("gh", "run", "list", "--repo", here, "--workflow", "wheels.yml", "--branch", "main"),
@@ -63,16 +65,18 @@ def polars_bio(out: Path) -> dict:
             "gh", "api", artifacts, "--jq", ".artifacts[] | select(.expired | not) | .name"
         ).split()
     for target in ("master", "upstream"):
-        if f"wheel-{target}" not in names:
-            print(f"There is no wheel for {target}.")
+        folder, name = out / "wheels" / target, f"wheel-{target}"
+        if name in names:
+            folder.mkdir(parents=True)
+            run("gh", "run", "download", newest, "--repo", here, "--name", name, "--dir", folder)
+        if not list(folder.glob("*.whl")):
+            problem = f"There is no wheel for polars-bio {target}. Look at the runs of wheels.yml."
+            if target == "master":
+                raise SystemExit(problem)
+            print(problem)
             continue
-        folder = out / "wheels" / target
-        folder.mkdir(parents=True)
-        name = f"wheel-{target}"
-        run("gh", "run", "download", newest, "--repo", here, "--name", name, "--dir", folder)
         commits = json.loads((folder / "commits.json").read_text())
         found[target] = {repo: commits[repo.replace("-", "_")] for repo in REPOS}
-    found["master"] = found["master"] or {repo: head(repo) for repo in REPOS}
     return found
 
 
