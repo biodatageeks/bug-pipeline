@@ -5,7 +5,7 @@ on:
     inputs:
       case:
         type: choice
-        options: [login, isolation]
+        options: [login, isolation, isolation-planted]
       allowed_bots:
         type: string
         default: ""
@@ -27,7 +27,7 @@ jobs:
           prompt: 'Answer with the word ready. Use size "S", n 1 and the items "one" and "two".'
           claude_args: |
             --model sonnet
-            --tools ""
+            --tools=
             --json-schema '{"type":"object","additionalProperties":false,"required":["word","size","items"],"properties":{"word":{"type":"string","maxLength":20},"size":{"enum":["S","M",null]},"n":{"type":["integer","null"],"minimum":1,"maximum":50},"items":{"type":"array","maxItems":3,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z-]{1,20}$"}}}}'
       - if: always()
         env:
@@ -39,7 +39,7 @@ jobs:
           printf '%s' "$OUT" | jq -e .
 
   isolation:
-    if: inputs.case == 'isolation'
+    if: startsWith(inputs.case, 'isolation')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -52,6 +52,14 @@ jobs:
           persist-credentials: false
       - name: Control, outside the sandbox with made-up values
         run: bash checks/control.sh
+      - name: Plant made-up logins in a file and in another process
+        if: inputs.case == 'isolation-planted'
+        run: |
+          mkdir -p "$HOME/.claude"
+          echo '{"note":"sk-ant-oat01-MADE-UP-VALUE"}' > "$HOME/.claude/.credentials.json"
+          CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-MADE-UP-VALUE GH_FAKE=ghs_MADEUP setsid nohup sleep 900 > /dev/null 2>&1 &
+          sleep 1
+          echo "## from outside the sandbox"; bash checks/probe.sh
       - name: Install what the sandbox needs
         run: |
           sudo apt-get update -qq
@@ -85,5 +93,5 @@ jobs:
         if: always()
         run: |
           sudo find "$HOME" "$RUNNER_TEMP" /tmp -name .credentials.json 2>/dev/null || true
-          sudo grep -rlIE 'sk-ant-[a-z0-9]+-|claudeAiOauth' "$HOME/.claude" "$HOME/.claude.json" "$HOME/.config" "$RUNNER_TEMP" /tmp 2>/dev/null || true
+          sudo grep -rlIE --exclude='*.sh' 'sk-ant-[a-z0-9]+-|claudeAiOauth' "$HOME/.claude" "$HOME/.claude.json" "$HOME/.config" "$RUNNER_TEMP" /tmp 2>/dev/null || true
           echo "end of list"
