@@ -20,20 +20,16 @@ Needs GH_TOKEN with `actions: read` for the wheels.
 
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
 
-REPOS = {
-    "polars-bio": "polars-bio",
-    "formats": "datafusion-bio-formats",
-    "functions": "datafusion-bio-functions",
-}
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from bugpipe.versions import REPOS, InvalidVersions, check, parse  # noqa: E402
+
 PYPI = "https://pypi.org/pypi/polars-bio/json"
-VERSION = re.compile(r"[0-9a-f]{40}|v?[0-9][0-9A-Za-z.]*")  # a commit, a tag or a release
 
 
 def run(*args: str | Path) -> str:
@@ -113,29 +109,12 @@ def rust(repo: str) -> dict:
     }
 
 
-def check(found: object) -> None:
-    """Stop unless this is what versions.json may hold. The values become arguments of git and pip."""
-    if not isinstance(found, dict) or set(found) != {"release", "master", "upstream"}:
-        raise SystemExit("versions.json does not have the three targets")
-    for target, versions in found.items():
-        if target == "upstream" and versions is None:
-            continue
-        if not isinstance(versions, dict) or not versions or not set(versions) <= set(REPOS):
-            raise SystemExit("a target does not name the repos")
-        if target != "release" and set(versions) != set(REPOS):
-            raise SystemExit("a target does not name all three repos")
-        for version in versions.values():
-            if not isinstance(version, str) or not VERSION.fullmatch(version):
-                raise SystemExit("a version has an unexpected shape")
-
-
 def main() -> None:
     if sys.argv[1] == "--check":
         try:
-            found = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-        except (ValueError, RecursionError):
-            raise SystemExit("versions.json is not valid JSON") from None
-        check(found)
+            parse(Path(sys.argv[2]).read_text(encoding="utf-8"))
+        except InvalidVersions as e:
+            raise SystemExit(str(e)) from None
         return
     repo, out = sys.argv[1], Path(sys.argv[2])
     if repo not in REPOS:

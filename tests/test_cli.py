@@ -516,14 +516,22 @@ def test_an_output_can_never_add_another_one(tmp_path, outputs, monkeypatch):
 JUDGE = dict(outcome="reproduced", size="S", repos=["formats"], cause="x", missing=[], duplicate_of=None)
 
 
+COMMITS = {"polars-bio": "a" * 40, "formats": "b" * 40, "functions": "v0.27.2"}
+VERSIONS = {"release": {"polars-bio": "0.38.0"}, "master": COMMITS, "upstream": None}
+
+
 @pytest.fixture
 def files(tmp_path):
     """Write the files of the earlier jobs and give the arguments for them."""
 
-    def write(read=None, judge=JUDGE, **runs):
+    def write(read=None, judge=JUDGE, versions=VERSIONS, **runs):
         (tmp_path / "read.json").write_text(read or answer())
         args = ["--read", tmp_path / "read.json", "--runs", tmp_path / "runs", *POST]
         if judge:
+            (tmp_path / "versions.json").write_text(
+                versions if isinstance(versions, str) else json.dumps(versions)
+            )
+            args += ["--versions", tmp_path / "versions.json"]
             (tmp_path / "judge.json").write_text(json.dumps(judge))
             args += ["--judge", tmp_path / "judge.json"]
         for target, (status, output) in runs.items():
@@ -541,11 +549,14 @@ PRESENT = dict(release=(b"present\n", b"boom"), master=(b"present\n", b"bad \xff
 
 def test_publish(files, capsys, outputs):
     server = FakeServer(labels=["bug", "needs-info"])
+    server.comment("mallory", f"{MARKER}\n\nnot by us, so the labels stay")
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
     assert outputs() == {"result": "done"}
-    assert server.labels == {"bug", "confirmed", "size:S", "repo:formats"}
-    [comment] = server.comments
+    assert server.labels == {"bug", "needs-info", "confirmed", "size:S", "repo:formats"}
+    [_, comment] = server.comments
     assert comment["body"].startswith(MARKER) and "bad � byte" in comment["body"]
+    assert "| latest release (`0.38.0`) | bug present |" in comment["body"]
+    assert "| current master (`aaaaaaa`) | bug present |" in comment["body"]
     assert "| master with the newest upstream code | not available |" in comment["body"]
     assert "boom" not in capsys.readouterr().out
 
@@ -610,6 +621,96 @@ def test_publish_with_a_missing_answer_file(missing, files, tmp_path, capsys):
     assert run(server, "publish", *ISSUE, *args) == 1
     assert server.calls == []
     assert capsys.readouterr().err == "there is no readable answer file\n"
+
+
+@pytest.mark.parametrize(
+    "versions",
+    [
+        "not json",
+        VERSIONS | {"release": None},
+        VERSIONS | {"release": {"formats": "v1.17.1"}},  # not the repo of the issue
+        VERSIONS | {"release": {"polars-bio": "1 | [x](http://evil.example)"}},
+        VERSIONS | {"release": {"polars-bio": "1" * 50}},
+        VERSIONS | {"master": {"polars-bio": "a" * 40}},
+    ],
+)
+def test_publish_checks_the_versions(versions, files, capsys):
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *files(versions=versions, **PRESENT)) == 1
+    assert server.calls == []
+    err = capsys.readouterr().err
+    assert "evil" not in err and len(err.splitlines()) == 1
+
+
+@pytest.mark.parametrize("gone", ["file", "argument"])
+def test_a_verdict_is_not_published_without_the_versions(gone, files, tmp_path, capsys):
+    server = FakeServer()
+    args = files(**PRESENT)
+    if gone == "file":
+        (tmp_path / "versions.json").unlink()
+    else:
+        at = args.index("--versions")
+        del args[at : at + 2]
+    assert run(server, "publish", *ISSUE, *args) == 1
+    assert server.calls == [] and "versions" in capsys.readouterr().err
+
+
+ABSENT = dict(release=(b"absent\n", b"ok"), master=(b"absent\n", b"ok"))
+
+
+def test_publish_fixed_in_release(files, outputs):
+    server = FakeServer()
+    judge = JUDGE | dict(outcome="fixed_in_release", size=None, repos=[], cause="CHANGELOG.md names it")
+    assert run(server, "publish", *ISSUE, *files(judge=judge, **ABSENT)) == 0
+    assert server.labels == {"needs-human"} and outputs() == {"result": "fixed"}
+    assert "latest release of polars-bio, `0.38.0`" in server.comments[0]["body"]
+
+
+INVALID = JUDGE | dict(
+    outcome="script_invalid", size=None, repos=[], cause="The file was empty.\n::error::<b>@all</b>"
+)
+
+
+@pytest.mark.parametrize("runs", [PRESENT, ABSENT, {}])
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_a_script_that_tests_nothing_is_never_published(runs, flags, files, outputs):
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *files(judge=INVALID, **runs), *flags) == 1
+    assert server.calls == [] and outputs() == {}
+
+
+def test_check_judge_tells_why_a_script_tests_nothing(files, tmp_path, capsys):
+    server = FakeServer()
+    assert run(server, "check-judge", *ISSUE, *files(judge=INVALID, **PRESENT)) == 1
+    summary = (tmp_path / "GITHUB_STEP_SUMMARY").read_text()
+    assert "The file was empty." in summary
+    assert "@all" not in summary and "<b>" not in summary and "\n::error" not in summary
+    printed = capsys.readouterr()
+    assert "empty" not in printed.out + printed.err and "new script" in printed.err
+    assert server.calls == []
+
+
+def test_check_judge_accepts_a_verdict(files, tmp_path, capsys):
+    server = FakeServer()
+    assert run(server, "check-judge", *ISSUE, *files(**PRESENT)) == 0
+    assert server.writes == []
+    # The job `publish` shows the result.
+    assert (tmp_path / "GITHUB_STEP_SUMMARY").read_text() == ""
+    assert "boom" not in capsys.readouterr().out
+
+
+def test_check_judge_refuses_what_publish_refuses(files):
+    server = FakeServer()
+    assert run(server, "check-judge", *ISSUE, *files(**ABSENT)) == 1
+    assert server.calls == []
+
+
+def test_a_crate_that_the_release_does_not_have(files, tmp_path):
+    """The bug can still be confirmed on master."""
+    server = FakeServer()
+    runs = dict(release=(b"unavailable\n", b"there is no crate"), master=(b"present\n", b"boom"))
+    assert run(server, "publish", *ISSUE, *files(**runs)) == 0
+    assert "| latest release (`0.38.0`) | not available |" in server.comments[0]["body"]
 
 
 def test_publish_with_the_wrong_login_fails(files, capsys):
@@ -781,7 +882,7 @@ def test_finish_tries_again_after_a_conflict():
 def test_give_up():
     server = FakeServer(labels=["bug", "confirmed"])
     assert run(server, "give-up", *ISSUE, *POST) == 0
-    assert server.labels == {"bug", "needs-human"}
+    assert server.labels == {"bug", "confirmed", "needs-human"}
     assert server.comments[0]["body"].startswith(MARKER)
 
 

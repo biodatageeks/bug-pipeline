@@ -299,9 +299,30 @@ def test_claude_s_answer_is_not_printed():
 
 def test_the_judge_answer_is_checked_before_it_becomes_public():
     steps = triage()["judge"]["steps"]
-    check = next(i for i, s in enumerate(steps) if "bugpipe publish" in s.get("run", ""))
+    check = next(i for i, s in enumerate(steps) if "bugpipe check-judge" in s.get("run", ""))
     upload = next(i for i, s in enumerate(steps) if "upload-artifact" in s.get("uses", ""))
-    assert check < upload and "--dry-run" in steps[check]["run"]
+    assert check < upload
+    # It writes the reason to the summary if the script tested nothing.
+    assert "GITHUB_STEP_SUMMARY" not in steps[check]["run"]
+
+
+def test_the_versions_reach_the_comment():
+    uploads = [s["with"] for s in triage()["prepare"]["steps"] if "upload-artifact" in s.get("uses", "")]
+    (versions,) = [u for u in uploads if u["name"] == "versions"]
+    # Kept as long as the other results, while the wheels go after a day.
+    assert versions["path"] == "prepared/versions.json" and versions["retention-days"] == 30
+    (download,) = [
+        s for s in triage()["publish"]["steps"] if s.get("with", {}).get("name") == "versions"
+    ]
+    assert download["with"]["path"] == "answers/versions"
+    assert download["if"] == "needs.read.outputs.run == 'true'"
+    (publish,) = [s for s in triage()["publish"]["steps"] if s.get("id") == "publish"]
+    assert '${JUDGE:+--judge "$JUDGE" --versions answers/versions/versions.json}' in publish["run"]
+
+
+def test_the_results_are_kept_as_long_as_the_comment_says():
+    for job_name in ("read", "run", "judge"):
+        assert step_using(job_name, "actions/upload-artifact@")["with"]["retention-days"] == 30
 
 
 def test_read_gets_the_source_but_no_file_with_the_issue():
@@ -358,11 +379,13 @@ Pins between the three repos do not count as a dependency change, or every upstr
 OUTCOMES = """\
 | Reproduced on `master` | `confirmed`, `size:*`, `repo:*` | fix or spec |
 | Only in the released version | `confirmed`, `fixed-on-master` | comment, wait for the next release |
+| Already fixed in the latest release | `needs-human` | asks the reporter to update, and to reply if the bug is still there |
 | Already fixed in newer upstream code | `confirmed`, `size:S`, and the repo that must move its pin | a PR there with the new pin and a regression test |
 | A person already has an open fix PR | `confirmed` | comment with a link to that PR, no automatic fix |
 | Not reproduced | `needs-info` | asks for what is missing |
 | Intended behaviour, duplicate, needs private or very large data, other OS only | `needs-human` | comment with the reasoning |
-| Not a bug report | none | left alone |"""
+| Not a bug report | none | left alone |
+| The script did not test the report | none | nothing is published, the triage starts again with a new script |"""
 
 
 def prompt(name):
@@ -403,9 +426,28 @@ def flat(name):
 def test_the_judge_prompt_sends_a_failed_check_back():
     text = flat("judge.md")
     (rule,) = re.findall(r"- `not_reproduced`: [^\n]*", prompt("judge.md"))
-    assert "`master` is `absent`" in rule and "also if the script only failed" not in text
+    assert "`master` is `absent`" in rule
     assert "only in `upstream`" in rule and "`cause`" in rule
-    assert "refuses" in text and "could not reproduce" in text
+    # Before anything else: did the script test the report?
+    (first,) = re.findall(r"^## First: .*?(?=^## )", prompt("judge.md"), re.S | re.M)
+    assert prompt("judge.md").index(first) < prompt("judge.md").index("## `outcome`")
+    assert "`script_invalid`" in first and "`cause`" in first and "never reached" in first
+    assert "whatever the results" in first and "`not_reproduced`" in first
+    assert text.count("after three failures") == 1
+
+
+def test_the_judge_prompt_asks_for_evidence_of_a_fix():
+    (rule,) = re.findall(r"- `fixed_in_release`: [^\n]*", prompt("judge.md"))
+    assert "`release` and `master` are `absent`" in rule
+    assert "`cause`" in rule and "source" in rule and "`not_reproduced`" in rule
+
+
+def test_the_judge_prompt_knows_the_notes_of_run_rust_sh():
+    text = flat("judge.md")
+    script = " ".join((ROOT / "repro/run-rust.sh").read_text().replace("\\\n", "").split())
+    for note in ("Cargo.lock was out of date and changed", "only its default features are used"):
+        assert note in text and note in script
+    assert "can print the same" in text
 
 
 def test_the_read_prompt_explains_the_source_and_rust():

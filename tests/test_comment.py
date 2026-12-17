@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from bugpipe.comment import MARKER, render
+from bugpipe.comment import MARKER, render, script_invalid
 from bugpipe.verdict import ReadResult, Run, Verdict
 
 PB = "polars-bio"
@@ -14,8 +14,10 @@ RUNS = [
     Run("upstream", "present", "boom"),
 ]
 ZWSP = "\u200b"
+ARTIFACTS = f"the [artifacts of the run]({URL}), kept for 30 days"
 OUTCOMES = [
     "reproduced",
+    "fixed_in_release",
     "fixed_on_master",
     "fixed_upstream",
     "not_reproduced",
@@ -159,7 +161,7 @@ def test_long_output_keeps_the_end_and_says_so():
     out = "START-MARK " + "y" * 50_000 + " ERROR-AT-THE-END"
     body = render(verdict(), [Run("master", "present", out)], READ, URL, PB)
     assert "ERROR-AT-THE-END" in body and "START-MARK" not in body
-    assert "run log" in body
+    assert f"The start is in {ARTIFACTS}." in body
 
 
 def test_long_script_is_cut_and_says_so():
@@ -167,7 +169,16 @@ def test_long_script_is_cut_and_says_so():
     body = render(verdict(), RUNS, ReadResult("bug", script, 1, (), None), URL, PB)
     assert "BEGIN " in body
     assert "z" * 8_001 not in body
-    assert "rest" in body and "run log" in body
+    assert f"The rest is in {ARTIFACTS}." in body
+    assert "run log" not in body.replace(f"Details: [run log]({URL})", "")
+
+
+def test_other_text_that_was_cut_is_in_the_artifacts_too():
+    v = verdict(outcome="not_reproduced", cause="&" * 1_500, missing=("&" * 300,) * 10)
+    body = render(v, RUNS, READ, URL, PB)
+    assert f" (shortened; the full text is in {ARTIFACTS})" in body
+    assert f"The list was shortened; the full text is in {ARTIFACTS}." in body
+    assert "run log" not in body.replace(f"Details: [run log]({URL})", "")
 
 
 # --- layout ---
@@ -503,3 +514,69 @@ def test_worst_case_with_open_fixes_stays_under_the_limit():
     for script in ("a" * 20_000, "``a" * 6_000):
         body = render(v, runs, ReadResult("bug", script, 50, (), None), URL, PB, fix_prs=many)
         assert len(body) < 20_000
+
+
+# --- the versions that were tested ---
+
+ONE, TWO, THREE = "1" * 40, "2" * 40, "3" * 40
+VERSIONS = {
+    "release": {PB: "0.38.0", FMT: "v1.17.1", FUN: "v0.27.2"},
+    "master": {PB: ONE, FMT: "v1.17.1", FUN: ONE},
+    "upstream": {PB: ONE, FMT: TWO, FUN: THREE},
+}
+
+
+def table(repo, versions=VERSIONS):
+    body = render(verdict(), RUNS, READ if repo == PB else BIO, URL, repo, versions=versions)
+    return [line.split(" | ")[0] for line in body.splitlines() if line.startswith("| ")][2:]
+
+
+def test_the_table_names_the_versions():
+    assert table(PB) == [
+        "| latest release (`0.38.0`)",
+        "| current master (`1111111`)",
+        "| master with the newest upstream code (`1111111`, datafusion-bio-formats `2222222`, "
+        "datafusion-bio-functions `3333333`)",
+    ]
+    assert table(FUN) == [
+        "| latest release (`v0.27.2`)",
+        "| current master (`1111111`)",
+        "| master with the newest datafusion-bio-formats code (`3333333`, "
+        "datafusion-bio-formats `2222222`)",
+    ]
+    assert table(FMT, VERSIONS | {"master": {FMT: ONE}}) == [
+        "| latest release (`v1.17.1`)",
+        "| current master (`1111111`)",
+    ]
+
+
+def test_the_table_without_a_version():
+    assert table(PB, VERSIONS | {"upstream": None})[2] == "| master with the newest upstream code"
+    assert table(PB, None)[0] == "| latest release"
+
+
+@pytest.mark.parametrize("repo, version", [(PB, "0.38.0"), (FMT, "v1.17.1"), (FUN, "v0.27.2")])
+def test_fixed_in_release_names_the_version_and_asks_for_a_reply(repo, version):
+    runs = [Run("release", "absent", ""), Run("master", "absent", "")]
+    v = verdict(outcome="fixed_in_release", size=None, repos=(), cause="Fixed in CHANGELOG.md")
+    body = render(v, runs, READ, URL, repo, versions=VERSIONS)
+    s = body.split("\n\n")[1]
+    assert f"no longer shows in the latest release of {FULL[repo]}, `{version}`" in s
+    assert "update" in s and "reply" in s and "maintainer" in s
+    assert "**Why:** Fixed in CHANGELOG.md" in body
+
+
+def test_the_reason_why_a_script_is_invalid_is_plain_text():
+    text = script_invalid(verdict(outcome="script_invalid", cause="<b>@all</b>\n# x [a](http://b)"))
+    assert "<b>" not in text and "@all" not in text and "](" not in text and "http://b" not in text
+    assert len(text.splitlines()) == 3
+
+
+def test_worst_case_with_versions_stays_under_the_limit():
+    longest = "v1." + "0" * 37
+    versions = {t: {PB: longest, FMT: longest, FUN: longest} for t in VERSIONS}
+    v = verdict(outcome="not_reproduced", cause="&" * 1_500, missing=("&" * 300,) * 10)
+    runs = [Run(t, "unavailable", "a" * 20_000) for t in VERSIONS]
+    url = URL + "0" * 12
+    body = render(v, runs, ReadResult("bug", "a" * 20_000, 50, (), None), url, PB, versions=versions)
+    assert len(body) < 20_000

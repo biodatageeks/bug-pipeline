@@ -27,11 +27,22 @@ The targets are `release` (the latest release), `master` (the newest code of the
 - `present`: the script found the bug
 - `absent`: the script ran and the result was right
 - `error`: the script failed, ran into a time limit or did not compile. This proves nothing, neither that the bug is there nor that it is gone. The last line of `output.txt` may say which step failed.
-- `unavailable`: there was no such version to test
+- `unavailable`: there was no such version to test, or it does not have the crate yet
 
-Read the script before you trust a result. If it shows intended behaviour, choose `intended`.
+For a Rust program, `output.txt` may end with the notes "Cargo.lock was out of date and changed" and "the crate does not build with all its features, so only its default features are used". They explain a difference between versions, but prove nothing: a program can print the same lines.
 
-The check has failed if `master` is `error` or `unavailable`, or if a result is there only because the script is wrong. Then answer `not_reproduced` and say in `cause` what went wrong with the script. Unless `master` is `absent`, the pipeline refuses that answer, and this is what should happen: it would tell the reporter that we could not reproduce the bug, although we have not really tried. The pipeline starts again with a new script, and after three failures a maintainer takes over. Do not choose another outcome to avoid this. Choose one of the last five outcomes below only if the report or the source shows that it is right; they do not depend on the results.
+## First: did the script test the report?
+
+Decide this before you think about any other outcome. Read the script and the output, and compare them with the report:
+
+- Did it use the call, the input and the options that the report is about?
+- Did it get to the point where the bug would show? A condition that the report needs may never have been there: a file that was not really damaged, a race that had no second thread, a branch in the source that the input never reached.
+- Does it compare with the right result, and would it have noticed the bug?
+- Did it run at all on `master`? If `master` is `error` or `unavailable`, it did not.
+
+If one answer is no, choose `script_invalid`, whatever the results are, and say in `cause` what the script has to do differently. Nothing is published then: `present` would confirm a bug that nobody has seen, and `not_reproduced` would tell the reporter that we could not find the bug, although we have not really tried. The triage starts again with a new script, and after three failures a maintainer takes over. Do not choose another outcome to avoid this.
+
+There is one exception: a new script would not help, because the report or the source shows that `intended`, `duplicate`, `needs_private_or_large_data`, `other_os` or `not_a_bug` is right. These five do not depend on the results.
 
 ## `outcome`
 
@@ -41,23 +52,27 @@ This is what happens after each outcome:
 |---|---|---|
 | Reproduced on `master` | `confirmed`, `size:*`, `repo:*` | fix or spec |
 | Only in the released version | `confirmed`, `fixed-on-master` | comment, wait for the next release |
+| Already fixed in the latest release | `needs-human` | asks the reporter to update, and to reply if the bug is still there |
 | Already fixed in newer upstream code | `confirmed`, `size:S`, and the repo that must move its pin | a PR there with the new pin and a regression test |
 | A person already has an open fix PR | `confirmed` | comment with a link to that PR, no automatic fix |
 | Not reproduced | `needs-info` | asks for what is missing |
 | Intended behaviour, duplicate, needs private or very large data, other OS only | `needs-human` | comment with the reasoning |
 | Not a bug report | none | left alone |
+| The script did not test the report | none | nothing is published, the triage starts again with a new script |
 
 The pipeline sets the labels and looks for open fix PRs itself. You choose one value. An answer that does not agree with the results is refused:
 
 - `reproduced`: `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_upstream`: `master` is `present` and `upstream` is `absent`. Not possible for a `formats` issue.
 - `fixed_on_master`: `release` is `present` and `master` is `absent`.
-- `not_reproduced`: `master` is `absent` and `release` is not `present`. Also if the bug is only in `upstream`: say in `cause` that it appears with the newest code of the repos it uses.
+- `fixed_in_release`: `release` and `master` are `absent`, and the source shows that the bug was there and was fixed. Name in `cause` what shows it: an entry in the changelog, a regression test, or the code that now handles this case, with the file. That the script finds no bug is not enough, and a guess is not either: without such evidence choose `not_reproduced`.
+- `not_reproduced`: the script tested the report, `master` is `absent` and `release` is not `present`. Also if the bug is only in `upstream`: say in `cause` that it appears with the newest code of the repos it uses.
 - `intended`: the software does what it documents.
 - `duplicate`: the report or a comment names another issue in the same repo about the same problem. Put its number in `duplicate_of`.
 - `needs_private_or_large_data`: the problem cannot be shown without such data.
 - `other_os`: it happens only on macOS or Windows. The script ran on Linux.
 - `not_a_bug`: a feature request, a question or a plan.
+- `script_invalid`: the script did not test the report, see above. Accepted with any results. Needs `cause`.
 
 ## `size` and `repos`
 
@@ -76,7 +91,7 @@ Pins between the three repos do not count as a dependency change, or every upstr
 
 ## `cause`
 
-At most 1,500 characters of plain text for the reporter and the maintainer: what goes wrong and why, with the names of the files and functions. Write only what you saw in the source or in the output. If you are not sure, say so. For an outcome other than `reproduced`, give the reason for the verdict.
+At most 1,500 characters of plain text for the reporter and the maintainer: what goes wrong and why, with the names of the files and functions. Write only what you saw in the source or in the output. If you are not sure, say so. For an outcome other than `reproduced`, give the reason for the verdict. For `script_invalid`, it goes to the summary of the run, which is public too.
 
 ## `missing`
 

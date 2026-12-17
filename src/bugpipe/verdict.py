@@ -26,6 +26,19 @@ _CRATE_NAME = re.compile(r"[a-z0-9-]{1,60}")
 Kind = Literal["bug", "not_a_bug", "too_thin", "needs_private_or_large_data"]
 Target = Literal["release", "master", "upstream"]
 Status = Literal["present", "absent", "error", "unavailable"]
+Outcome = Literal[
+    "reproduced",
+    "fixed_on_master",
+    "fixed_in_release",
+    "fixed_upstream",
+    "not_reproduced",
+    "intended",
+    "duplicate",
+    "needs_private_or_large_data",
+    "other_os",
+    "not_a_bug",
+    "script_invalid",  # never published: the triage failed and is tried again
+]
 
 
 class InvalidAnswer(ValueError):
@@ -51,7 +64,7 @@ class Run:
 
 @dataclass(frozen=True)
 class Verdict:
-    outcome: str
+    outcome: Outcome
     size: str | None
     repos: tuple[str, ...]
     cause: str
@@ -60,7 +73,7 @@ class Verdict:
 
 
 _MAINTAINER_OUTCOMES = frozenset(
-    {"intended", "duplicate", "needs_private_or_large_data", "other_os"}
+    {"fixed_in_release", "intended", "duplicate", "needs_private_or_large_data", "other_os"}
 )
 
 
@@ -173,12 +186,19 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
     if outcome == "reproduced":
         if master != "present":
             raise InvalidAnswer("reproduced needs the bug present on master")
+        if upstream == "absent":
+            raise InvalidAnswer("reproduced contradicts the run on upstream, which has the fix")
         if size is None or not repos:
             raise InvalidAnswer("reproduced needs a size and at least one repo")
     elif outcome == "fixed_on_master":
         if release != "present" or master != "absent":
             raise InvalidAnswer(
                 "fixed_on_master needs the bug present in the release and absent on master"
+            )
+    elif outcome == "fixed_in_release":
+        if release != "absent" or master != "absent":
+            raise InvalidAnswer(
+                "fixed_in_release needs the bug absent in the release and on master"
             )
     elif outcome == "fixed_upstream":
         if issue_repo == "formats":
@@ -195,6 +215,8 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
             raise InvalidAnswer("not_reproduced needs the bug absent on master")
         if release == "present":
             raise InvalidAnswer("not_reproduced contradicts the run on the release")
+    if outcome in ("fixed_in_release", "script_invalid") and not data["cause"].strip():
+        raise InvalidAnswer("cause is required for this outcome")
 
     return Verdict(
         outcome=outcome,
@@ -228,4 +250,6 @@ def labels_for(v: Verdict) -> frozenset[str]:
         return frozenset({"needs-info"})
     if v.outcome in _MAINTAINER_OUTCOMES:
         return frozenset({"needs-human"})
-    return frozenset()
+    if v.outcome == "not_a_bug":
+        return frozenset()
+    raise ValueError(f"no labels for the outcome {v.outcome!r}")

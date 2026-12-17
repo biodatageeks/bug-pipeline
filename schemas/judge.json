@@ -8,13 +8,15 @@
       "enum": [
         "reproduced",
         "fixed_on_master",
+        "fixed_in_release",
         "fixed_upstream",
         "not_reproduced",
         "intended",
         "duplicate",
         "needs_private_or_large_data",
         "other_os",
-        "not_a_bug"
+        "not_a_bug",
+        "script_invalid"
       ]
     },
     "size": {"enum": ["S", "M", "L", "XL", null]},

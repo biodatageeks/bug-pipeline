@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import get_args
 
 from bugpipe import alert
-from bugpipe.comment import MARKER
+from bugpipe.comment import MARKER, script_invalid
 from bugpipe.config import load_config
 from bugpipe.github import (
     Comment,
@@ -57,6 +57,7 @@ from bugpipe.verdict import (
     parse_read,
     verdict_without_run,
 )
+from bugpipe.versions import InvalidVersions, Versions, load
 
 CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 
@@ -93,7 +94,7 @@ def main(
     args = _parser().parse_args(argv)
     try:
         args.command(args, Env(runner, now or datetime.now(UTC), sleep))
-    except (InvalidAnswer, CommandError, GhError, StateError, WrongLogin) as e:
+    except (InvalidAnswer, InvalidVersions, CommandError, GhError, StateError, WrongLogin) as e:
         print(e, file=sys.stderr)
         return 1
     return 0
@@ -129,12 +130,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--answer", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
 
-    p = add("publish", _publish)
-    p.add_argument("--read", type=Path, required=True)
-    p.add_argument("--judge", type=Path)
-    p.add_argument("--runs", type=Path, required=True)
-    p.add_argument("--run-url", required=True)
-    p.add_argument("--login", required=True)
+    for name, command in (("check-judge", _check_judge), ("publish", _publish)):
+        p = add(name, command)
+        p.add_argument("--read", type=Path, required=True)
+        p.add_argument("--judge", type=Path, required=command is _check_judge)
+        p.add_argument("--versions", type=Path, help="versions.json, needed with --judge")
+        p.add_argument("--runs", type=Path, required=True)
+        p.add_argument("--run-url", required=True)
+        p.add_argument("--login", required=True)
     p.add_argument("--dry-run", action="store_true")
 
     p = add("finish", _finish)
@@ -453,30 +456,67 @@ def _read_run(folder: Path, target: Target) -> Run:
     return Run(target, status, text("output.txt"))
 
 
-def _judged(args: argparse.Namespace, read: ReadResult) -> tuple[Verdict, list[Run]]:
+@dataclass(frozen=True)
+class Result:
+    """What the earlier jobs found, after all checks."""
+
+    verdict: Verdict
+    runs: list[Run]
+    read: ReadResult
+    versions: Versions | None
+
+
+def _result(args: argparse.Namespace) -> Result:
+    read = parse_read(_read_answer(args.read), args.repo)
     if args.judge:
+        if not args.versions:
+            raise CommandError("a judge answer needs the versions that were tested")
         runs = [_read_run(args.runs, target) for target in get_args(Target)]
-        return parse_judge(_read_answer(args.judge), runs, args.repo), runs
+        verdict = parse_judge(_read_answer(args.judge), runs, args.repo)
+        return Result(verdict, runs, read, load(args.versions, args.repo))
     verdict = verdict_without_run(read)
     if verdict is None:
         raise CommandError("a report with a script needs a judge answer")
-    return verdict, []
+    return Result(verdict, [], read, None)
+
+
+def _comment(args: argparse.Namespace, env: Env, r: Result, dry_run: bool) -> str | None:
+    if r.verdict.outcome == "script_invalid":
+        raise CommandError("the script did not test the report, so it needs a new script")
+    hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
+    return publish(
+        hub, args.repo, args.number, r.verdict, r.runs, r.read, args.run_url, dry_run, r.versions
+    )
+
+
+def _check_judge(args: argparse.Namespace, env: Env) -> None:
+    """check Claude's verdict, as `publish` does, without writing it anywhere"""
+    result = _result(args)
+    if result.verdict.outcome == "script_invalid":
+        _append("GITHUB_STEP_SUMMARY", script_invalid(result.verdict))
+    _comment(args, env, result, dry_run=True)
+    print("The verdict can be published.")
+
+
+def record_of(verdict: Verdict, text: str | None) -> str:
+    """What `finish` has to record after `publish`."""
+    if text is None:
+        return "skipped"  # the issue is triaged again when it is open again
+    return "fixed" if verdict.outcome == "fixed_in_release" else "done"
 
 
 def _publish(args: argparse.Namespace, env: Env) -> None:
     """write the verdict to the issue"""
-    read = parse_read(_read_answer(args.read), args.repo)
-    verdict, runs = _judged(args, read)
-    hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
-    text = publish(hub, args.repo, args.number, verdict, runs, read, args.run_url, args.dry_run)
+    result = _result(args)
+    verdict = result.verdict
+    text = _comment(args, env, result, args.dry_run)
     if args.dry_run:
         repos = ", ".join(verdict.repos) or "none"
         found = f"Outcome: {verdict.outcome}. Size: {verdict.size or 'none'}. Repos: {repos}."
         text = text or "Nothing would be written to this issue.\n"
         _append("GITHUB_STEP_SUMMARY", f"{found}\n\n{text}")
     else:
-        # What `finish` records. A skipped issue is triaged again when it is open again.
-        _output(result="skipped" if text is None else "done")
+        _output(result=record_of(verdict, text))
         print("Comment written." if text else "No comment written.")
 
 

@@ -13,6 +13,7 @@ import unicodedata
 from collections.abc import Sequence
 
 from bugpipe.verdict import ISSUE_REPOS, IssueRepo, ReadResult, Run, Verdict
+from bugpipe.versions import REPOS, Versions, short
 
 MARKER = "<!-- bug-pipeline:triage -->"
 
@@ -20,8 +21,8 @@ ZWSP = "\u200b"
 DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
 
 # Budgets in characters. The sum of every block stays under 20,000.
-SCRIPT_LIMIT = 8_000
-SCRIPT_BLOCK = 8_040  # the script plus both fences
+SCRIPT_LIMIT = 7_700
+SCRIPT_BLOCK = 7_740  # the script plus both fences
 OUTPUT_LIMIT = 2_000
 OUTPUT_BLOCK = 2_040
 CAUSE_BUDGET = 1_600
@@ -45,11 +46,8 @@ _STATUSES = {
     "error": "script failed",
     "unavailable": "not available",
 }
-_REPOS = {
-    "polars-bio": "polars-bio",
-    "formats": "datafusion-bio-formats",
-    "functions": "datafusion-bio-functions",
-}
+# The other repos whose code changes with the target `upstream`.
+_USES = {"polars-bio": ("formats", "functions"), "functions": ("formats",)}
 
 # For the other outcomes, the field `cause` is the reason for that verdict.
 _ABOUT_A_CAUSE = ("reproduced", "fixed_on_master", "fixed_upstream")
@@ -134,10 +132,24 @@ def _target(target: str, issue_repo: str) -> str:
 
 
 def _repo_words(repos: tuple[str, ...]) -> str:
-    return " and ".join(_REPOS[r] for r in repos)
+    return " and ".join(REPOS[r] for r in repos)
 
 
-def _opening(v: Verdict, issue_repo: str, fix_open: bool) -> str:
+def _tested(target: str, issue_repo: str, versions: Versions | None) -> str:
+    """The versions behind the name of a target, in brackets. They were checked by versions.py."""
+    found = (versions or {}).get(target) or {}
+    names = [f"`{short(found[issue_repo])}`"] if issue_repo in found else []
+    if target == "upstream":
+        uses = _USES.get(issue_repo, ())
+        names += [f"{REPOS[r]} `{short(found[r])}`" for r in uses if r in found]
+    return f" ({', '.join(names)})" if names else ""
+
+
+def _artifacts(run_url: str) -> str:
+    return f"the [artifacts of the run]({run_url}), kept for 30 days"
+
+
+def _opening(v: Verdict, issue_repo: str, fix_open: bool, versions: Versions | None) -> str:
     o = v.outcome
     if o == "reproduced":
         size = f"size {v.size} " if v.size and not fix_open else ""
@@ -149,7 +161,16 @@ def _opening(v: Verdict, issue_repo: str, fix_open: bool) -> str:
     if o == "fixed_on_master":
         return (
             "Thanks for the report. This bug is already fixed on the current master branch, "
-            f"so you will get the fix with the next release of {_REPOS[issue_repo]}."
+            f"so you will get the fix with the next release of {REPOS[issue_repo]}."
+        )
+    if o == "fixed_in_release":
+        release = ((versions or {}).get("release") or {}).get(issue_repo)
+        name = f", `{release}`" if release else ""
+        return (
+            "Thanks for the report. This problem no longer shows in the latest release of "
+            f"{REPOS[issue_repo]}{name}. Please update to it. If you still see the problem "
+            "then, reply in a comment, and the report is checked again. A maintainer will "
+            "decide what happens next."
         )
     if o == "fixed_upstream":
         if issue_repo == "functions":
@@ -200,13 +221,14 @@ def _opening(v: Verdict, issue_repo: str, fix_open: bool) -> str:
     raise ValueError(f"unknown outcome {o!r}")
 
 
-def _table(runs: list[Run], issue_repo: str) -> str:
+def _table(runs: list[Run], issue_repo: str, versions: Versions | None) -> str:
     rows = ["| Version tested | Result |", "| --- | --- |"]
     for r in runs:
         if issue_repo == "formats" and r.target == "upstream":
             continue  # nothing is upstream of formats
         try:
-            rows.append(f"| {_target(r.target, issue_repo)} | {_STATUSES[r.status]} |")
+            name = _target(r.target, issue_repo) + _tested(r.target, issue_repo, versions)
+            rows.append(f"| {name} | {_STATUSES[r.status]} |")
         except KeyError:
             raise ValueError(f"unknown run {r.target!r} / {r.status!r}") from None
     return "\n".join(rows)
@@ -230,7 +252,7 @@ def _missing(items: tuple[str, ...], run_url: str) -> str:
     skipped = len([i for i in items if " ".join(i.split())]) - shown
     out = "**What is missing:**\n" + "\n".join(lines) if lines else ""
     if lines and skipped:
-        out += f"\n\nThe list was shortened; the full text is in the [run log]({run_url})."
+        out += f"\n\nThe list was shortened; the full text is in {_artifacts(run_url)}."
     return out
 
 
@@ -252,7 +274,7 @@ def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str
         if cut:
             parts.append(
                 f"Only the first {len(content)} characters are shown. "
-                f"The rest is in the [run log]({run_url})."
+                f"The rest is in {_artifacts(run_url)}."
             )
         parts.append(_block(content, lang))
     for r in runs:
@@ -266,7 +288,7 @@ def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str
         if cut:
             parts.append(
                 f"Only the last {len(content)} characters are shown. "
-                f"The start is in the [run log]({run_url})."
+                f"The start is in {_artifacts(run_url)}."
             )
         parts.append(_block(content))
     if not parts:
@@ -282,18 +304,19 @@ def render(
     run_url: str,
     issue_repo: IssueRepo,
     fix_prs: Sequence[int] = (),
+    versions: Versions | None = None,
 ) -> str:
     """The comment text. `fix_prs` are open pull requests in the repo of the issue."""
     if issue_repo not in ISSUE_REPOS:
         raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
-    sections = [MARKER, _opening(v, issue_repo, bool(fix_prs))]
+    sections = [MARKER, _opening(v, issue_repo, bool(fix_prs), versions)]
     if fix_prs:
         sections.append(_open_fixes(fix_prs))
     if runs:
-        sections.append(_table(runs, issue_repo))
+        sections.append(_table(runs, issue_repo, versions))
     if v.cause.strip():
         cause, cut = _plain(v.cause, CAUSE_BUDGET)
-        note = f" (shortened; the full text is in the [run log]({run_url}))" if cut else ""
+        note = f" (shortened; the full text is in {_artifacts(run_url)})" if cut else ""
         label = "Likely cause" if v.outcome in _ABOUT_A_CAUSE else "Why"
         sections.append(f"**{label}:** {cause}{note}")
     if v.missing:
@@ -306,3 +329,9 @@ def render(
     sections.append(f"Details: [run log]({run_url})")
     sections.append(DISCLAIMER)
     return "\n\n".join(sections) + "\n"
+
+
+def script_invalid(v: Verdict) -> str:
+    """For the summary of the run: why the result of the script is not published."""
+    cause, _ = _plain(v.cause, CAUSE_BUDGET)
+    return f"The script did not test the report, so nothing is published.\n\n**Why:** {cause}\n"

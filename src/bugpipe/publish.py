@@ -10,6 +10,7 @@ from collections.abc import Set
 from bugpipe.comment import DISCLAIMER, MARKER, render
 from bugpipe.github import TRIAGE_LABELS, GitHub, Issue
 from bugpipe.verdict import IssueRepo, ReadResult, Run, Verdict, labels_for
+from bugpipe.versions import Versions
 
 
 def skip_reason(issue: Issue) -> str | None:
@@ -36,6 +37,7 @@ def publish(
     read: ReadResult,
     run_url: str,
     dry_run: bool,
+    versions: Versions | None = None,
 ) -> str | None:
     """Write the verdict to the issue and return the comment text.
 
@@ -51,16 +53,17 @@ def publish(
     fix_prs = gh.open_fix_prs(repo, n) if verdict.outcome == "reproduced" else []
     if fix_prs:
         labels = frozenset(label for label in labels if not label.startswith("size:"))
-    text = render(verdict, runs, read, run_url, repo, fix_prs)
-    if verdict.outcome == "not_a_bug" and gh.own_comment(repo, n, MARKER) is None:
+    text = render(verdict, runs, read, run_url, repo, fix_prs, versions)
+    repeated = gh.own_comment(repo, n, MARKER) is not None
+    add, remove = _label_changes(issue, labels, repeated)
+    if verdict.outcome == "not_a_bug" and not repeated:
         text = ""  # only an earlier comment that is now wrong needs a correction
     if dry_run:
-        add, remove = _label_changes(issue, labels)
         return (
             f"Labels to add: {_words(add)}. Labels to remove: {_words(remove)}.\n\n"
             f"{text or 'No comment would be posted.'}"
         )
-    _write(gh, repo, n, issue, text, labels)
+    _write(gh, repo, n, text, add, remove)
     return text
 
 
@@ -78,19 +81,27 @@ def give_up(gh: GitHub, repo: IssueRepo, n: int, run_url: str) -> bool:
             DISCLAIMER,
         ]
     )
-    _write(gh, repo, n, issue, text + "\n", frozenset({"needs-human"}))
+    repeated = gh.own_comment(repo, n, MARKER) is not None
+    _write(gh, repo, n, text + "\n", *_label_changes(issue, {"needs-human"}, repeated))
     return True
 
 
-def _label_changes(issue: Issue, labels: Set[str]) -> tuple[Set[str], Set[str]]:
-    """The labels to add and to remove, so that `labels` are the only triage labels."""
-    return labels - issue.labels, (issue.labels & TRIAGE_LABELS) - labels
+def _label_changes(
+    issue: Issue, labels: Set[str], repeated: bool
+) -> tuple[Set[str], Set[str]]:
+    """The labels to add and to remove.
+
+    Only a repeated triage, which finds an earlier comment of ours, replaces triage
+    labels. At the first one, a maintainer has set them by hand.
+    """
+    old = issue.labels & TRIAGE_LABELS if repeated else frozenset()
+    return labels - issue.labels, old - labels
 
 
-def _write(gh: GitHub, repo: str, n: int, issue: Issue, text: str, labels: Set[str]) -> None:
+def _write(gh: GitHub, repo: str, n: int, text: str, add: Set[str], remove: Set[str]) -> None:
     if text:
         gh.upsert_comment(repo, n, MARKER, text)
-    gh.set_labels(repo, n, *_label_changes(issue, labels))
+    gh.set_labels(repo, n, add, remove)
 
 
 def _words(labels: Set[str]) -> str:

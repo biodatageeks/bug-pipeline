@@ -55,6 +55,51 @@ def test_reproduced_needs_master_present_not_just_release():
         parse_judge(judge(), [Run("release", "present", ""), Run("master", "absent", "")], PB)
 
 
+@pytest.mark.parametrize("upstream", ["present", "error", "unavailable"])
+def test_reproduced_does_not_need_upstream(upstream):
+    runs = [*RUNS[:2], Run("upstream", upstream, "")]
+    assert parse_judge(judge(), runs, PB).outcome == "reproduced"
+
+
+def test_reproduced_is_refused_when_upstream_has_the_fix():
+    runs = [*RUNS[:2], Run("upstream", "absent", "")]
+    with pytest.raises(InvalidAnswer, match="upstream"):
+        parse_judge(judge(), runs, PB)
+
+
+@pytest.mark.parametrize("release", ["present", "absent", "error", "unavailable"])
+@pytest.mark.parametrize("master", ["present", "absent", "error", "unavailable"])
+def test_a_script_that_tests_nothing_is_accepted_with_any_result(release, master):
+    runs = [Run("release", release, ""), Run("master", master, "")]
+    answer = judge(outcome="script_invalid", size=None, repos=[], cause="never reached the reader")
+    v = parse_judge(answer, runs, PB)
+    assert (v.outcome, v.cause) == ("script_invalid", "never reached the reader")
+
+
+@pytest.mark.parametrize("outcome", ["script_invalid", "fixed_in_release"])
+@pytest.mark.parametrize("cause", ["", " \n"])
+def test_outcomes_that_need_a_reason(outcome, cause):
+    runs = [Run("release", "absent", ""), Run("master", "absent", "")]
+    with pytest.raises(InvalidAnswer, match="cause"):
+        parse_judge(judge(outcome=outcome, size=None, repos=[], cause=cause), runs, PB)
+
+
+@pytest.mark.parametrize("repo", ["polars-bio", "formats", "functions"])
+def test_fixed_in_release(repo):
+    runs = [Run("release", "absent", ""), Run("master", "absent", "")]
+    v = parse_judge(judge(outcome="fixed_in_release", size=None, repos=[]), runs, repo)
+    assert labels_for(v) == {"needs-human"}
+
+
+@pytest.mark.parametrize("other", ["present", "error", "unavailable", None])
+@pytest.mark.parametrize("target", ["release", "master"])
+def test_fixed_in_release_must_agree_with_runs(target, other):
+    status = {"release": "absent", "master": "absent"} | {target: other}
+    runs = [Run(t, s, "") for t, s in status.items() if s]
+    with pytest.raises(InvalidAnswer, match="fixed_in_release"):
+        parse_judge(judge(outcome="fixed_in_release", size=None, repos=[]), runs, PB)
+
+
 def test_fixed_on_master():
     runs = [Run("release", "present", ""), Run("master", "absent", "")]
     v = parse_judge(judge(outcome="fixed_on_master", size=None, repos=[]), runs, PB)

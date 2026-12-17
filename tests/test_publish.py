@@ -104,7 +104,8 @@ def test_dry_run_writes_nothing():
 
 
 def test_dry_run_lists_the_labels_first():
-    gh = FakeGitHub(issue=issue(labels=frozenset({"bug", "confirmed", "size:M", "needs-info"})))
+    labels = frozenset({"bug", "confirmed", "size:M", "needs-info"})
+    gh = FakeGitHub(issue=issue(labels=labels), comments=[OLD])
     text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=True)
     first, rest = text.split("\n\n", 1)
     assert first == "Labels to add: repo:formats, size:S. Labels to remove: needs-info, size:M."
@@ -113,10 +114,48 @@ def test_dry_run_lists_the_labels_first():
 
 
 def test_every_other_triage_label_is_removed():
-    gh = FakeGitHub(issue=issue(labels=frozenset(ALL_LABELS | {"bug", "size:XS"})))
+    labels = frozenset(ALL_LABELS | {"bug", "size:XS"})
+    gh = FakeGitHub(issue=issue(labels=labels), comments=[OLD])
     publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert gh.labels == {"bug", "size:XS", "confirmed", "size:S", "repo:formats"}
     assert gh.writes == WRITES
+
+
+def test_labels_set_by_hand_stay_at_the_first_triage():
+    labels = frozenset({"bug", "confirmed", "size:L", "needs-info"})
+    gh = FakeGitHub(issue=issue(labels=labels))
+    text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=True)
+    assert "Labels to remove: none." in text
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert gh.removed == set() and gh.labels == labels | {"size:S", "repo:formats"}
+    # Now there is a comment of ours, so the next triage replaces the labels.
+    publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
+    assert gh.labels == {"bug", "confirmed", "size:S", "repo:formats"}
+
+
+def test_not_a_bug_and_giving_up_leave_labels_set_by_hand():
+    labels = frozenset({"confirmed", "size:L"})
+    gh = FakeGitHub(issue=issue(labels=labels))
+    publish(gh, "formats", 299, NOT_A_BUG, [], READ, URL, dry_run=False)
+    assert gh.labels == labels
+    give_up(gh, "formats", 299, URL)
+    assert gh.labels == labels | {"needs-human"}
+
+
+def test_a_script_that_tests_nothing_is_never_published():
+    gh = FakeGitHub(issue=issue(), comments=[OLD])
+    for dry_run in (False, True):
+        with pytest.raises(ValueError):
+            verdict = replace(VERDICT, outcome="script_invalid")
+            publish(gh, "formats", 299, verdict, RUNS, READ, URL, dry_run=dry_run)
+    assert gh.writes == []
+
+
+def test_the_versions_are_in_the_comment():
+    gh = FakeGitHub(issue=issue())
+    versions = {"release": {"formats": "v1.17.1"}, "master": {"formats": "a" * 40}, "upstream": None}
+    text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False, versions=versions)
+    assert "`v1.17.1`" in text and "`aaaaaaa`" in text
 
 
 def test_comment_comes_before_labels():
@@ -127,7 +166,7 @@ def test_comment_comes_before_labels():
 
 def test_a_second_run_finishes_a_half_finished_one():
     labels = frozenset({"bug", "needs-info"})
-    broken, smooth = FakeGitHub(issue=issue(labels=labels)), FakeGitHub(issue=issue(labels=labels))
+    broken, smooth = (FakeGitHub(issue=issue(labels=labels), comments=[OLD]) for _ in range(2))
     broken.labels_fail = True
     with pytest.raises(GhError):
         publish(broken, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
@@ -151,7 +190,7 @@ def test_writes_go_to_the_requested_number():
 
 
 def test_an_open_fix_means_no_size():
-    gh = FakeGitHub(issue=issue(labels=frozenset({"size:M"})), fix_prs=[301])
+    gh = FakeGitHub(issue=issue(labels=frozenset({"size:M"})), comments=[OLD], fix_prs=[301])
     text = publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=False)
     assert gh.labels == {"confirmed", "repo:formats"}
     assert "#301" in text and "size" not in text
