@@ -1,0 +1,51 @@
+# Setup
+
+Every setting the pipeline needs outside the code, as made on 2026-12-17. No secret value belongs in this file.
+
+## GitHub App
+
+`biodatageeks-bug-pipeline` (app id 6262214), without a webhook. It writes the comments and labels, so that they do
+not appear under a person's name.
+
+- Repository permissions: Contents, Issues, Pull requests and Checks: read and write. Actions and Commit statuses: read.
+- No Workflows permission: the pipeline must not change workflow files.
+- Installed on selected repositories only: `bug-pipeline`, `polars-bio`, `datafusion-bio-formats` and
+  `datafusion-bio-functions`.
+
+## This repository
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Secret | `PR_APP_ID` | the id of the App |
+| Secret | `PR_APP_KEY` | a private key of the App |
+| Secret | `CLAUDE_CODE_OAUTH_TOKEN` | made with `claude setup-token`, used only here |
+| Variable | `PIPELINE_ENABLED` | `false`; only `true` lets the pipeline start work |
+| Variable | `TRIAGE_SINCE` | not set yet; a UTC time, older issues are left alone |
+
+The workflow token is read-only by default. Each job asks for the rights it needs.
+
+Set a secret with `gh secret set NAME -R biodatageeks/bug-pipeline`, which asks for the value, so that it does not end
+up in the history of the shell. To replace the App's key, make a new one in the App's settings, set the secret, and
+delete the old key there.
+
+The secrets exist in this repository only, never in the three source repositories.
+
+## The three source repositories
+
+- Labels, the same in all three: `confirmed`, `needs-info`, `fixed-on-master`, `needs-human`, `pipeline:skip`,
+  `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`.
+- `master` of `datafusion-bio-formats` is protected: one approval, no force push, no deletion. Admins can bypass it.
+  Its release workflow pushes the version change to `master` with the workflow's own token, and that push is now refused.
+- No workflow of the pipeline is stored there. Issues are found by the timer in this repository.
+
+## Codex
+
+Codex refuses a review that the App asks for, see [check-results.md](check-results.md). Triage does not use Codex.
+
+## Stop everything
+
+```
+gh variable set PIPELINE_ENABLED -R biodatageeks/bug-pipeline --body false
+```
+
+To keep the pipeline away from one issue, give that issue the label `pipeline:skip`.
