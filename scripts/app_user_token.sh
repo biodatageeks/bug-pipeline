@@ -12,18 +12,26 @@ set +x # a trace would show the token
 set -euo pipefail
 
 repo=biodatageeks/bug-pipeline secret=CODEX_REQUEST_TOKEN
-url=${LOGIN_URL:-https://github.com} # the tests use another one
+url=https://github.com
+revoke=". There may be a token that is not stored: revoke it at https://github.com/settings/apps/authorizations"
+hint= # $revoke, set as soon as there may be a token
 
 fail() {
-  echo "app_user_token.sh: $1" >&2
+  echo "app_user_token.sh: $1$hint" >&2
   exit 1
 }
 
-# post <path> <form data>: the data goes through stdin, because others can see a command line
+# Only for the tests, and only a server on this machine.
+if [ -n "${APP_USER_TOKEN_TEST_URL:-}" ]; then
+  url=$APP_USER_TOKEN_TEST_URL
+  if [[ ! $url =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then fail "APP_USER_TOKEN_TEST_URL is only for the tests"; fi
+fi
+
+# post <path> <form data>: the data goes through stdin, because others can see a command line.
+# -q comes first and skips ~/.curlrc, where a trace could be switched on.
 post() {
   printf '%s' "$2" |
-    curl --silent --fail --max-time 30 -H "Accept: application/json" --data @- "$url$1" ||
-    fail "GitHub did not answer as expected"
+    curl -q --silent --fail --max-time 30 -H "Accept: application/json" --data @- "$url$1"
 }
 
 # field <name>: one value of $answer, empty if there is none
@@ -50,7 +58,7 @@ client=$1
 # Before the code is shown, so that no token is made that cannot be stored.
 gh secret list -R "$repo" >/dev/null || fail "gh may not set secrets in $repo"
 
-answer=$(post /login/device/code "client_id=$client")
+answer=$(post /login/device/code "client_id=$client") || fail "GitHub did not answer as expected"
 error=$(field error)
 if [ -n "$error" ]; then known_error "$error"; fi
 device=$(field device_code) code=$(field user_code) page=$(field verification_uri)
@@ -62,12 +70,19 @@ fi
 echo "Open $page and enter the code $code"
 echo "Waiting for you to confirm it ..."
 
+failed=0
 while true; do
   left=$((left - interval))
   if [ "$left" -lt 0 ]; then fail "the code is too old, start again"; fi
   sleep "$interval"
-  answer=$(post /login/oauth/access_token \
-    "client_id=$client&device_code=$device&grant_type=urn:ietf:params:oauth:grant-type:device_code")
+  if ! answer=$(post /login/oauth/access_token \
+    "client_id=$client&device_code=$device&grant_type=urn:ietf:params:oauth:grant-type:device_code"); then
+    # The answer that was lost may have been the token.
+    hint=$revoke failed=$((failed + 1))
+    if [ "$failed" -ge 3 ]; then fail "GitHub did not answer as expected, three times in a row"; fi
+    continue
+  fi
+  failed=0
   error=$(field error)
   case $error in
     "") break ;;
@@ -81,6 +96,7 @@ while true; do
 done
 
 if [ -z "$(field access_token)" ]; then fail "GitHub gave no token"; fi
+hint=$revoke
 if [ -n "$(field expires_in)" ]; then
   fail "the token expires. Switch off the expiry of user tokens in the App's settings, then start again"
 fi

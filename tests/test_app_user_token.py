@@ -64,6 +64,9 @@ def run(server, tmp_path):
         (bin_dir / name).write_text(f"#!/bin/sh\n{code}\n")
         (bin_dir / name).chmod(0o755)
 
+    # A trace that somebody has switched on for curl would write the token to a file.
+    (tmp_path / ".curlrc").write_text(f'trace-ascii = "{tmp_path}/trace"\n')
+
     def _run(*answers, args=("Iv23made-up",), shell=("bash",), **env):
         server.answers[:] = answers
         done = subprocess.run(
@@ -71,7 +74,8 @@ def run(server, tmp_path):
             env={
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "OUT": str(tmp_path),
-                "LOGIN_URL": f"http://127.0.0.1:{server.server_port}",
+                "HOME": str(tmp_path),
+                "APP_USER_TOKEN_TEST_URL": f"http://127.0.0.1:{server.server_port}",
                 **env,
             },
             capture_output=True,
@@ -81,6 +85,7 @@ def run(server, tmp_path):
         # Whatever happens, neither code that is worth something is shown.
         assert TOKEN not in done.stdout + done.stderr
         assert DEVICE_CODE not in done.stdout + done.stderr
+        assert not (tmp_path / "trace").exists()
         return done
 
     return _run
@@ -134,7 +139,8 @@ def test_it_slows_down_when_asked(run, tmp_path):
         ([START, {**GRANTED, "expires_in": 28800, "refresh_token": "ghr_x"}], "expires"),
         ([START, {"error": f"odd {TOKEN}"}], "GitHub did not"),
         ([500], "GitHub did not"),
-        ([START, 500], "GitHub did not"),
+        ([START, 500, 500, 500], "GitHub did not"),
+        ([START, 500, {"error": "incorrect_device_code"}], "incorrect_device_code"),
     ],
 )
 def test_no_secret_is_set(run, tmp_path, answers, reason):
@@ -142,6 +148,38 @@ def test_no_secret_is_set(run, tmp_path, answers, reason):
     assert done.returncode != 0
     assert reason in done.stderr
     assert not (tmp_path / "secret").exists()
+
+
+def test_a_short_network_failure_is_survived(run, server, tmp_path):
+    assert run(START, 500, 502, PENDING, 500, 500, GRANTED).returncode == 0
+    assert (tmp_path / "secret").read_text() == TOKEN
+    assert len(server.asked) == 1 + 6
+
+
+@pytest.mark.parametrize(
+    "answers, env",
+    [
+        ([START, {**GRANTED, "expires_in": 28800}], {}),
+        ([START, GRANTED], {"SET_EXIT": "1"}),
+        ([START, 500, 500, 500], {}),  # the token may be in an answer that was lost
+        ([START, 500, {"error": "incorrect_device_code"}], {}),
+    ],
+)
+def test_a_token_that_is_not_stored_must_be_revoked(run, answers, env):
+    assert "https://github.com/settings/apps/authorizations" in run(*answers, **env).stderr
+
+
+def test_nothing_to_revoke_if_no_token_was_made(run):
+    assert "revoke" not in run(START, {"error": "access_denied"}).stderr
+
+
+@pytest.mark.parametrize(
+    "url", ["https://example.com", "http://127.0.0.1.example.com:80", "http://127.0.0.1:80@example.com"]
+)
+def test_the_test_server_is_on_this_machine(run, tmp_path, url):
+    done = run(START, GRANTED, APP_USER_TOKEN_TEST_URL=url)
+    assert done.returncode != 0 and "APP_USER_TOKEN_TEST_URL" in done.stderr
+    assert not (tmp_path / "gh_args").exists()
 
 
 def test_it_stops_when_the_code_is_too_old(run, server, tmp_path):
