@@ -1,0 +1,89 @@
+name: rust-real-run
+
+# Temporary: times repro/run-rust.sh on the real crates. Removed again before
+# this branch is merged.
+
+on:
+  push:
+    branches: [task-7b-rust]
+
+permissions: {}
+
+jobs:
+  real-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: biodatageeks/datafusion-bio-functions
+            crate: bio-function-vep
+            expected: absent
+            program: |
+              use datafusion_bio_function_vep::cache_builder::CacheFormat;
+              fn main() {
+                  let format = CacheFormat::parse("parquet").unwrap();
+                  println!("{}", format.as_str());
+                  assert_eq!(format.as_str(), "parquet");
+              }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ matrix.repo }}
+          path: target-repo
+      - name: Build the image
+        run: |
+          nproc
+          df -h /
+          time docker build -q -t bug-pipeline-repro-rust repro/rust
+          docker images bug-pipeline-repro-rust
+      - name: Run it
+        env:
+          CRATE: ${{ matrix.crate }}
+          EXPECTED: ${{ matrix.expected }}
+          PROGRAM: ${{ matrix.program }}
+        run: |
+          git -C target-repo rev-parse HEAD
+          printf '%s' "$PROGRAM" >program.rs
+          docker events --filter type=container --filter event=start --filter event=die \
+            --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' >events.txt &
+          events=$!
+          (while sleep 1; do
+            echo "$(df --output=avail -BM / | tail -1) $(docker ps --format '{{.Names}}' | tr '\n' ' ')"
+          done) >disk.txt &
+          disk=$!
+          echo "free before: $(df --output=avail -BM / | tail -1)"
+          time repro/run-rust.sh target-repo "$CRATE" program.rs 2 out
+          echo "free after: $(df --output=avail -BM / | tail -1)"
+          kill "$events" "$disk"
+          cat events.txt
+          echo "lowest free space: $(sort -n disk.txt | head -1)"
+          for step in fetch crate compile script; do
+            echo "lowest during $step: $(grep -- "-$step" disk.txt | sort -n | head -1)"
+          done
+          echo "left in Docker: $(docker ps -aq | wc -l) containers, $(docker volume ls -q | wc -l) volumes"
+          git -C target-repo status --short
+          echo "status: $(cat out/status)"
+          cat out/output.txt
+          [ "$(cat out/status)" = "$EXPECTED" ]
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run pytest -q
+      - run: uv run pytest -m docker -q --durations=15
+      - run: uv run actionlint
