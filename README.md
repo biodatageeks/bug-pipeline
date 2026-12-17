@@ -34,7 +34,7 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 
 - `src/bugpipe/` - the Python package with the pipeline logic.
 - `tests/` - unit tests for the package.
-- `repro/` - runs a reproduction script in a locked-down container (`run.sh`) and the image for it.
+- `repro/` - runs a reproduction in locked-down containers, and the images for it: a Python script against polars-bio (`run.sh`), or a Rust program against a crate of the other two repositories (`run-rust.sh`).
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
 - `config/` - the limits (`pipeline.toml`) and what Claude may not read (`claude-settings.json`).
@@ -49,7 +49,7 @@ uv run pytest -q
 uv run actionlint
 ```
 
-The tests that run real containers need Docker and a network connection. They build the image `bug-pipeline-repro`:
+The tests that run real containers need Docker and a network connection. They build the images `bug-pipeline-repro` and `bug-pipeline-repro-rust`:
 
 ```
 uv run pytest -m docker -q
