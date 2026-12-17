@@ -6,7 +6,8 @@ name: scan
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    # Not at full tens, when GitHub is busy and delays or skips timers.
+    - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
 
 permissions: {}

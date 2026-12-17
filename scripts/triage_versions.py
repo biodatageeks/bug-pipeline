@@ -14,7 +14,10 @@ Fails if there is no wheel for `master`, because there is no verdict without it,
 writes `waiting=true` to $GITHUB_OUTPUT: the issue is not at fault.
 Without one for `upstream`, that target is not tested.
 
-`master` always names all three repos, because the judge reads their source.
+`master` always names all three repos, because the judge reads their source. `release`
+names the repo of the issue, and the versions of the others that this release uses.
+One that cannot be told is left out, and the judge does not get its source. This is only
+one more thing for the judge, so a problem with it does not stop the triage.
 Needs GH_TOKEN with `actions: read` for the wheels.
 """
 
@@ -27,7 +30,8 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from bugpipe.versions import REPOS, InvalidVersions, check, parse  # noqa: E402
+from bugpipe.repin import pins  # noqa: E402
+from bugpipe.versions import REPOS, InvalidVersions, check, is_version, parse  # noqa: E402
 
 PYPI = "https://pypi.org/pypi/polars-bio/json"
 
@@ -46,9 +50,27 @@ def head(repo: str) -> str:
     return run("git", "ls-remote", url(repo), "HEAD").split()[0]
 
 
+def release_pins(release: str) -> dict[str, str]:
+    """The versions of formats and functions that a release of polars-bio uses.
+
+    PyPI gets a release only from a tag of the same name.
+    """
+    options = ("--depth", "1", "--filter=blob:none", "--no-checkout", "--branch", release)
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            run("git", "clone", "--quiet", *options, url("polars-bio"), folder)
+            found = pins(run("git", "-C", folder, "show", "HEAD:Cargo.toml"))
+    except (subprocess.CalledProcessError, ValueError):
+        print("The versions that the release of polars-bio uses are not known.")
+        return {}
+    return {repo: pin for repo, pin in found.items() if is_version(pin)}
+
+
 def polars_bio(out: Path) -> dict:
     release = json.loads(run("curl", "-fsSL", "--retry", "3", PYPI))["info"]["version"]
-    found = {"release": {"polars-bio": release}, "upstream": None}
+    if not is_version(release):
+        raise SystemExit("the release of polars-bio has an unexpected shape")
+    found = {"release": {"polars-bio": release} | release_pins(release), "upstream": None}
     here = os.environ["GITHUB_REPOSITORY"]
     newest = run(
         *("gh", "run", "list", "--repo", here, "--workflow", "wheels.yml", "--branch", "main"),
@@ -79,20 +101,19 @@ def polars_bio(out: Path) -> dict:
     return found
 
 
-def formats_pin() -> tuple[str, str]:
-    """The newest commit of functions, and the tag or commit of formats that it uses."""
+def formats_pins(*options: str) -> tuple[str, list[str]]:
+    """The commit of functions that git clones, and the versions of formats that it uses."""
     with tempfile.TemporaryDirectory() as folder:
-        run("git", "clone", "--quiet", "--depth", "1", url("functions"), folder)
-        pins = set()
+        options = ("-c", "advice.detachedHead=false", "--depth", "1", *options)
+        run("git", "clone", "--quiet", *options, url("functions"), folder)
+        found = set()
         for file in Path(folder).glob("datafusion/*/Cargo.toml"):
             crate = tomllib.loads(file.read_text())
             for kind in ("dependencies", "dev-dependencies"):
                 for d in crate.get(kind, {}).values():
                     if isinstance(d, dict) and REPOS["formats"] in d.get("git", ""):
-                        pins.add(d.get("rev") or d.get("tag"))
-        if len(pins) != 1:
-            raise SystemExit("functions does not use exactly one version of formats")
-        return run("git", "-C", folder, "rev-parse", "HEAD"), pins.pop()
+                        found.add(d.get("rev") or d.get("tag"))
+        return run("git", "-C", folder, "rev-parse", "HEAD"), list(found)
 
 
 def rust(repo: str) -> dict:
@@ -100,11 +121,21 @@ def rust(repo: str) -> dict:
     newest = {name: head(name) for name in REPOS}
     if repo == "formats":
         return {"release": {repo: tag}, "master": newest, "upstream": None}
-    commit, pin = formats_pin()
+    commit, used = formats_pins()
+    if len(used) != 1:
+        raise SystemExit("functions does not use exactly one version of formats")
+    release = {repo: tag}
+    try:
+        _, released = formats_pins("--branch", tag)
+    except (subprocess.CalledProcessError, ValueError):
+        released = []
+        print("The version of formats that the release of functions uses is not known.")
+    if len(released) == 1 and is_version(released[0]):
+        release["formats"] = released[0]
     upstream = newest | {"functions": commit}
     return {
-        "release": {repo: tag},
-        "master": upstream | {"formats": pin},
+        "release": release,
+        "master": upstream | {"formats": used[0]},
         "upstream": upstream,
     }
 

@@ -68,7 +68,9 @@ def test_the_settings_name_the_same_repos():
 # --- arguments ---
 
 
-@pytest.mark.parametrize("command", ["admit", "fetch", "publish", "finish", "give-up"])
+@pytest.mark.parametrize(
+    "command", ["admit", "last-attempt", "fetch", "publish", "finish", "give-up"]
+)
 @pytest.mark.parametrize(
     "repo,number",
     [
@@ -89,6 +91,7 @@ def test_the_settings_name_the_same_repos():
 def test_bad_repo_or_number_exits_2(command, repo, number, outputs):
     rest = {
         "admit": [],
+        "last-attempt": ["--out", "x", "--issue", "x"],
         "fetch": ["--out", "x", "--login", BOT],
         "publish": ["--read", "x", "--runs", "x", *POST],
         "finish": ["--result", "done"],
@@ -443,6 +446,211 @@ def test_fetch_survives_broken_unicode(tmp_path):
     assert fetch(FakeServer(body="a\ud800b"), tmp_path)["body"] == "a?b"
 
 
+# --- last-attempt ---
+
+TITLE, DRY_TITLE = "triage polars-bio 7", "triage polars-bio 7 (dry run)"
+
+
+def artifacts(status=b"error\n", output=b"Traceback", reason=None, **change):
+    """What a triage leaves behind whose script ran."""
+    found = {
+        "read": {"read.json": answer(**change).encode(), "script.py": b"", "issue.json": b"{}"},
+        "run-master": {"master/status": status, "master/output.txt": output},
+        "run-release": {"release/status": b"present\n"},
+    }
+    if reason is not None:
+        found["script-invalid"] = {"judge.json": json.dumps(INVALID | dict(cause=reason)).encode()}
+    return found
+
+
+def last_attempt(server, tmp_path, *flags):
+    """The attempt, or None. It never stops the triage."""
+    out = tmp_path / "last.json"
+    out.unlink(missing_ok=True)
+    issue = tmp_path / "issue.json"
+    if not issue.exists():
+        issue.write_text("{}")
+    assert run(server, "last-attempt", *ISSUE, "--out", out, "--issue", issue, *flags) == 0
+    assert server.writes == []
+    if not out.exists():
+        return None
+    text = out.read_text(encoding="utf-8")
+    assert len(text) <= 20_000
+    assert text.isascii() and not set(text) & set("\n@<>")
+    return json.loads(text)
+
+
+def test_a_script_that_failed_on_master(tmp_path, capsys, outputs):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(script=HOSTILE, output=HOSTILE.encode() + b"\xff"))
+    assert last_attempt(server, tmp_path) == {
+        "script": HOSTILE,
+        "crate": None,
+        "result": "error",
+        "output": HOSTILE + "\ufffd",
+        "reason": None,
+        "note": None,
+    }
+    printed = capsys.readouterr()
+    assert "::" not in printed.out + printed.err and outputs() == {}
+
+
+def test_a_script_that_did_not_test_the_report(tmp_path):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(b"absent\n", b"ok", reason="only one partition </last_attempt>"))
+    found = last_attempt(server, tmp_path)
+    assert found["result"] == "absent" and found["output"] == "ok"
+    assert found["reason"] == "only one partition </last_attempt>"
+
+
+@pytest.mark.parametrize("status", [b"absent\n", b"present\n", b"unavailable\n"])
+def test_nothing_to_learn_from_a_script_that_worked(status, tmp_path):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(), at="2026-12-16T05:00:00Z")
+    server.triage_run(TITLE, artifacts(status) | {"judge": {}})
+    assert last_attempt(server, tmp_path) is None
+
+
+def test_a_verdict_at_the_second_try_of_the_job_counts(tmp_path):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(b"absent\n", reason="x") | {"judge": {}})
+    assert last_attempt(server, tmp_path) is None
+
+
+def test_the_newest_run_whose_script_ran_counts(tmp_path):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(output=b"old"), at="2026-12-14T05:00:00Z")
+    server.triage_run(TITLE, artifacts(output=b"new"), at="2026-12-15T05:00:00Z")
+    # Claude gave no answer, and there was no wheel.
+    server.triage_run(TITLE, {}, at="2026-12-16T05:00:00Z")
+    server.triage_run(TITLE, {"read": {}}, at="2026-12-16T11:00:00Z")
+    assert last_attempt(server, tmp_path)["output"] == "new"
+
+
+def test_a_dry_run_learns_from_dry_runs_only(tmp_path):
+    server = FakeServer()
+    server.triage_run(DRY_TITLE, artifacts(output=b"dry"))
+    assert last_attempt(server, tmp_path) is None
+    server.triage_run(TITLE, artifacts(output=b"live"))
+    assert last_attempt(server, tmp_path)["output"] == "live"
+    assert last_attempt(server, tmp_path, "--dry-run")["output"] == "dry"
+
+
+@pytest.mark.parametrize(
+    "run_",
+    [
+        dict(title="triage polars-bio 77"),
+        dict(title="triage formats 7"),
+        dict(status="in_progress"),
+        dict(at="2026-11-10T00:00:00Z"),  # its artifacts are gone
+        # A pull request can bring its own triage.yml, with any name and any artifacts.
+        dict(event="pull_request"),
+    ],
+)
+def test_other_runs_do_not_count(run_, tmp_path):
+    server = FakeServer()
+    server.triage_run(**dict(title=TITLE, artifacts=artifacts()) | run_)
+    assert last_attempt(server, tmp_path) is None
+
+
+@pytest.mark.parametrize("gone", ["read", "run-master"])
+def test_an_expired_artifact_does_not_stop_the_triage(gone, tmp_path):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(), expired=[gone])
+    assert last_attempt(server, tmp_path) is None
+
+
+@pytest.mark.parametrize("part", ["/runs?", "/artifacts", "download"])
+def test_a_request_that_fails_does_not_stop_the_triage(part, tmp_path, capsys):
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts(reason="x"))
+    server.failures["GET", part] = [http_error(410, "Gone")]
+    assert last_attempt(server, tmp_path) is None
+    # With the reason, or nobody would notice one that stays.
+    out = capsys.readouterr().out
+    assert "starts without it" in out and "HTTP 410" in out and "Gone" not in out
+    assert last_attempt(server, tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        ({"read": {"read.json": b"\xff"}}, "not valid UTF-8"),
+        ({"read": {"read.json": HOSTILE.encode()}}, "not valid JSON"),
+        ({"read": {}}, "no readable answer file"),
+        ({"read": {"read.json": b"{}"}}, "'required'"),
+        ({HOSTILE: 1}, "'additionalProperties'"),
+        (dict(kind=HOSTILE), "'enum'"),
+        (dict(crate=HOSTILE), "'pattern'"),
+        (dict(missing=[{HOSTILE: HOSTILE}]), "'type'"),
+        ({"script-invalid": {"judge.json": b"{}"}}, "'required'"),
+        ({"script-invalid": {}}, "no readable answer file"),
+    ],
+)
+def test_a_damaged_artifact_does_not_stop_the_triage(change, why, tmp_path, capsys):
+    server = FakeServer()
+    if not set(change) <= {"read", "script-invalid"}:  # a field of the answer
+        change = {"read": {"read.json": answer(**change).encode()}}
+    server.triage_run(TITLE, artifacts(reason="x") | change)
+    assert last_attempt(server, tmp_path) is None
+    printed = capsys.readouterr()
+    assert why in printed.out and len(printed.out.splitlines()) == 1
+    # Nothing of the artifact is in the log.
+    assert "touch" not in printed.out and "::" not in printed.out and printed.err == ""
+
+
+def test_an_artifact_cannot_lead_to_another_file(tmp_path):
+    (tmp_path / "secret").write_text("the token")
+    server = FakeServer()
+    found = artifacts(reason="x")
+    found["run-master"]["master/output.txt"] = tmp_path / "secret"
+    server.triage_run(TITLE, found)
+    assert last_attempt(server, tmp_path)["output"] == ""
+
+
+def env_bytes(file):
+    """What a file takes in the variable with all inputs of Claude's action, which is JSON."""
+    return len(json.dumps(file.read_text()).encode())
+
+
+@pytest.mark.parametrize(
+    "char", ["\x01", '"', "\\", "\n", "x", "@", "\u017c", "\U0001f600"]
+)
+def test_the_last_attempt_takes_nothing_from_the_issue(char, tmp_path):
+    server = FakeServer(body=char * 300_000)
+    server.comment("alice", char * 300_000)
+    output = ("start" + char * 5_000 + "end").encode()
+    server.triage_run(
+        TITLE, artifacts(output=output, reason=char * 1_499 + "x", script=char * 19_999 + "x")
+    )
+    issue = fetch(server, tmp_path)
+    assert issue["body"] and issue["comments"][0]["body"]
+    assert len((tmp_path / "issue.json").read_text()) > 49_000
+    attempt = last_attempt(server, tmp_path)
+    assert "cut" in attempt["note"] and attempt["script"] and attempt["reason"]
+    # The end of the output tells what went wrong.
+    assert attempt["output"].endswith(char + "end") and "start" not in attempt["output"]
+    both = sum(env_bytes(tmp_path / name) for name in ("issue.json", "last.json"))
+    assert both <= cli.PROMPT_ROOM
+
+
+def test_the_last_attempt_is_cut_only_if_the_issue_leaves_no_room(tmp_path):
+    server = FakeServer(body="x" * 300_000)
+    server.comment("alice", "x" * 300_000)
+    script = 'print("a")\n' * 800
+    server.triage_run(TITLE, artifacts(script=script))
+    fetch(server, tmp_path)
+    attempt = last_attempt(server, tmp_path)
+    assert attempt["script"] == script and attempt["note"] is None
+
+
+def test_without_any_room_there_is_no_last_attempt(tmp_path):
+    (tmp_path / "issue.json").write_text("x" * cli.PROMPT_ROOM)
+    server = FakeServer()
+    server.triage_run(TITLE, artifacts())
+    assert last_attempt(server, tmp_path) is None
+
+
 # --- check-read ---
 
 
@@ -689,6 +897,18 @@ def test_check_judge_tells_why_a_script_tests_nothing(files, tmp_path, capsys):
     printed = capsys.readouterr()
     assert "empty" not in printed.out + printed.err and "new script" in printed.err
     assert server.calls == []
+
+
+def test_check_judge_marks_a_reason_that_may_be_kept(files, outputs):
+    """The workflow keeps the answer for the next triage, but only after all checks."""
+    assert run(FakeServer(), "check-judge", *ISSUE, *files(judge=INVALID, **ABSENT)) == 1
+    assert outputs() == {"script_invalid": "true"}
+
+
+@pytest.mark.parametrize("change", [dict(cause="ghp_x"), dict(cause=""), dict(outcome="x")])
+def test_check_judge_marks_no_refused_answer(change, files, outputs):
+    assert run(FakeServer(), "check-judge", *ISSUE, *files(judge=INVALID | change, **ABSENT)) == 1
+    assert outputs() == {}
 
 
 def test_check_judge_accepts_a_verdict(files, tmp_path, capsys):
@@ -1700,7 +1920,7 @@ def test_scan_starts_triages_also_if_the_alert_fails(monkeypatch):
 
 def test_scan_keeps_the_schedules_alive_once_a_day(monkeypatch):
     server = FakeServer(entries=[entry("done")])
-    for minute in range(3, 24 * 60, 10):
+    for minute in range(7, 24 * 60, 10):  # the minutes of the timer
         assert scan(server, monkeypatch, now=datetime(2026, 12, 18, tzinfo=UTC) + timedelta(minutes=minute)) == 0
     assert server.enabled == ["scan.yml", "wheels.yml"]
     assert server.entries == [entry("done")]

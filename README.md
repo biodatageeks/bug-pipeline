@@ -6,13 +6,13 @@ Status: under construction. Triage is not live: nothing runs on issues unless a 
 
 ## How it works
 
-`scan.yml` looks for new issues every 10 minutes and starts `triage.yml` for each. Locked issues and issues with the label `pipeline:skip` are left alone. A triage has these jobs:
+`scan.yml` looks for new issues every 10 minutes, or later when GitHub is busy, and starts `triage.yml` for each. Locked issues and issues with the label `pipeline:skip` are left alone. A triage has these jobs:
 
 1. `admit` checks the stop switch and the daily limits and records the start on the branch `state`.
-2. `read`: Claude reads the report and the source of the three repos, and writes a script that exits with 42 if the bug is there.
+2. `read`: Claude reads the report and the source of the three repos, and writes a script that exits with 42 if the bug is there. If the last script for this report did not work, Claude gets it too, with its output on master and the reason of `judge`.
 3. `prepare` finds the versions to test and gets the wheels that `wheels.yml` builds.
 4. `run` starts the script in a container, against the latest release, master, and master with the newest upstream code.
-5. `judge`: Claude first decides whether the script tested the report at all. If not, nothing is published, the reason is in the summary of the run, and the triage counts as failed. Otherwise it reads the results and the source, and gives a verdict.
+5. `judge`: Claude first decides whether the script tested the report at all. If not, nothing is published, the reason is in the summary of the run, and the triage counts as failed. Otherwise it reads the results and the source, also that of the latest release, and gives a verdict.
 6. `publish` checks the verdict against the results, then writes a comment and the labels. A later result replaces the text of that comment. But if the reporter has replied since, or while the last triage was running, it goes into a new comment, because GitHub tells nobody about an edit, and the earlier comment is shortened to a link. Labels that a maintainer set before the first comment stay.
 7. `finish` records the end. After three failures in a row, `give-up` hands the issue to a maintainer.
 

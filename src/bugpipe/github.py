@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -218,6 +219,35 @@ def enable_workflow(runner: Runner, file: str) -> None:
     """Enable a workflow of this repository, also when it is enabled already."""
     path = f"repos/{PIPELINE_REPO}/actions/workflows/{file}/enable"
     _call(runner, path, ["api", "--method", "PUT", path])
+
+
+def finished_triages(runner: Runner, title: str, since: datetime) -> list[int]:
+    """The ids of the finished runs of triage.yml with this title, the newest first.
+
+    Only those that somebody with write access started: a pull request can bring its own
+    triage.yml, and so a run with any title and any artifacts.
+    """
+    path = (
+        f"repos/{PIPELINE_REPO}/actions/workflows/triage.yml/runs"
+        f"?event=workflow_dispatch&status=completed&created=%3E%3D{since:%Y-%m-%d}&per_page=100"
+    )
+    pages = _run(runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+    return [r["id"] for page in pages for r in page["workflow_runs"] if r["display_title"] == title]
+
+
+def artifact_names(runner: Runner, run: int) -> set[str]:
+    """The artifacts of a run that can still be downloaded."""
+    path = f"repos/{PIPELINE_REPO}/actions/runs/{run:d}/artifacts?per_page=100"
+    return {a["name"] for a in api(runner, "GET", path)["artifacts"] if not a["expired"]}
+
+
+def download_artifact(runner: Runner, run: int, name: str, folder: Path) -> None:
+    """Put the files of an artifact into the folder. Links are removed: nobody may follow them."""
+    args = ["--repo", PIPELINE_REPO, "--name", name, "--dir", str(folder)]
+    _call(runner, f"artifact {name}", ["run", "download", f"{run:d}", *args])
+    for file in list(folder.rglob("*")):
+        if file.is_symlink():
+            file.unlink()
 
 
 def open_alert(runner: Runner, marker: str, title: str, body: str) -> bool:

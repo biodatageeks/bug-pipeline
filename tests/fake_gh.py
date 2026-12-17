@@ -5,6 +5,8 @@ import json
 import re
 import subprocess
 from collections import defaultdict
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 
 def http_error(status, message):
@@ -33,6 +35,8 @@ class FakeGh:
         self.calls = []
 
     def __call__(self, args, stdin=None):
+        if args[:2] == ["run", "download"]:
+            return self.download(args)
         assert args[0] == "api"
         assert all(isinstance(a, str) for a in args)
         if args[1] == "graphql":
@@ -104,7 +108,8 @@ class FakeServer(FakeGh):
     `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts. `alerts` are the issues of
-    bug-pipeline itself, and `enabled` the workflows that were enabled.
+    bug-pipeline itself, and `enabled` the workflows that were enabled. `runs` are
+    the runs of triage.yml, see `triage_run`.
     """
 
     LOGIN = "bug-pipeline[bot]"
@@ -136,6 +141,7 @@ class FakeServer(FakeGh):
         self.started = []  # inputs of the workflow runs
         self.enabled = []
         self.alerts = []
+        self.runs = []
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
         self.failures = defaultdict(list)
@@ -149,6 +155,47 @@ class FakeServer(FakeGh):
         self.alerts.append(
             {"number": number, "user": {"login": login}, "title": title, "body": body, "state": "open"}
         )
+
+    def triage_run(
+        self, title, artifacts, at="2026-12-17T05:00:00Z", event="workflow_dispatch",
+        status="completed", expired=(),
+    ):
+        """A run of triage.yml. `artifacts` has the files of each one, as {path: bytes}."""
+        id = len(self.runs) + 100
+        self.runs.append(
+            {"id": id, "display_title": title, "created_at": at, "event": event, "status": status,
+             "artifacts": artifacts, "expired": expired}
+        )
+        return id
+
+    def _triage_runs(self, query):
+        """GitHub gives the newest first, here one on each page."""
+        found = [
+            {"id": r["id"], "display_title": r["display_title"]}
+            for r in sorted(self.runs, key=lambda r: r["created_at"], reverse=True)
+            if query.get("event", [r["event"]]) == [r["event"]]
+            and query.get("status", [r["status"]]) == [r["status"]]
+            and r["created_at"][:10] >= query["created"][0].removeprefix(">=")
+        ]
+        return pages({"workflow_runs": []}, *[{"workflow_runs": [r]} for r in found])
+
+    def download(self, args):
+        run, (repo, name, folder) = args[2], (args[args.index(o) + 1] for o in ("--repo", "--name", "--dir"))
+        assert repo == "biodatageeks/bug-pipeline" and len(args) == 9
+        self.calls.append(("GET", f"download {run} {name}", args, None))
+        failures = self.failures["GET", "download"]
+        if failures and (failed := failures.pop(0)) is not None:
+            return failed
+        (found,) = [r for r in self.runs if str(r["id"]) == run]
+        assert name not in found["expired"]
+        for path, content in found["artifacts"][name].items():
+            file = Path(folder) / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, Path):
+                file.symlink_to(content)
+            else:
+                file.write_bytes(content)
+        return NO_CONTENT
 
     @property
     def entries(self):
@@ -232,6 +279,15 @@ class FakeServer(FakeGh):
         if method == "PUT" and (name := re.search(r"/actions/workflows/([^/]+)/enable$", path)):
             self.enabled.append(name[1])
             return NO_CONTENT
+        if method == "GET" and "/actions/workflows/triage.yml/runs?" in path:
+            return self._triage_runs(parse_qs(urlsplit(path).query))
+        if method == "GET" and (run := re.search(r"/actions/runs/([0-9]+)/artifacts\?", path)):
+            (found,) = [r for r in self.runs if str(r["id"]) == run[1]]
+            return {
+                "artifacts": [
+                    {"name": name, "expired": name in found["expired"]} for name in found["artifacts"]
+                ]
+            }
         if method == "GET" and path.endswith("/bug-pipeline/issues?state=open&per_page=100"):
             return pages([a for a in self.alerts if a["state"] == "open"])
         if method == "POST" and path.endswith("/bug-pipeline/issues"):

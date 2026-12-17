@@ -6,9 +6,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends bcftools samtools \
     && rm -rf /var/lib/apt/lists/*
 
-# Versions that polars-bio 0.38.0 accepts (polars<2.2, pyarrow<25).
+# Versions that polars-bio 0.38.0 accepts (polars<2.2, pandas>=3, pyarrow<25).
 RUN pip install --no-cache-dir --only-binary :all: \
     polars==2.1.0 \
+    pandas==3.1.2 \
     pyarrow==24.0.0 \
     pysam==0.24.1
 

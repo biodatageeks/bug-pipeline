@@ -8,6 +8,7 @@ name: wheels
 
 on:
   schedule:
+    # Not at the full hour, when GitHub is busy and delays or skips timers.
     - cron: "17 */6 * * *"
   workflow_dispatch:
 

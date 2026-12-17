@@ -477,6 +477,26 @@ for command in (["python", "-m", "pip", "check"], ["samtools", "--version"],
 
 
 @docker
+def test_pandas_frames(containers, run):
+    """polars-bio 123: the script began like the report, with `import pandas`."""
+    result = run(
+        """
+import pandas as pd
+import polars_bio as pb
+
+one = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [1, 20], "end": [5, 30]})
+two = pd.DataFrame({"chrom": ["chr1"], "start": [4], "end": [8]})
+for frame in (one, two):
+    frame.attrs["coordinate_system_zero_based"] = True
+found = pb.overlap(one, two, output_type="pandas.DataFrame")
+assert isinstance(found, pd.DataFrame) and len(found) == 1, found
+assert (found["start_1"][0], found["start_2"][0]) == (1, 4), found
+"""
+    )
+    assert result.status == "absent", result.output
+
+
+@docker
 def test_output_keeps_the_end(containers, run):
     result = run("print('start' + 'x' * 100_000); print('the end')")
     expected = "x" * 100_000 + "\nthe end\n"

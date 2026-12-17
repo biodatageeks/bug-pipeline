@@ -48,11 +48,12 @@ def check(found: object) -> None:
             raise InvalidVersions("a target does not name the repos")
         if target != "release" and set(versions) != set(REPOS):
             raise InvalidVersions("a target does not name all three repos")
-        for version in versions.values():
-            if not isinstance(version, str) or not (
-                COMMIT.fullmatch(version) or TAG.fullmatch(version)
-            ):
-                raise InvalidVersions("a version has an unexpected shape")
+        if not all(is_version(v) for v in versions.values()):
+            raise InvalidVersions("a version has an unexpected shape")
+
+
+def is_version(value: object) -> bool:
+    return isinstance(value, str) and bool(COMMIT.fullmatch(value) or TAG.fullmatch(value))
 
 
 def load(file: Path, issue_repo: str) -> Versions:

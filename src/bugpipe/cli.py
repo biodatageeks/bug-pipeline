@@ -10,6 +10,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -28,7 +29,10 @@ from bugpipe.github import (
     OpenIssue,
     Runner,
     WrongLogin,
+    artifact_names,
+    download_artifact,
     enable_workflow,
+    finished_triages,
     open_alert,
     run_gh,
     start_triage,
@@ -67,10 +71,23 @@ RETRY_SECONDS = (0.5, 3.0)  # a random wait, so that two runs do not collide aga
 STARTS_PER_SCAN = 5
 
 # Characters in the file that `fetch` writes, and in the issue text within it.
-# The file becomes part of a prompt, which must fit in an environment variable (128 KiB).
 FETCH_LIMIT = 50_000
 FETCH_BODY_LIMIT = 25_000
 CUT_NOTE = "The report is very long. Some text was cut, and the oldest comments may be missing."
+
+# The files of `fetch` and `last-attempt` become part of a prompt. Claude's action puts it as
+# JSON into an environment variable, which can hold 128 KiB. These are the bytes for both
+# files there; the rest is for the prompt itself. The issue comes first: its file takes at
+# most two bytes for each character.
+PROMPT_ROOM = 110_000
+
+# Characters for the parts of the file that `last-attempt` writes, if the issue leaves the room.
+SCRIPT_LIMIT = 12_000
+OUTPUT_LIMIT = 4_000
+REASON_LIMIT = 3_000
+ATTEMPT_CUT_NOTE = "Some text was cut: the end of the script or of the reason is missing."
+RUNS_TO_TRY = 10  # how many runs to look through for one whose script ran
+ARTIFACTS_KEPT = timedelta(days=30)
 
 
 class CommandError(Exception):
@@ -122,6 +139,11 @@ def _parser() -> argparse.ArgumentParser:
     p = add("admit", _admit)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--manual", action="store_true", help="a person started this")
+
+    p = add("last-attempt", _last_attempt)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--issue", type=Path, required=True, help="what `fetch` wrote")
+    p.add_argument("--dry-run", action="store_true", help="look for dry runs")
 
     p = add("fetch", _fetch)
     p.add_argument("--out", type=Path, required=True)
@@ -377,6 +399,89 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
 # --- Claude's input and answer ---
 
 
+def _last_attempt(args: argparse.Namespace, env: Env) -> None:
+    """write the last script for the issue to a JSON file, if it did not work"""
+    # Only a help for Claude, so a problem here does not stop the triage. The messages of
+    # these errors hold nothing from GitHub's answer or the artifacts.
+    try:
+        attempt = _find_attempt(args, env)
+    except (GhError, InvalidAnswer) as e:
+        print(f"The last triage could not be read, so this one starts without it: {e}")
+        return
+    if attempt is None:
+        print("There is no failed script.")
+        return
+    room = PROMPT_ROOM - _env_bytes(args.issue.read_text(encoding="utf-8"))
+    for part in (1, 2, 4):
+        text = _json(attempt.shown(part))
+        if _env_bytes(text) <= room:
+            args.out.write_text(text, encoding="utf-8")
+            print("Found a script that did not work.")
+            return
+    print("Found a script that did not work, but the issue leaves no room for it.")
+
+
+def _env_bytes(text: str) -> int:
+    """What the text takes in the variable with the inputs of Claude's action."""
+    return len(json.dumps(text).encode())
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """A script that did not work, and what is known about it."""
+
+    script: str
+    crate: str | None
+    result: Status  # on master, as the output
+    output: str
+    reason: str | None  # of the judge
+
+    def shown(self, part: int) -> dict[str, str | None]:
+        """The fields for Claude, cut to the limits divided by `part`."""
+        script = _cut(self.script, SCRIPT_LIMIT // part)
+        reason = self.reason and _cut(self.reason, REASON_LIMIT // part)
+        limit = OUTPUT_LIMIT // part
+        return {
+            "script": script,
+            "crate": self.crate,
+            "result": self.result,
+            "output": _cut(self.output[-limit:][::-1], limit)[::-1],  # the end
+            "reason": reason,
+            "note": None if (script, reason) == (self.script, self.reason) else ATTEMPT_CUT_NOTE,
+        }
+
+
+def _find_attempt(args: argparse.Namespace, env: Env) -> Attempt | None:
+    # The name that triage.yml gives to its runs.
+    title = f"triage {args.repo} {args.number}{' (dry run)' if args.dry_run else ''}"
+    runs = finished_triages(env.runner, title, env.now - ARTIFACTS_KEPT)
+    for run in runs[:RUNS_TO_TRY]:
+        names = artifact_names(env.runner, run)
+        # Without these two no script ran, for example because Claude gave no answer.
+        if {"read", "run-master"} <= names:
+            # `judge` is there if the job worked at its second try.
+            judged = "script-invalid" in names and "judge" not in names
+            return _read_attempt(env.runner, run, args.repo, judged)
+    return None
+
+
+def _read_attempt(runner: Runner, run: int, repo: str, judged: bool) -> Attempt | None:
+    """The script of a run, or None if it worked. `judged`: the judge said that it did not."""
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        download_artifact(runner, run, "run-master", folder / "runs")
+        master = _read_run(folder / "runs", "master")
+        if not judged and master.status != "error":
+            return None
+        download_artifact(runner, run, "read", folder / "read")
+        read = parse_read(_read_answer(folder / "read" / "read.json"), repo)
+        reason = None
+        if judged:
+            download_artifact(runner, run, "script-invalid", folder / "judge")
+            reason = parse_judge(_read_answer(folder / "judge" / "judge.json"), [], repo).cause
+    return Attempt(read.script, read.crate, master.status, master.output, reason)
+
+
 def _fetch(args: argparse.Namespace, env: Env) -> None:
     """write the issue and its comments to a JSON file, and give the id of the last reply"""
     hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
@@ -532,6 +637,7 @@ def _check_judge(args: argparse.Namespace, env: Env) -> None:
     result = _result(args)
     if result.verdict.outcome == "script_invalid":
         _append("GITHUB_STEP_SUMMARY", script_invalid(result.verdict))
+        _output(script_invalid="true")  # the workflow keeps the answer for the next triage
     _comment(args, env, result, dry_run=True)
     print("The verdict can be published.")
 
