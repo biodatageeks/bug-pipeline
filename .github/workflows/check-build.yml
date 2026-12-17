@@ -1,9 +1,8 @@
 name: check-build (temporary)
 # Temporary, for docs/check-results.md. Claude builds the source repos in its sandbox.
+# The action refuses `push`. A first push registered this file, so it can be started on its branch.
 on:
-  push:
-    branches: [checks-2]
-    paths: [.github/workflows/check-build.yml]
+  workflow_dispatch:
 permissions: {}
 defaults:
   run:
