@@ -1,0 +1,148 @@
+# Results of the checks
+
+Done on 2026-12-17 in this repository. All times are UTC.
+
+| Check | Result |
+| --- | --- |
+| 1. Codex reviews a PR of the App | Not passed: no review after 15 minutes, and Codex refuses the App's `@codex review`. A comment by the maintainer is still to be tried. |
+| 2. Codex's result can be read | Not done: it needs a review from check 1. |
+| 3. Merge queue | Passed |
+| 4. Claude's login | Passed, with two conditions: `allowed_bots` and `--tools=` |
+| 5. Isolation of Claude's commands | Passed: no, no, no, yes. Two settings must be added. |
+
+The temporary workflows and scripts are gone from the files, but remain in the history:
+[workflows and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/18fe89c).
+
+## 1. Codex on a PR of the App
+
+**Question.** Does Codex review a PR that the App opened, and what starts the review?
+
+**Result.** The App opened [PR #1](https://github.com/biodatageeks/bug-pipeline/pull/1) at 06:47:59. It adds a
+function `last(xs)` that returns `xs[len(xs)]`, which always fails.
+
+| Trigger | Result |
+| --- | --- |
+| Automatic review | None by 07:03:33 |
+| The App comments `@codex review` (07:03:50) | Refused after 3 seconds: "To use Codex here, create a Codex account and connect to github". No review by 07:19:08. |
+| The maintainer comments `@codex review` | Not tried yet |
+
+Codex is installed and answers in this repository. The refusal asks for a Codex account, which the App does not have.
+Why there was no automatic review is not known: the Codex settings could not be read from here.
+
+**For the later plans.** Plan 2 cannot count on the App to start a review. The PR stays open so that the maintainer
+can comment. If Codex reviews then, a review needs a comment from a person with a connected account, or the automatic
+review must be turned on in the Codex settings and tested again. If not, plan 2 uses `openai/codex-action` with an API key, and the maintainer
+decides on the cost first.
+
+## 2. Codex's result can be read
+
+**Question.** Does Codex's summary comment say in a readable form whether findings are open, and for which commit?
+
+**Result.** Not done, because there was no review. There are no fixtures `codex_findings.md` and `codex_clean.md`.
+
+**For the later plans.** The `codex-review-state:v1` format is still an assumption. Do not write code that reads it
+before both comments have been saved from a real PR.
+
+## 3. Merge queue
+
+**Question.** Can this organisation, which is on the free plan, use the merge queue?
+
+**Result.** Yes. GitHub accepted a ruleset with the merge queue and `ci-ok` as a required check, on a temporary branch
+`queue-test`. [PR #2](https://github.com/biodatageeks/bug-pipeline/pull/2) was queued at 06:59:52, got its own
+[`merge_group` run](https://github.com/biodatageeks/bug-pipeline/actions/runs/49996745017), and was merged as one
+squashed commit at 07:04:02.
+
+GitHub refused to queue the PR while `ci-ok` was still running on it: `Required status check "ci-ok" is in progress`.
+The same request worked once the check was green.
+
+**For the later plans.** Plan 3 can use the merge queue. It must wait for a green `ci-ok` before it queues a PR. `ci.yml`
+needs its `merge_group` trigger. Not tested: a PR queued by the App, a required approval, and automatic merging, which
+is switched off in this repository.
+
+## 4. Claude's login
+
+**Question.** Does the action run with the subscription login, when a person starts it and when a workflow starts it
+with its own token?
+
+**Result.** Yes, both.
+
+| Started by | `allowed_bots` | Result |
+| --- | --- | --- |
+| A person | empty | [Answered](https://github.com/biodatageeks/bug-pipeline/actions/runs/49995739366) |
+| The workflow's own token | empty | [Refused](https://github.com/biodatageeks/bug-pipeline/actions/runs/49995066588): `Workflow initiated by non-human actor: github-actions` |
+| The workflow's own token | `github-actions[bot]` | [Answered](https://github.com/biodatageeks/bug-pipeline/actions/runs/49995766253) |
+
+- **Permissions.** The job that runs Claude works with `permissions: {}` if `github_token: ${{ github.token }}` is
+  passed. Without a checkout, the action logs `not in a git directory` and carries on. The job that starts the other
+  workflow ran with `actions: write` and nothing else.
+- **JSON schema.** The test schema works as it is. Both runs that answered returned
+  `{"word":"ready","size":"S","n":1,"items":["one","two"]}`. No keyword is refused.
+- **`--tools ""` does not work in this action.** The [first run](https://github.com/biodatageeks/bug-pipeline/actions/runs/49995046618)
+  logged in and answered, but returned no `structured_output`. The action drops the empty value
+  (`base-action/src/parse-sdk-options.ts`, line 162), so `--tools` takes the next option, here `--json-schema`, as its
+  value. Claude then never sees the schema. If `--tools ""` comes last, the command line stops with
+  `argument missing`. `--tools=` keeps the empty value, and works.
+
+The cause was found by running the same Claude version (2.1.348) against a local stand-in server with a made-up key.
+There, `schemas/read.json` and `schemas/judge.json` were also accepted by the command line. They have not been run
+against the real model.
+
+**For the later plans.**
+
+- Write `--tools=`, never `--tools ""`.
+- Set `allowed_bots: "github-actions[bot]"` on every Claude job that a workflow starts with its own token.
+- Not tested: a start from another repository, and Claude in a workflow that a `schedule` starts directly.
+
+## 5. Isolation of Claude's commands
+
+**Question.** Can a command that Claude runs read the login, or reach servers that are not allowed?
+
+**Result.** No. A script in the repository printed only yes or no:
+
+| Question | [Claude's command](https://github.com/biodatageeks/bug-pipeline/actions/runs/49995743276) | Same script outside the sandbox, with made-up values |
+| --- | --- | --- |
+| Login in its own environment | no | yes |
+| Login in any `/proc/*/environ` | no | yes |
+| `https://example.com` reachable | no | yes |
+| `https://pypi.org` reachable | yes | yes |
+| `https://example.com` reachable without the proxy | no | yes |
+| Processes of the runner visible | no | yes |
+
+**A login file.** There was none: neither the action nor Claude Code wrote one in this run. If there were one, Claude's
+command could read it. A [made-up file](https://github.com/biodatageeks/bug-pipeline/actions/runs/49997522156) at
+`~/.claude/.credentials.json` was readable inside the sandbox. A file with a `deny` rule was not.
+
+**The GitHub token.** The job's GitHub token was in the environment of Claude's command. The login is removed from
+there, the GitHub token is not. With `deny` rules for the variables it was gone.
+
+**Settings used.** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"` on the job, `bubblewrap` and `socat` installed,
+`kernel.apparmor_restrict_unprivileged_userns=0`, `--tools "Bash"`, and in `settings`:
+
+```json
+{"sandbox": {
+  "enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": true,
+  "network": {"strictAllowlist": true, "allowedDomains": ["crates.io", "static.crates.io", "index.crates.io",
+    "pypi.org", "files.pythonhosted.org", "github.com"]}}}
+```
+
+**For the later plans.** Plan 2 does not need a separate container for Claude's commands. It must add to `sandbox`:
+
+```json
+"credentials": {
+  "files": [{"path": "~/.claude/.credentials.json", "mode": "deny"}],
+  "envVars": [{"name": "GITHUB_TOKEN", "mode": "deny"}, {"name": "GH_TOKEN", "mode": "deny"}]}
+```
+
+The test denied four more variable names that the action uses; these two are the ones the action sets for Claude. The
+`deny` rule for a file was tested on another path, not on `~/.claude/.credentials.json` itself.
+
+**Limits of this check.**
+
+- The script recognises a login by the variable name or by the form `sk-ant-...`. It did not compare anything with the
+  real login.
+- It tried the obvious ways only. It is not proof against a determined attack. `github.com` is allowed, so a command
+  can still reach any repository there.
+- The first version of the script always said "no" for its own environment, also for a planted value. The control
+  showed this. The table uses the corrected script.
+- `apt-get update` failed once because a Microsoft package server answered 403. After its package list was removed
+  from the runner, the install worked. Plan 2 should do the same, or repeat the step.
