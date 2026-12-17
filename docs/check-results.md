@@ -153,3 +153,30 @@ The test denied four more variable names that the action uses; these two are the
   showed this. The table uses the corrected script.
 - `apt-get update` failed once because a Microsoft package server answered 403. After its package list was removed
   from the runner, the install worked. Plan 2 should do the same, or repeat the step.
+
+# Checks before the fixes are built
+
+Also done on 2026-12-17. All times are UTC.
+
+| Check | Result |
+| --- | --- |
+| 6. CI on a PR of the App | Passed: it starts without an approval |
+| 7. Claude builds in its sandbox | @@ |
+| Codex with a token of the maintainer, approvals, new commits | Not done yet: they wait for the App `biodatageeks-codex-request` |
+
+## 6. CI on a PR of the App
+
+**Question.** Does `CI` start on a PR that the App opens in a source repository, without somebody's approval?
+
+**Result.** Yes. The App opened the draft
+[PR #349](https://github.com/biodatageeks/datafusion-bio-functions/pull/349) in functions from the branch
+`bugfix/check`, with one comment line changed. [`CI`](https://github.com/biodatageeks/datafusion-bio-functions/actions/runs/50096442885)
+was created at 16:07:07, started by itself, and was green at 16:11:13. The PR was closed after half a minute and the
+branch deleted.
+
+The workflow `Claude Code Review` of functions started too, and
+[failed](https://github.com/biodatageeks/datafusion-bio-functions/actions/runs/50096443115):
+`Workflow initiated by non-human actor: biodatageeks-bug-pipeline`.
+
+**For the later plans.** Every PR of the App in functions will show this red check. Look only at the checks that are
+needed, not at all of them, or leave the App out in that workflow. Not tested: polars-bio and formats.

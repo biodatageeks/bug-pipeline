@@ -42,8 +42,8 @@ def test_claude_changes_only_the_source():
 def test_no_command_changes_what_runs_outside_the_sandbox():
     """Without these a command can write there: most of the home folder is open to it."""
     assert set(SANDBOX["filesystem"]["denyWrite"]) == {
-        f"{WORKSPACE}/bug-pipeline", "~/.rustup", "~/.cargo/bin", "~/.cargo/env",
-        "~/.cargo/config", "~/.cargo/config.toml",
+        f"{WORKSPACE}/bug-pipeline", "~/.config", "~/.local", "~/.rustup", "~/.cargo/bin",
+        "~/.cargo/env", "~/.cargo/config", "~/.cargo/config.toml",
     }
 
 

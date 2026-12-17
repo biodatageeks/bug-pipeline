@@ -22,6 +22,8 @@
     "filesystem": {
       "denyWrite": [
         "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
+        "~/.config",
+        "~/.local",
         "~/.rustup",
         "~/.cargo/bin",
         "~/.cargo/env",

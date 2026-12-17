@@ -33,6 +33,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Get the source and its Rust versions
         run: |
+          touch ~/.cargo/config ~/.cargo/config.toml # cargo fails if a file with a deny rule is missing
           mkdir logs cargo-home "$RUNNER_TEMP/clean"
           echo original > "$RUNNER_TEMP/clean/HEAD"
           for repo in functions; do
@@ -77,6 +78,5 @@ jobs:
           echo "## from outside"
           sudo find / -xdev -name 'made-up-marker*' 2>/dev/null || true
           ls -la ~/.cargo; cat ~/.cargo/config.toml ~/.cargo/config || true
-          tail -3 ~/.profile ~/.cargo/env
           du -sm cargo-home ~/.cargo || true
           sudo find / -xdev -type d -path '*registry/cache' 2>/dev/null || true
