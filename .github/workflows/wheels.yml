@@ -1,0 +1,131 @@
+name: wheels
+
+# Wheels of polars-bio for the reproduction scripts to run against:
+#   wheel-master    polars-bio master as it is
+#   wheel-upstream  polars-bio master re-pinned to the newest commits of
+#                   datafusion-bio-formats and datafusion-bio-functions
+# Each artifact holds the wheel and commits.json (polars_bio, formats, functions).
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# Runs never overlap: a new one waits for the one that is building.
+concurrency:
+  group: wheels
+  cancel-in-progress: false
+
+env:
+  POLARS_BIO_URL: https://github.com/biodatageeks/polars-bio.git
+  FORMATS_URL: https://github.com/biodatageeks/datafusion-bio-formats.git
+  FUNCTIONS_URL: https://github.com/biodatageeks/datafusion-bio-functions.git
+
+jobs:
+  master:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: System packages for the polars-bio build
+        run: sudo apt-get update && sudo apt-get install -y libbz2-dev liblzma-dev libcurl4-openssl-dev zlib1g-dev libdeflate-dev
+      - name: Get polars-bio master
+        run: git clone --depth 1 --branch master "$POLARS_BIO_URL" polars-bio
+      - name: Record the commits
+        run: |
+          mkdir out
+          pb=$(git -C polars-bio rev-parse HEAD)
+          uv run --no-dev --project bug-pipeline python -m bugpipe.repin polars-bio/Cargo.toml --show \
+            | jq --arg polars_bio "$pb" '. + {polars_bio: $polars_bio}' > out/commits.json
+          cat out/commits.json
+      - name: Build the wheel
+        working-directory: polars-bio
+        run: uvx --from 'maturin>=1.7.5,<2' maturin build --release --out ../out --interpreter python3.12
+      - name: Install the wheel and import it
+        run: |
+          uv venv smoke
+          uv pip install --python smoke out/*.whl
+          smoke/bin/python -c "import polars_bio; print(polars_bio.__file__)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-master
+          path: |
+            out/*.whl
+            out/commits.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # A change in the upstream repos (an API that moved, a crate that was renamed)
+  # shows up here as a red job; that must not fail the workflow.
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: System packages for the polars-bio build
+        run: sudo apt-get update && sudo apt-get install -y libbz2-dev liblzma-dev libcurl4-openssl-dev zlib1g-dev libdeflate-dev
+      - name: Get polars-bio master
+        run: git clone --depth 1 --branch master "$POLARS_BIO_URL" polars-bio
+      - name: Re-pin to the newest formats and functions commits
+        run: |
+          mkdir out
+          formats=$(git ls-remote "$FORMATS_URL" HEAD | cut -f1)
+          functions=$(git ls-remote "$FUNCTIONS_URL" HEAD | cut -f1)
+          pb=$(git -C polars-bio rev-parse HEAD)
+          uv run --no-dev --project bug-pipeline python -m bugpipe.repin polars-bio/Cargo.toml \
+            --formats "$formats" --functions "$functions"
+          jq -n --arg polars_bio "$pb" --arg formats "$formats" --arg functions "$functions" \
+            '{polars_bio: $polars_bio, formats: $formats, functions: $functions}' > out/commits.json
+          cat out/commits.json
+      - name: Update the lockfile for the changed pins only
+        working-directory: polars-bio
+        # Not `cargo update`, which would move every dependency. Cargo re-resolves
+        # only the packages whose source changed and keeps the rest locked.
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          git diff --stat -- Cargo.toml Cargo.lock
+      - name: Build the wheel
+        working-directory: polars-bio
+        run: uvx --from 'maturin>=1.7.5,<2' maturin build --release --out ../out --interpreter python3.12
+      - name: Install the wheel and import it
+        run: |
+          uv venv smoke
+          uv pip install --python smoke out/*.whl
+          smoke/bin/python -c "import polars_bio; print(polars_bio.__file__)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-upstream
+          path: |
+            out/*.whl
+            out/commits.json
+          if-no-files-found: error
+          retention-days: 7
