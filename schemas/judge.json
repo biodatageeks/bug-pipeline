@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["outcome", "size", "repos", "cause", "missing", "duplicate_of"],
+  "required": ["outcome", "size", "repos", "summary", "cause", "fix", "related", "missing", "duplicate_of"],
   "properties": {
     "outcome": {
       "type": "string",
@@ -26,11 +26,26 @@
       "maxItems": 3,
       "items": {"type": "string", "enum": ["polars-bio", "formats", "functions"]}
     },
-    "cause": {"type": "string", "maxLength": 1500},
+    "summary": {"type": "string", "maxLength": 800},
+    "cause": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {"type": "string", "maxLength": 400}
+    },
+    "fix": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {"type": "string", "maxLength": 400}
+    },
+    "related": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {"type": "integer", "minimum": 1, "maximum": 999999999}
+    },
     "missing": {
       "type": "array",
       "maxItems": 10,
-      "items": {"type": "string", "maxLength": 300}
+      "items": {"type": "string", "maxLength": 400}
     },
     "duplicate_of": {"type": ["integer", "null"], "minimum": 1}
   }

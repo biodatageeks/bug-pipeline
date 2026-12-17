@@ -7,7 +7,8 @@ with the exit codes of the reproduction runs.
 
 import json
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -67,11 +68,16 @@ class Verdict:
     outcome: Outcome
     size: str | None
     repos: tuple[str, ...]
-    cause: str
+    summary: str  # what happens, or the reason for the verdict
     missing: tuple[str, ...]
     duplicate_of: int | None
+    # Only for a bug that is confirmed or already fixed.
+    cause: tuple[str, ...] = ()
+    fix: tuple[str, ...] = ()
+    related: tuple[int, ...] = ()  # issues in the same repo
 
 
+_BUG_OUTCOMES = ("reproduced", "fixed_on_master", "fixed_in_release", "fixed_upstream")
 _MAINTAINER_OUTCOMES = frozenset(
     {"fixed_in_release", "intended", "duplicate", "needs_private_or_large_data", "other_os"}
 )
@@ -98,12 +104,17 @@ def _load(raw: str, schema_name: str) -> dict[str, Any]:
     return data
 
 
+def without_invisible(text: str) -> str:
+    """The text without control and format characters, as the comment shows it."""
+    return "".join(c for c in text if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf"))
+
+
 def _refuse_secrets(field: str, text: str) -> None:
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
         raise InvalidAnswer(f"{field} contains an unpaired surrogate") from None
-    lowered = text.lower()
+    lowered = without_invisible(text).lower()
     if any(token in lowered for token in FORBIDDEN_TOKENS):
         raise InvalidAnswer(f"{field} contains something that looks like a token")
 
@@ -170,9 +181,12 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
         raise ValueError("each run target may appear at most once")
     data = _load(raw, "judge.json")
     _require_int("duplicate_of", data["duplicate_of"])
-    _refuse_secrets("cause", data["cause"])
-    for item in data["missing"]:
-        _refuse_secrets("missing", item)
+    for number in data["related"]:
+        _require_int("related", number)
+    _refuse_secrets("summary", data["summary"])
+    for field in ("cause", "fix", "missing"):
+        for item in data[field]:
+            _refuse_secrets(field, item)
 
     status = {r.target: r.status for r in runs}
     release = status.get("release", "unavailable")
@@ -217,16 +231,24 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
             raise InvalidAnswer("not_reproduced needs the bug absent on master")
         if release == "present":
             raise InvalidAnswer("not_reproduced contradicts the run on the release")
-    if outcome in ("fixed_in_release", "script_invalid") and not data["cause"].strip():
-        raise InvalidAnswer("cause is required for this outcome")
+    if outcome in ("fixed_in_release", "script_invalid") and not data["summary"].strip():
+        raise InvalidAnswer("summary is required for this outcome")
 
-    return Verdict(
+    verdict = Verdict(
         outcome=outcome,
         size=size,
         repos=repos,
-        cause=data["cause"],
+        summary=data["summary"],
         missing=tuple(data["missing"]),
         duplicate_of=data["duplicate_of"],
+    )
+    if outcome not in _BUG_OUTCOMES:
+        return verdict  # without the other parts, which is no reason to refuse the answer
+    return replace(
+        verdict,
+        cause=tuple(data["cause"]),
+        fix=tuple(data["fix"]),
+        related=tuple(dict.fromkeys(data["related"])),
     )
 
 

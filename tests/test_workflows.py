@@ -533,12 +533,12 @@ def test_the_judge_prompt_sends_a_failed_check_back():
     text = flat("judge.md")
     (rule,) = re.findall(r"- `not_reproduced`: [^\n]*", prompt("judge.md"))
     assert "`master` is `absent`" in rule
-    assert "only in `upstream`" in rule and "`cause`" in rule
+    assert "only in `upstream`" in rule and "`summary`" in rule
     # Before anything else: did the script test the report?
     (first,) = re.findall(r"^## First: .*?(?=^## )", prompt("judge.md"), re.S | re.M)
     assert prompt("judge.md").index(first) < prompt("judge.md").index("## `outcome`")
     assert "values that a fix could change" in first
-    assert "`script_invalid`" in first and "`cause`" in first and "never reached" in first
+    assert "`script_invalid`" in first and "`summary`" in first and "never reached" in first
     assert "whatever the results" in first and "`not_reproduced`" in first
     assert text.count("after three failures") == 1
 
@@ -546,7 +546,7 @@ def test_the_judge_prompt_sends_a_failed_check_back():
 def test_the_judge_prompt_asks_for_evidence_of_a_fix():
     (rule,) = re.findall(r"- `fixed_in_release`: [^\n]*", prompt("judge.md"))
     assert "`release` and `master` are `absent`" in rule
-    assert "`cause`" in rule and "source" in rule and "`not_reproduced`" in rule
+    assert "`summary`" in rule and "source" in rule and "`not_reproduced`" in rule
     assert "`upstream` is not `present`" in rule
     # polars-bio 123: the old error message was gone, but no changelog entry named the fix.
     assert "the script tested the report" in rule and "`source-release/" in rule
@@ -641,7 +641,44 @@ def test_the_example_in_the_judge_prompt():
     from bugpipe.verdict import Run, parse_judge
 
     runs = [Run(t, "present", "") for t in ("release", "master", "upstream")]
-    assert parse_judge(example, runs, "polars-bio").outcome == "reproduced"
+    v = parse_judge(example, runs, "polars-bio")
+    assert v.outcome == "reproduced"
+    # It keeps the rules that the prompt gives.
+    assert 0 < len(v.summary) <= 300 and v.cause and v.fix and "`" in v.summary
+    assert all(len(point) <= 200 for point in v.cause + v.fix)
+
+
+def test_the_judge_prompt_asks_for_a_readable_explanation():
+    (part,) = re.findall(r"^## The explanation\n.*?(?=^## )", prompt("judge.md"), re.S | re.M)
+    text = " ".join(part.split())
+    for field in ("summary", "cause", "fix", "related"):
+        assert f"- `{field}`: " in part, field
+    for rule in ("backticks", "short sentences", "person who reported", "the comment shows them in a table",
+                 "no counts", "how you worked", "at most 300 characters", "at most 200 characters",
+                 "named in the report or in a comment"):
+        assert rule in text, rule
+
+
+def test_the_read_prompt_asks_for_a_readable_reason():
+    (part,) = re.findall(r"^## `reason`\n.*?(?=^## )", prompt("read.md"), re.S | re.M)
+    for rule in ("one or two short sentences", "at most 300 characters", "person who reported", "backticks"):
+        assert rule in part, rule
+
+
+def test_the_schema_for_reading_leaves_some_room_above_the_prompt():
+    rules = json.loads((ROOT / "schemas/read.json").read_text())["properties"]
+    assert rules["missing"]["items"]["maxLength"] == 400
+    (part,) = re.findall(r"^## `missing`\n.*?(?=^## )", prompt("read.md"), re.S | re.M)
+    assert "at most 300 characters" in part
+
+
+def test_the_schema_for_the_judge_leaves_some_room_above_the_prompt():
+    """A few characters too many must not lose a triage."""
+    rules = json.loads((ROOT / "schemas/judge.json").read_text())["properties"]
+    assert rules["summary"]["maxLength"] > 600
+    assert all(rules[field]["items"]["maxLength"] == 2 * 200 for field in ("cause", "fix"))
+    assert rules["missing"]["items"]["maxLength"] == 400
+    assert "at most 300 characters each" in prompt("judge.md")
 
 
 # --- scripts ---

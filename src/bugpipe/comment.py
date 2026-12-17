@@ -1,18 +1,28 @@
 """The public comment posted on an issue after triage.
 
 Free text in it comes from an AI that read a stranger's report, or from running
-the stranger's code, so it may be hostile. Text outside a code fence is turned
-into plain text that cannot format, link or notify anyone. Text inside a code
-fence stays as written, because GitHub does nothing with it there, and the
-script must be copyable. The comment stays under 20,000 characters (GitHub's
+the stranger's code, so it may be hostile. Text outside of code is turned into
+plain text that cannot format, notify anyone, or link to an issue or to another
+site. GitHub may still link the hash of a commit in this repo and the number of an
+advisory (CVE-..., GHSA-...), and show :name: as an emoji. That is harmless: it
+leads only to GitHub's own pages and pictures, and leaves no trace in other issues.
+Text inside a code fence or a code span stays as written, because GitHub does
+nothing with it there, and the script must be copyable. The comment stays under 22,000 characters (GitHub's
 limit is 65,536) for anything the parsers in verdict.py can produce.
 """
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
-from bugpipe.verdict import ISSUE_REPOS, IssueRepo, ReadResult, Run, Verdict
+from bugpipe.verdict import (
+    ISSUE_REPOS,
+    IssueRepo,
+    ReadResult,
+    Run,
+    Verdict,
+    without_invisible,
+)
 from bugpipe.versions import REPOS, Versions, short
 
 MARKER = "<!-- bug-pipeline:triage -->"
@@ -25,12 +35,12 @@ _LAST_REPLY = re.compile(rf"{re.escape(MARKER)}\n<!-- bug-pipeline:last-reply ([
 ZWSP = "\u200b"
 DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
 
-# Budgets in characters. The sum of every block stays under 20,000.
+# Budgets in characters. The sum of every block stays under 22,000.
 SCRIPT_LIMIT = 7_700
 SCRIPT_BLOCK = 7_740  # the script plus both fences
 OUTPUT_LIMIT = 2_000
 OUTPUT_BLOCK = 2_040
-CAUSE_BUDGET = 1_600
+EXPLANATION_BUDGET = 2_900  # the summary, the cause and the fix together
 MISSING_BUDGET = 2_400
 FIX_PRS_SHOWN = 5
 
@@ -54,8 +64,8 @@ _STATUSES = {
 # The other repos whose code changes with the target `upstream`.
 _USES = {"polars-bio": ("formats", "functions"), "functions": ("formats",)}
 
-# For the other outcomes, the field `cause` is the reason for that verdict.
-_ABOUT_A_CAUSE = ("reproduced", "fixed_on_master", "fixed_upstream")
+# For the other outcomes, the summary is the reason for that verdict.
+_WHAT_HAPPENS = ("reproduced", "fixed_on_master", "fixed_upstream")
 
 _PLAIN_ESCAPES = {
     "<": "&lt;",
@@ -66,11 +76,17 @@ _PLAIN_ESCAPES = {
     # GitHub renders $x$ as a formula even when the dollars are backslash-escaped,
     # so each one gets a zero-width space on both sides instead.
     "$": ZWSP + "$" + ZWSP,
-    **{c: "\\" + c for c in "\\`*_[]()~|"},
+    # Round brackets stay: without a raw square bracket they make no link.
+    **{c: "\\" + c for c in "\\`*_[]~|"},
 }
-# What GitHub turns into a link: http://, https://, ftp://, www. and GH-123.
+# Code between two single backticks. Every other backtick is plain text.
+_SPAN = re.compile(r"(?<!`)`(?!\s*`)([^`]+)`(?!`)")
+# A list, a rule or a checkbox, at the start of a block. Backslashes stop no checkbox.
+_BLOCK_START = re.compile(r"[-+\[]|\d+[.)]")
+# What GitHub turns into a link: http://, https://, ftp://, www., GH-123 and
+# owner/repo/issues/123, also with pull or discussions.
 # The zero-width space goes after the part that triggers it; the case is kept.
-_AUTOLINK = re.compile(r"(?i)(?:https?|ftp):(?=//)|www(?=\.)|gh-(?=\d)")
+_AUTOLINK = re.compile(r"(?i)(?:https?|ftp):(?=//)|www(?=\.)|gh-(?=\d)|/(?:issues|pull|discussions)/(?=\d)")
 _ANSI = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI
     r"|\x9b[0-?]*[ -/]*[@-~]"
@@ -83,15 +99,31 @@ def _break_autolinks(m: re.Match) -> str:
     return m.group(0) + ZWSP
 
 
+def _units(text: str) -> Iterator[str]:
+    """The text in escaped pieces that must not be cut: one character, or one code span."""
+    # First of all, so that nothing is taken out between two backticks later.
+    text = without_invisible(text).strip()
+    if _BLOCK_START.match(text):
+        yield ZWSP
+    for i, part in enumerate(_SPAN.split(text)):
+        is_code = i % 2 == 1
+        if is_code and part.splitlines() != [part]:
+            is_code, part = False, f"`{part}`"
+        part = re.sub(r"\s+", " ", part)
+        if is_code:
+            yield f"`{part}`"
+        else:
+            yield from (_PLAIN_ESCAPES.get(c, c) for c in _AUTOLINK.sub(_break_autolinks, part))
+
+
 def _plain(text: str, budget: int) -> tuple[str, bool]:
-    """Escape text so that it renders as itself, in at most `budget` characters."""
-    text = " ".join(text.split())
-    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
-    text = _AUTOLINK.sub(_break_autolinks, text)
+    """Escape text so that it renders as itself, in at most `budget` characters.
+
+    Only code spans are kept. Also tells whether the text was cut.
+    """
     out: list[str] = []
     used = 0
-    for c in text:
-        unit = _PLAIN_ESCAPES.get(c, c)
+    for unit in _units(text):
         if used + len(unit) > budget - 2:
             # The guard keeps a cut-off "@", "#" or "http:" from joining the note.
             return "".join(out) + ZWSP + "\u2026", True
@@ -239,24 +271,47 @@ def _table(runs: list[Run], issue_repo: str, versions: Versions | None) -> str:
     return "\n".join(rows)
 
 
-def _missing(items: tuple[str, ...], run_url: str) -> str:
+def _points(items: tuple[str, ...], budget: int) -> tuple[list[str], int, bool]:
+    """The items as lines of a list, what is left of the budget, and whether text was cut."""
     lines: list[str] = []
-    left = MISSING_BUDGET
-    shown = 0
     for item in items:
-        if not " ".join(item.split()):
+        text, cut = _plain(item, budget)
+        if not text:
             continue
-        text, cut = _plain(item, left)
-        if left <= 8:
-            break
+        if budget <= 8:
+            return lines, budget, True
         lines.append(f"- {text}")
-        left -= len(text)
-        shown += 1
+        budget -= len(text)
         if cut:
-            break
-    skipped = len([i for i in items if " ".join(i.split())]) - shown
-    out = "**What is missing:**\n" + "\n".join(lines) if lines else ""
-    if lines and skipped:
+            return lines, budget, True
+    return lines, budget, False
+
+
+def _explanation(v: Verdict, run_url: str) -> list[str]:
+    """What the judge says about the bug, or the reason for another verdict."""
+    sections: list[str] = []
+    summary, shortened = _plain(v.summary, EXPLANATION_BUDGET)
+    if summary:
+        label = "**What happens:** " if v.outcome in _WHAT_HAPPENS else ""
+        sections.append(label + summary)
+    left = EXPLANATION_BUDGET - len(summary)
+    fix = "Possible fix" if v.outcome == "reproduced" else "How it was fixed"
+    for label, items in (("Likely cause", v.cause), (fix, v.fix)):
+        lines, left, cut = _points(items, left)
+        shortened = shortened or cut
+        if lines:
+            sections.append("\n".join([f"**{label}**", *lines]))
+    if shortened:
+        sections.append(f"The explanation was shortened; the full text is in {_artifacts(run_url)}.")
+    if v.related:
+        sections.append(f"**Related:** {', '.join(f'#{n:d}' for n in v.related)}")
+    return sections
+
+
+def _missing(items: tuple[str, ...], run_url: str) -> str:
+    lines, _, cut = _points(items, MISSING_BUDGET)
+    out = "\n".join(["**What is missing:**", *lines]) if lines else ""
+    if lines and cut:
         out += f"\n\nThe list was shortened; the full text is in {_artifacts(run_url)}."
     return out
 
@@ -324,11 +379,7 @@ def render(
         sections.append(_open_fixes(fix_prs))
     if runs:
         sections.append(_table(runs, issue_repo, versions))
-    if v.cause.strip():
-        cause, cut = _plain(v.cause, CAUSE_BUDGET)
-        note = f" (shortened; the full text is in {_artifacts(run_url)})" if cut else ""
-        label = "Likely cause" if v.outcome in _ABOUT_A_CAUSE else "Why"
-        sections.append(f"**{label}:** {cause}{note}")
+    sections += _explanation(v, run_url)
     if v.missing:
         missing = _missing(v.missing, run_url)
         if missing:
@@ -356,5 +407,5 @@ def replaced(url: str) -> str:
 
 def script_invalid(v: Verdict) -> str:
     """For the summary of the run: why the result of the script is not published."""
-    cause, _ = _plain(v.cause, CAUSE_BUDGET)
-    return f"The script did not test the report, so nothing is published.\n\n**Why:** {cause}\n"
+    reason, _ = _plain(v.summary, EXPLANATION_BUDGET)
+    return f"The script did not test the report, so nothing is published.\n\n**Why:** {reason}\n"

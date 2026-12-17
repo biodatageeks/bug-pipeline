@@ -42,7 +42,7 @@ Decide this before you think about any other outcome. Read the script and the ou
 - Does it compare with the right result, and would it have noticed the bug?
 - Did it run at all on `master`? If `master` is `error` or `unavailable`, it did not.
 
-If one answer is no, choose `script_invalid`, whatever the results are, and say in `cause` what the script has to do differently. Nothing is published then: `present` would confirm a bug that nobody has seen, and `not_reproduced` would tell the reporter that we could not find the bug, although we have not really tried. The triage starts again with a new script, and whoever writes the next script gets this one, its output on `master` and your `cause`; after three failures a maintainer takes over. Do not choose another outcome to avoid this.
+If one answer is no, choose `script_invalid`, whatever the results are, and say in `summary` what the script has to do differently. Nothing is published then: `present` would confirm a bug that nobody has seen, and `not_reproduced` would tell the reporter that we could not find the bug, although we have not really tried. The triage starts again with a new script, and whoever writes the next script gets this one, its output on `master` and your `summary`; after three failures a maintainer takes over. Do not choose another outcome to avoid this.
 
 There is one exception: a new script would not help, because the report or the source shows that `intended`, `duplicate`, `needs_private_or_large_data`, `other_os` or `not_a_bug` is right. These five do not depend on the results.
 
@@ -67,14 +67,14 @@ The pipeline sets the labels and looks for open fix PRs itself. You choose one v
 - `reproduced`: `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_upstream`: `master` is `present` and `upstream` is `absent`. Not possible for a `formats` issue.
 - `fixed_on_master`: `release` is `present` and `master` is `absent`.
-- `fixed_in_release`: the script tested the report, `release` and `master` are `absent`, `upstream` is not `present`, and the code of the release shows a sign of a change: the message, function or code path that the report names is gone or different from what the report describes, or a comment, a test or a guard there is about this very case. An error message that the report quotes and that is no longer in the source is enough, but a message that may come from another library, such as DataFusion, Polars or noodles, is no such sign. Look in `source-release/<repo>`, or in `source/<repo>` if `case/source-release.txt` says that the code is the same. No changelog entry is needed. Name in `cause` what shows it, with the file. That the script finds no bug is not a sign, and neither is code that only happens to handle the case. Choose `not_reproduced` if the code may always have handled the case, if the report names the version of `release` or a newer one as the one with the problem, if the code of the release that matters could not be fetched or its version is not known, or if you would have to guess.
-- `not_reproduced`: the script tested the report, `master` is `absent` and `release` is not `present`, and `fixed_in_release` does not fit. Also if the bug is only in `upstream`: say in `cause` that it appears with the newest code of the repos it uses.
+- `fixed_in_release`: the script tested the report, `release` and `master` are `absent`, `upstream` is not `present`, and the code of the release shows a sign of a change: the message, function or code path that the report names is gone or different from what the report describes, or a comment, a test or a guard there is about this very case. An error message that the report quotes and that is no longer in the source is enough, but a message that may come from another library, such as DataFusion, Polars or noodles, is no such sign. Look in `source-release/<repo>`, or in `source/<repo>` if `case/source-release.txt` says that the code is the same. No changelog entry is needed. Name in `summary` what shows it, with the file. That the script finds no bug is not a sign, and neither is code that only happens to handle the case. Choose `not_reproduced` if the code may always have handled the case, if the report names the version of `release` or a newer one as the one with the problem, if the code of the release that matters could not be fetched or its version is not known, or if you would have to guess.
+- `not_reproduced`: the script tested the report, `master` is `absent` and `release` is not `present`, and `fixed_in_release` does not fit. Also if the bug is only in `upstream`: say in `summary` that it appears with the newest code of the repos it uses.
 - `intended`: the software does what it documents.
 - `duplicate`: the report or a comment names another issue in the same repo about the same problem. Put its number in `duplicate_of`.
 - `needs_private_or_large_data`: the problem cannot be shown without such data.
 - `other_os`: it happens only on macOS or Windows. The script ran on Linux.
 - `not_a_bug`: a feature request, a question or a plan.
-- `script_invalid`: the script did not test the report, see above. Accepted with any results. Needs `cause`.
+- `script_invalid`: the script did not test the report, see above. Accepted with any results. Needs `summary`.
 
 ## `size` and `repos`
 
@@ -91,9 +91,23 @@ Pins between the three repos do not count as a dependency change, or every upstr
 
 `repos` names every repo whose code must change, which is often not the repo of the issue: a wrong value in `polars-bio` may come from a reader in `formats`. Follow the call to the place where it goes wrong. A repo that only has to move its pin is not in the list.
 
-## `cause`
+## The explanation
 
-At most 1,500 characters of plain text for the reporter and the maintainer: what goes wrong and why, with the names of the files and functions. Write only what you saw in the source or in the output. If you are not sure, say so. For an outcome other than `reproduced`, give the reason for the verdict. For `script_invalid`, it goes to the summary of the run, which is public too, and to whoever writes the next script.
+`summary`, `cause`, `fix` and `related` become the text of the public comment. Write for the person who reported the bug, in plain language:
+
+- Use short sentences. Say each thing once.
+- Put every name, call, file and error message into single backticks, like `read_bed` or `src/lib.rs`. They are the only formatting that is kept: no links, no headings, no line breaks. Leave out the backticks that are part of an error message.
+- Do not repeat the results, the comment shows them in a table. Give no counts from the output of the script, and no remark on how you worked.
+- Write only what you saw in the source or in the output. If you are not sure, say so.
+
+The fields:
+
+- `summary`: one or two sentences, at most 300 characters. For `reproduced`, `fixed_on_master` and `fixed_upstream`: what happens, and when. For every other outcome: the reason for the verdict. For `script_invalid`: what the next script has to do differently, in at most 600 characters. That goes to the summary of the run, which is public too, and to whoever writes the next script.
+- `cause`: a list of up to 4 points, each one or two short sentences of at most 200 characters: why it goes wrong, with the files and functions.
+- `fix`: a list of up to 3 points of the same length. For `reproduced`: what could be changed. For a bug that is already fixed: what was changed, if you saw it.
+- `related`: up to 3 numbers of other issues in the same repo that are about a similar problem. Only numbers that you have seen named in the report or in a comment; never guess one.
+
+`cause`, `fix` and `related` are only for `reproduced`, `fixed_on_master`, `fixed_in_release` and `fixed_upstream`, and may be empty there. For every other outcome they are empty lists.
 
 ## `missing`
 
@@ -110,7 +124,15 @@ A `polars-bio` issue says that `read_bed` with `use_zero_based=True` returns an 
   "outcome": "reproduced",
   "size": "L",
   "repos": ["formats"],
-  "cause": "The BED reader subtracts one from the end also when zero-based output is asked for, in datafusion/bio-format-bed/src/physical_exec.rs. BED ends are already exclusive, so the value must stay as it is in the file. This changes coordinates that users get today.",
+  "summary": "`read_bed` with `use_zero_based=True` returns an end that is too small by one.",
+  "cause": [
+    "The BED reader subtracts one from the end also when zero-based output is asked for, in `datafusion/bio-format-bed/src/physical_exec.rs`.",
+    "The end in a BED file is already exclusive, so it must stay as it is."
+  ],
+  "fix": [
+    "Return the end from the file as it is if `use_zero_based` is set. This changes coordinates that users get today."
+  ],
+  "related": [],
   "missing": [],
   "duplicate_of": null
 }

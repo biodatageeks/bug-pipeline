@@ -502,7 +502,7 @@ def _read_attempt(runner: Runner, run: int, repo: str, judged: bool) -> Attempt 
         reason = None
         if judged:
             download_artifact(runner, run, "script-invalid", folder / "judge")
-            reason = parse_judge(_read_answer(folder / "judge" / "judge.json"), [], repo).cause
+            reason = parse_judge(_read_answer(folder / "judge" / "judge.json"), [], repo).summary
     return Attempt(read.script, read.crate, master.status, master.output, reason)
 
 

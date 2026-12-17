@@ -460,6 +460,9 @@ def test_fetch_survives_broken_unicode(tmp_path):
 
 # --- last-attempt ---
 
+OLD_INVALID = dict(
+    outcome="script_invalid", size=None, repos=[], cause="touch", missing=[], duplicate_of=None
+)
 TITLE, DRY_TITLE = "triage polars-bio 7", "triage polars-bio 7 (dry run)"
 
 
@@ -471,7 +474,7 @@ def artifacts(status=b"error\n", output=b"Traceback", reason=None, **change):
         "run-release": {"release/status": b"present\n"},
     }
     if reason is not None:
-        found["script-invalid"] = {"judge.json": json.dumps(INVALID | dict(cause=reason)).encode()}
+        found["script-invalid"] = {"judge.json": json.dumps(INVALID | dict(summary=reason)).encode()}
     return found
 
 
@@ -597,6 +600,8 @@ def test_a_request_that_fails_does_not_stop_the_triage(part, tmp_path, capsys):
         (dict(missing=[{HOSTILE: HOSTILE}]), "'type'"),
         ({"script-invalid": {"judge.json": b"{}"}}, "'required'"),
         ({"script-invalid": {}}, "no readable answer file"),
+        # From before the explanation had parts: such artifacts are kept for 30 days.
+        ({"script-invalid": {"judge.json": json.dumps(OLD_INVALID).encode()}}, "schema rule"),
     ],
 )
 def test_a_damaged_artifact_does_not_stop_the_triage(change, why, tmp_path, capsys):
@@ -633,7 +638,7 @@ def test_the_last_attempt_takes_nothing_from_the_issue(char, tmp_path):
     server.comment("alice", char * 300_000)
     output = ("start" + char * 5_000 + "end").encode()
     server.triage_run(
-        TITLE, artifacts(output=output, reason=char * 1_499 + "x", script=char * 19_999 + "x")
+        TITLE, artifacts(output=output, reason=char * 799 + "x", script=char * 19_999 + "x")
     )
     issue = fetch(server, tmp_path)
     assert issue["body"] and issue["comments"][0]["body"]
@@ -734,7 +739,10 @@ def test_an_output_can_never_add_another_one(tmp_path, outputs, monkeypatch):
 # --- publish ---
 
 
-JUDGE = dict(outcome="reproduced", size="S", repos=["formats"], cause="x", missing=[], duplicate_of=None)
+JUDGE = dict(
+    outcome="reproduced", size="S", repos=["formats"], summary="x", cause=[], fix=[], related=[],
+    missing=[], duplicate_of=None,
+)  # fmt: skip
 
 
 COMMITS = {"polars-bio": "a" * 40, "formats": "b" * 40, "functions": "v0.27.2"}
@@ -881,14 +889,17 @@ ABSENT = dict(release=(b"absent\n", b"ok"), master=(b"absent\n", b"ok"))
 
 def test_publish_fixed_in_release(files, outputs):
     server = FakeServer()
-    judge = JUDGE | dict(outcome="fixed_in_release", size=None, repos=[], cause="CHANGELOG.md names it")
+    judge = JUDGE | dict(outcome="fixed_in_release", size=None, repos=[], summary="CHANGELOG.md names it")
     assert run(server, "publish", *ISSUE, *files(judge=judge, **ABSENT)) == 0
     assert server.labels == {"needs-human"} and outputs() == {"result": "fixed"}
     assert "latest release of polars-bio, `0.38.0`" in server.comments[0]["body"]
 
 
 INVALID = JUDGE | dict(
-    outcome="script_invalid", size=None, repos=[], cause="The file was empty.\n::error::<b>@all</b>"
+    outcome="script_invalid",
+    size=None,
+    repos=[],
+    summary="The file was empty.\n::error::<b>@all</b>",
 )
 
 
@@ -917,7 +928,7 @@ def test_check_judge_marks_a_reason_that_may_be_kept(files, outputs):
     assert outputs() == {"script_invalid": "true"}
 
 
-@pytest.mark.parametrize("change", [dict(cause="ghp_x"), dict(cause=""), dict(outcome="x")])
+@pytest.mark.parametrize("change", [dict(summary="ghp_x"), dict(summary=""), dict(outcome="x")])
 def test_check_judge_marks_no_refused_answer(change, files, outputs):
     assert run(FakeServer(), "check-judge", *ISSUE, *files(judge=INVALID | change, **ABSENT)) == 1
     assert outputs() == {}

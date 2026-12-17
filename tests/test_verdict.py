@@ -18,7 +18,17 @@ RUNS = [Run("release", "present", ""), Run("master", "present", ""), Run("upstre
 
 
 def judge(**kw):
-    base = dict(outcome="reproduced", size="S", repos=["formats"], cause="x", missing=[], duplicate_of=None)
+    base = dict(
+        outcome="reproduced",
+        size="S",
+        repos=["formats"],
+        summary="x",
+        cause=[],
+        fix=[],
+        related=[],
+        missing=[],
+        duplicate_of=None,
+    )
     return json.dumps(base | kw)
 
 
@@ -71,17 +81,17 @@ def test_reproduced_is_refused_when_upstream_has_the_fix():
 @pytest.mark.parametrize("master", ["present", "absent", "error", "unavailable"])
 def test_a_script_that_tests_nothing_is_accepted_with_any_result(release, master):
     runs = [Run("release", release, ""), Run("master", master, "")]
-    answer = judge(outcome="script_invalid", size=None, repos=[], cause="never reached the reader")
+    answer = judge(outcome="script_invalid", size=None, repos=[], summary="never reached the reader")
     v = parse_judge(answer, runs, PB)
-    assert (v.outcome, v.cause) == ("script_invalid", "never reached the reader")
+    assert (v.outcome, v.summary) == ("script_invalid", "never reached the reader")
 
 
 @pytest.mark.parametrize("outcome", ["script_invalid", "fixed_in_release"])
-@pytest.mark.parametrize("cause", ["", " \n"])
-def test_outcomes_that_need_a_reason(outcome, cause):
+@pytest.mark.parametrize("summary", ["", " \n"])
+def test_outcomes_that_need_a_reason(outcome, summary):
     runs = [Run("release", "absent", ""), Run("master", "absent", "")]
-    with pytest.raises(InvalidAnswer, match="cause"):
-        parse_judge(judge(outcome=outcome, size=None, repos=[], cause=cause), runs, PB)
+    with pytest.raises(InvalidAnswer, match="summary"):
+        parse_judge(judge(outcome=outcome, size=None, repos=[], summary=summary), runs, PB)
 
 
 @pytest.mark.parametrize("repo", ["polars-bio", "formats", "functions"])
@@ -224,15 +234,28 @@ def test_not_a_bug_has_no_labels():
         dict(outcome="approved"),
         dict(size=None),
         dict(repos=[]),
-        dict(cause="a" * 1501),
-        dict(cause="token sk-ant-oat01-abc"),
-        dict(cause="ghs_" + "a" * 36),
-        dict(cause="ghp_x"),
-        dict(cause="gho_x"),
-        dict(cause="github_pat_x"),
+        dict(summary="a" * 801),
+        dict(summary="token sk-ant-oat01-abc"),
+        dict(summary="ghs_" + "a" * 36),
+        dict(summary="ghp_x"),
+        dict(summary="gho_x"),
+        dict(summary="github_pat_x"),
+        dict(cause="one long text"),
+        dict(cause=["a"] * 5),
+        dict(cause=["a" * 401]),
+        dict(cause=["a", "`ghp_x`"]),
+        dict(fix=["a"] * 4),
+        dict(fix=["a" * 401]),
+        dict(fix=["a", "`ghp_x`"]),
+        dict(related=[1, 2, 3, 4]),
+        dict(related=[0]),
+        dict(related=[1.0]),
+        dict(related=[True]),
+        dict(related=["1"]),
+        dict(related=[10**9]),
         dict(missing=["see ghp_abc"]),
         dict(missing=["a"] * 11),
-        dict(missing=["a" * 301]),
+        dict(missing=["a" * 401]),
         dict(repos=["formats", "formats"]),
         dict(duplicate_of="12"),
         dict(extra=1),
@@ -243,9 +266,58 @@ def test_rejected_answers(bad):
         parse_judge(judge(**bad), RUNS, PB)
 
 
+# The renderer takes these characters out, and the token would be whole again.
+@pytest.mark.parametrize("hidden", ["\u200b", "\u2060", "\ufeff", "\u202e", "\u00ad", "\x00", "\x1b"])
+@pytest.mark.parametrize("around", ["{}", "see `{}`"])
+def test_a_token_with_invisible_characters_is_refused(hidden, around):
+    text = around.format(f"gh{hidden}p{hidden}_abc")
+    for change in (dict(summary=text), dict(cause=[text]), dict(fix=[text]), dict(missing=[text])):
+        with pytest.raises(InvalidAnswer, match="token"):
+            parse_judge(judge(**change), RUNS, PB)
+    for change in (dict(script=text), dict(missing=[text]), dict(LARGE, reason=text)):
+        with pytest.raises(InvalidAnswer, match="token"):
+            parse_read(read(**change), PB)
+
+
+def test_invisible_characters_alone_are_no_reason_to_refuse():
+    assert parse_judge(judge(summary="a\u200bb"), RUNS, PB).summary == "a\u200bb"
+
+
+PARTS = dict(cause=["a", "b"], fix=["c"], related=[7, 9, 7])
+
+
+@pytest.mark.parametrize(
+    "outcome, results",
+    [
+        ("reproduced", ("present", "present", "present")),
+        ("fixed_on_master", ("present", "absent", "absent")),
+        ("fixed_in_release", ("absent", "absent", "absent")),
+        ("fixed_upstream", ("present", "present", "absent")),
+    ],
+)
+def test_a_bug_has_a_cause_a_fix_and_related_issues(outcome, results):
+    runs = [Run(r.target, status, "") for r, status in zip(RUNS, results, strict=True)]
+    v = parse_judge(judge(outcome=outcome, **PARTS), runs, PB)
+    assert (v.cause, v.fix, v.related) == (("a", "b"), ("c",), (7, 9))
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["not_reproduced", "intended", "duplicate", "needs_private_or_large_data", "other_os",
+     "not_a_bug", "script_invalid"],
+)  # fmt: skip
+def test_the_other_outcomes_have_only_a_summary(outcome):
+    """Nothing is lost for a part too many: it is left out."""
+    runs = [Run("release", "absent", ""), Run("master", "absent", "")]
+    v = parse_judge(judge(outcome=outcome, **PARTS), runs, PB)
+    assert (v.summary, v.cause, v.fix, v.related) == ("x", (), (), ())
+    with pytest.raises(InvalidAnswer):  # it would still be in the artifacts
+        parse_judge(judge(outcome=outcome, cause=["ghp_x"]), runs, PB)
+
+
 def test_missing_field_is_rejected():
     raw = json.loads(judge())
-    del raw["cause"]
+    del raw["summary"]
     with pytest.raises(InvalidAnswer):
         parse_judge(json.dumps(raw), RUNS, PB)
 
@@ -261,7 +333,9 @@ def test_not_a_json_object_is_invalid_answer(raw):
 def test_error_message_does_not_echo_the_rejected_text():
     secret = "sk-ant-oat01-SECRETVALUE"
     for raw, fn in [
-        (judge(cause=secret), lambda r: parse_judge(r, RUNS, PB)),
+        (judge(summary=secret), lambda r: parse_judge(r, RUNS, PB)),
+        (judge(cause=[secret]), lambda r: parse_judge(r, RUNS, PB)),
+        (judge(fix=[secret]), lambda r: parse_judge(r, RUNS, PB)),
         (judge(size=secret), lambda r: parse_judge(r, RUNS, PB)),
         (judge(outcome=secret), lambda r: parse_judge(r, RUNS, PB)),
         (read(script=secret), lambda r: parse_read(r, PB)),
@@ -305,7 +379,7 @@ def test_bug_with_empty_script_is_rejected():
         dict(script="# github_pat_abc"),
         dict(missing=["sk-ant-x"]),
         dict(missing=["a"] * 11),
-        dict(missing=["a" * 301]),
+        dict(missing=["a" * 401]),
         dict(extra=1),
     ],
 )
@@ -406,8 +480,9 @@ def test_lone_surrogates_are_refused(text):
         parse_read(read(script=text), PB)
     with pytest.raises(InvalidAnswer):
         parse_read(read(missing=[text]), PB)
-    with pytest.raises(InvalidAnswer):
-        parse_judge(judge(cause=text), RUNS, PB)
+    for change in (dict(summary=text), dict(cause=[text]), dict(fix=[text])):
+        with pytest.raises(InvalidAnswer):
+            parse_judge(judge(**change), RUNS, PB)
     with pytest.raises(InvalidAnswer):
         parse_judge(judge(missing=[text]), RUNS, PB)
 

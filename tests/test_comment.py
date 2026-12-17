@@ -34,7 +34,7 @@ def verdict(**kw):
         outcome="reproduced",
         size="S",
         repos=("formats",),
-        cause="x",
+        summary="x",
         missing=(),
         duplicate_of=None,
     )
@@ -47,7 +47,7 @@ def outside_fences(body):
 
 
 def test_quoted_text_is_inert():
-    body = render(verdict(cause="ping @mwiewior <img src=x> ``` end"), RUNS, READ, URL, PB)
+    body = render(verdict(summary="ping @mwiewior <img src=x> ``` end"), RUNS, READ, URL, PB)
     assert body.startswith(MARKER)
     assert "@mwiewior" not in body and "<img" not in body
 
@@ -59,7 +59,7 @@ def test_needs_info_lists_what_is_missing():
 
 def test_long_output_is_cut():
     body = render(verdict(), [Run("master", "present", "y" * 100_000)], READ, URL, PB)
-    assert len(body) < 20_000
+    assert len(body) < 22_000
 
 
 # --- plain text outside fences ---
@@ -79,28 +79,30 @@ def test_long_output_is_cut():
     ],
 )
 def test_no_formatting_survives(text):
-    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL, PB))
-    cause_line = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
-    cause_line = cause_line.removeprefix("**Likely cause:** ")
-    for raw in ("<", ">", "](", "**", "~~"):
-        assert raw not in cause_line
+    body = outside_fences(render(verdict(summary=text), RUNS, READ, URL, PB))
+    summary_line = next(l for l in body.splitlines() if l.startswith("**What happens"))
+    summary_line = summary_line.removeprefix("**What happens:** ")
+    for raw in ("<", ">", "**", "~~"):
+        assert raw not in summary_line
+    # A link needs both brackets without a backslash.
+    assert not re.search(r"(?<!\\)[\[\]]", summary_line)
 
 
 def test_existing_entities_are_not_decoded():
-    body = render(verdict(cause="&lt;b&gt;"), RUNS, READ, URL, PB)
+    body = render(verdict(summary="&lt;b&gt;"), RUNS, READ, URL, PB)
     assert "&amp;lt;b&amp;gt;" in body
 
 
 def test_automatic_links_are_broken():
     text = "see http://a.example https://b.example HTTPS://C.example www.d.example ftp://e.example"
-    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL, PB))
-    cause = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
-    assert not re.search(r"(?i)(https?|ftp)://|www\.", cause)
+    body = outside_fences(render(verdict(summary=text), RUNS, READ, URL, PB))
+    line = next(l for l in body.splitlines() if l.startswith("**What happens"))
+    assert not re.search(r"(?i)(https?|ftp)://|www\.", line)
 
 
 def test_issue_references_and_mentions_are_broken():
     body = render(
-        verdict(cause="fixes #123 and owner/repo#45, cc @a and a@b.example", missing=("see #9",)),
+        verdict(summary="fixes #123 and owner/repo#45, cc @a and a@b.example", missing=("see #9",)),
         RUNS,
         READ,
         URL,
@@ -113,11 +115,11 @@ def test_issue_references_and_mentions_are_broken():
 
 def test_newlines_cannot_break_out_of_the_paragraph():
     body = render(
-        verdict(cause="a\n\n# Title\n\n- item\r\n---\u2028> quote\x0b```\nb"), RUNS, READ, URL, PB
+        verdict(summary="a\n\n# Title\n\n- item\r\n---\u2028> quote\x0b```\nb"), RUNS, READ, URL, PB
     )
-    cause = [l for l in body.splitlines() if l.startswith("**Likely cause")]
-    assert len(cause) == 1
-    idx = body.splitlines().index(cause[0])
+    summary = [l for l in body.splitlines() if l.startswith("**What happens")]
+    assert len(summary) == 1
+    idx = body.splitlines().index(summary[0])
     nxt = body.splitlines()[idx + 1]
     assert nxt == ""  # the paragraph ended on one line
 
@@ -132,8 +134,165 @@ def test_newlines_cannot_break_out_of_a_list_item():
 
 
 def test_control_and_bidi_characters_removed_from_plain_text():
-    body = render(verdict(cause="a\x00b\x1b[31mc‮d"), RUNS, READ, URL, PB)
+    body = render(verdict(summary="a\x00b\x1b[31mc‮d"), RUNS, READ, URL, PB)
     assert "\x00" not in body and "\x1b" not in body and "‮" not in body
+
+
+# --- code spans ---
+
+
+def test_a_code_span_is_kept_as_written():
+    line = _summary_line("Two `pb.overlap(..., output_type=\"x\")` plans, see `a/b_c.rs`.")
+    assert line == "Two `pb.overlap(..., output_type=\"x\")` plans, see `a/b_c.rs`."
+
+
+# GitHub does nothing with these inside of a code span, as in a code fence.
+@pytest.mark.parametrize(
+    "code",
+    ["<img src=x>", "</details>", "<!-- x", "@mwiewior", "#1", "http://a.b", "[a](b)", "$x$", "a\\"],
+)
+def test_hostile_text_in_a_span_stays_in_it(code):
+    assert _summary_line(f"a `{code}` <b> @x") == f"a `{code}` &lt;b&gt; @{ZWSP}x"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a ` <b> @x",  # unpaired
+        "a `<b>\n@x` b",
+        "a `<b>\r@x` b",
+        "a `<b> @x\u2028` b",
+        "a ``<b> @x`` b",
+        "a ```<b> @x``` b",
+        "a `<b> @x`` b",
+        "a ``<b> @x` b",
+        "a `` <b> @x",
+        "a ` ` <b> @x",  # nothing in it
+        "a `\u200b` <b> @x",
+        "a `\x00` <b> @x",
+    ],
+)
+def test_other_backticks_are_plain_text(text):
+    line = _summary_line(text)
+    assert "<b>" not in line and "@x" not in line
+    assert not re.search(r"(?<!\\)`", line)
+
+
+def test_a_span_with_a_newline_does_not_turn_the_next_text_into_code():
+    assert _summary_line("`a\nb` <i> `c`") == r"\`a b\` &lt;i&gt; `c`"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`a`\u200b`b` <b> @x `c`",  # what is between them is taken out
+        "`a\x00`\x00` <b> @x `c`",
+        "\\`a` <b> @x `c`",
+        "`a` <b> @x ` `c`",
+        "``` `a` <b> @x `c`",
+    ],
+)
+def test_nothing_is_raw_outside_of_the_spans_that_github_sees(text):
+    line = _summary_line(text)
+    # A run of backticks up to the next one of the same length.
+    bare = line.replace("\\\\", "").replace("\\`", "")
+    rest = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", bare)
+    assert "`" not in rest and "<b>" not in rest and "@x" not in rest
+
+
+def test_a_code_span_is_never_cut():
+    for n in range(2_850, 2_910):
+        body = render(verdict(summary="a" * n + " `<b> @x` end"), [], READ, URL, PB)
+        line = next(line for line in body.splitlines() if line.startswith("**What happens"))
+        assert line.count("`") in (0, 2)
+        assert "<b>" not in line or "`<b> @x`" in line
+
+
+@pytest.mark.parametrize(
+    "text, shown",
+    [(t, t) for t in ("- a", "+ a", "1. a", "12) a", "---", "- - -")]
+    # GitHub makes a checkbox of these, also with the backslashes.
+    + [("[x] a", r"\[x\] a"), ("[X] a", r"\[X\] a"), ("[ ] a", r"\[ \] a")],
+)
+def test_text_cannot_start_a_list_a_rule_or_a_checkbox(text, shown):
+    """The summary of some outcomes and every point stand at the start of a block."""
+    v = verdict(outcome="intended", summary=text, cause=(text,), fix=(text,), missing=(text,))
+    lines = render(v, [], READ, URL, PB).splitlines()
+    assert lines.count(ZWSP + shown) == 1 and lines.count("- " + ZWSP + shown) == 3
+
+
+@pytest.mark.parametrize("kind", ["issues", "pull", "discussions", "ISSUES", "Pull", "Discussions"])
+@pytest.mark.parametrize("start", ["cli/cli", "/cli/cli", "CLI/cli", "see github.com/cli/cli", "cli/cli/"])
+def test_references_with_a_path_are_broken(kind, start):
+    """GitHub links owner/repo/issues/1 to the issue, which may be in any public repo."""
+    assert _summary_line(f"{start}/{kind}/1 now") == f"{start}/{kind}/{ZWSP}1 now"
+    v = verdict(cause=(f"{start}/{kind}/1",), fix=(f"{start}/{kind}/1",), missing=(f"{start}/{kind}/1",))
+    assert render(v, RUNS, READ, URL, PB).count(f"- {start}/{kind}/{ZWSP}1\n") == 3
+
+
+def test_other_paths_stay_as_they_are():
+    assert _summary_line("src/issues/a.rs and tests/pull/") == "src/issues/a.rs and tests/pull/"
+
+
+def test_round_brackets_are_not_escaped():
+    assert _summary_line("calls f(x) (twice)") == "calls f(x) (twice)"
+
+
+# --- the parts of the explanation ---
+
+
+def test_the_parts_of_the_explanation():
+    v = verdict(
+        summary="Two `pb.overlap` plans fail.",
+        cause=("One name, `s1`.", "Two queries drop it."),
+        fix=("Give each call its own name.",),
+        related=(535, 12),
+    )
+    assert """
+
+**What happens:** Two `pb.overlap` plans fail.
+
+**Likely cause**
+- One name, `s1`.
+- Two queries drop it.
+
+**Possible fix**
+- Give each call its own name.
+
+**Related:** #535, #12
+
+<details>
+""" in render(v, RUNS, READ, URL, PB)
+
+
+@pytest.mark.parametrize("outcome", ["fixed_on_master", "fixed_in_release", "fixed_upstream"])
+def test_the_fix_of_a_fixed_bug_is_not_called_possible(outcome):
+    body = render(verdict(outcome=outcome, fix=("It copies the batch.",)), RUNS, READ, URL, PB)
+    assert "**How it was fixed**\n- It copies the batch.\n" in body and "Possible fix" not in body
+
+
+def test_a_point_stays_one_point():
+    v = verdict(cause=("a\n\n# Title\n- <b>\n```\n@x",), fix=("</details>\n\n**Related:** #1",))
+    body = outside_fences(render(v, RUNS, READ, URL, PB))
+    part = body[body.index("**Likely cause**") : body.index("<details>")]
+    assert len(part.strip().splitlines()) == 5
+    assert "<" not in part and "@x" not in part and "#1" not in part
+
+
+def test_the_longest_points_of_normal_text_are_not_cut():
+    text = ("Both `s1` and `s2` are looked up (late). " * 5).strip()  # 200 characters
+    v = verdict(summary=text, cause=(text,) * 4, fix=(text,) * 3)
+    body = render(v, RUNS, READ, URL, PB)
+    assert body.count(text) == 8 and "shortened" not in body
+    # A few characters too many, in every point.
+    v = verdict(summary="a" * 350, cause=("b" * 250,) * 4, fix=("c" * 250,) * 3)
+    assert "shortened" not in render(v, RUNS, READ, URL, PB)
+
+
+def test_points_that_are_too_long_are_cut_and_the_comment_says_so():
+    body = render(verdict(**LONGEST), RUNS, READ, URL, PB)
+    assert f"\n\nThe explanation was shortened; the full text is in {ARTIFACTS}.\n\n" in body
+    assert "**Related:** #999999999" in body
 
 
 # --- code fences ---
@@ -174,9 +333,9 @@ def test_long_script_is_cut_and_says_so():
 
 
 def test_other_text_that_was_cut_is_in_the_artifacts_too():
-    v = verdict(outcome="not_reproduced", cause="&" * 1_500, missing=("&" * 300,) * 10)
+    v = verdict(outcome="not_reproduced", summary="&" * 1_500, missing=("&" * 300,) * 10)
     body = render(v, RUNS, READ, URL, PB)
-    assert f" (shortened; the full text is in {ARTIFACTS})" in body
+    assert f"The explanation was shortened; the full text is in {ARTIFACTS}." in body
     assert f"The list was shortened; the full text is in {ARTIFACTS}." in body
     assert "run log" not in body.replace(f"Details: [run log]({URL})", "")
 
@@ -209,9 +368,11 @@ def test_no_runs_means_no_table():
     assert "|" not in body
 
 
-def test_empty_cause_and_script_are_left_out():
-    body = render(verdict(cause="  "), [], ReadResult("bug", "", 1, (), None), URL, PB)
-    assert "Likely cause" not in body
+def test_empty_parts_and_script_are_left_out():
+    v = verdict(summary="  ", cause=("", " \u200b "), fix=())
+    body = render(v, [], ReadResult("bug", "", 1, (), None), URL, PB)
+    for label in ("What happens", "Likely cause", "Possible fix", "Related", "- "):
+        assert label not in body.split("-->\n\n")[1]
     assert "<details>" not in body
 
 
@@ -277,21 +438,24 @@ def test_no_promises():
 
 # --- size of the whole comment ---
 
+# The longest lists that the schema lets through.
+LONGEST = dict(cause=("&" * 400,) * 4, fix=("&" * 400,) * 3, related=(999_999_999,) * 3)
+
 
 @pytest.mark.parametrize("ch", ["&", "#", "`", "<", "@", "_", "a"])
 def test_worst_case_stays_under_the_limit(ch):
     nasty = ch * 20_000
-    v = verdict(outcome="not_reproduced", cause=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
+    v = verdict(outcome="not_reproduced", summary=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
     runs = [Run(t, "present", nasty) for t in ("release", "master", "upstream")]
     for script in (nasty, "`" * 8_000, "``a" * 6_000):
         read = ReadResult("bug", script, 50, (), None)
         body = render(v, runs, read, URL, PB, last_reply=10**18)
-        assert len(body) < 20_000
+        assert len(body) < 22_000
 
 
 def test_realistic_legit_comment_is_not_cut():
-    cause = "The reader drops the last record when the file has no trailing newline. " * 20
-    v = verdict(outcome="not_reproduced", cause=cause[:1_400], missing=("the input file",) * 3)
+    text = "The reader drops the last record when the file has no trailing newline. " * 20
+    v = verdict(outcome="not_reproduced", summary=text[:1_500], missing=("the input file",) * 3)
     body = render(v, RUNS, READ, URL, PB)
     assert "shortened" not in body
 
@@ -299,22 +463,22 @@ def test_realistic_legit_comment_is_not_cut():
 # --- fix round 1: GH-N references, formulas, letter case ---
 
 
-def _cause_line(text):
-    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL, PB))
-    line = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
-    return line.removeprefix("**Likely cause:** ")
+def _summary_line(text):
+    body = outside_fences(render(verdict(summary=text), RUNS, READ, URL, PB))
+    line = next(l for l in body.splitlines() if l.startswith("**What happens"))
+    return line.removeprefix("**What happens:** ")
 
 
 @pytest.mark.parametrize("ref", ["GH-12", "gh-12", "Gh-12", "gH-7"])
 def test_gh_references_are_broken(ref):
-    assert not re.search(r"(?i)gh-\d", _cause_line(f"see {ref} now"))
+    assert not re.search(r"(?i)gh-\d", _summary_line(f"see {ref} now"))
     body = render(verdict(outcome="not_reproduced", missing=(f"see {ref}",)), RUNS, READ, URL, PB)
     assert not re.search(r"(?i)gh-\d", outside_fences(body))
 
 
 @pytest.mark.parametrize("text", ["$x$", "$$x$$", "$`x`$", "a $ 5 b"])
 def test_dollar_signs_cannot_form_a_formula(text):
-    line = _cause_line(text)
+    line = _summary_line(text)
     # GitHub reads backslash-escaped dollars as math too, so each one is walled off.
     assert "\\$" not in line
     for m in re.finditer(r"\$", line):
@@ -323,7 +487,7 @@ def test_dollar_signs_cannot_form_a_formula(text):
 
 @pytest.mark.parametrize("link", ["WWW.Example.com", "Www.a.b", "www.a.b", "HTTP://a.b", "Https://a.b"])
 def test_autolink_breaking_keeps_the_letter_case(link):
-    line = _cause_line(f"go {link} now")
+    line = _summary_line(f"go {link} now")
     assert not re.search(r"(?i)(https?|ftp)://|www\.", line)
     assert link[:4].lower() in line.lower().replace(ZWSP, "")
     assert link[:3] in line  # the case is kept
@@ -333,12 +497,12 @@ def test_worst_case_with_dollars_and_gh_stays_under_the_limit():
     for ch in ("$", "GH-1 "):
         v = verdict(
             outcome="not_reproduced",
-            cause=(ch * 1_500)[:1_500],
+            summary=(ch * 1_500)[:1_500],
             missing=tuple((ch * 300)[:300] for _ in range(10)),
         )
         runs = [Run(t, "present", "x" * 9_000) for t in ("release", "master", "upstream")]
         body = render(v, runs, ReadResult("bug", "a" * 20_000, 1, (), None), URL, PB)
-        assert len(body) < 20_000
+        assert len(body) < 22_000
 
 
 def test_source_has_no_invisible_literals():
@@ -352,12 +516,14 @@ def test_source_has_no_invisible_literals():
 # --- the repo the issue was reported in ---
 
 FMT, FUN = "formats", "functions"
+
+
 @pytest.mark.parametrize("outcome", OUTCOMES)
-def test_the_label_of_the_cause_fits_the_outcome(outcome):
-    body = render(verdict(outcome=outcome, cause="because"), RUNS, READ, URL, PB)
-    about_a_cause = outcome in ("reproduced", "fixed_on_master", "fixed_upstream")
-    assert ("**Likely cause:** because" in body) == about_a_cause
-    assert ("**Why:** because" in body) == (not about_a_cause)
+def test_the_summary_has_a_heading_only_if_it_tells_what_happens(outcome):
+    body = render(verdict(outcome=outcome, summary="because"), RUNS, READ, URL, PB)
+    what_happens = outcome in ("reproduced", "fixed_on_master", "fixed_upstream")
+    assert ("\n\n**What happens:** because\n\n" in body) == what_happens
+    assert ("\n\nbecause\n\n" in body) == (not what_happens)
 
 
 BIO = ReadResult("bug", "fn main() {}", 1, (), "bio-format-bed")
@@ -472,11 +638,11 @@ def test_the_script_stays_verbatim_with_a_language(repo):
 @pytest.mark.parametrize("repo", [PB, FMT, FUN])
 @pytest.mark.parametrize("ch", ["`", "a", "&"])
 def test_worst_case_stays_under_the_limit_for_every_repo(repo, ch):
-    v = verdict(outcome="not_reproduced", cause=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
+    v = verdict(outcome="not_reproduced", summary=ch * 1_500, missing=tuple(ch * 300 for _ in range(10)))
     runs = [Run(t, "present", ch * 20_000) for t in ("release", "master", "upstream")]
     for script in (ch * 20_000, "`" * 8_000, "``a" * 6_000):
         body = render(v, runs, ReadResult("bug", script, 50, (), None), URL, repo)
-        assert len(body) < 20_000
+        assert len(body) < 22_000
 
 
 @pytest.mark.parametrize("repo", [PB, FMT, FUN])
@@ -509,12 +675,12 @@ def test_at_most_five_open_fixes_are_shown():
 
 
 def test_worst_case_with_open_fixes_stays_under_the_limit():
-    v = verdict(cause="&" * 1_500, missing=tuple("&" * 300 for _ in range(10)), repos=(PB, FMT, FUN))
+    v = verdict(summary="&" * 1_500, missing=tuple("&" * 300 for _ in range(10)), repos=(PB, FMT, FUN), **LONGEST)
     runs = [Run(t, "unavailable", "a" * 20_000) for t in ("release", "master", "upstream")]
     many = list(range(10**9, 10**9 + 10_000))
     for script in ("a" * 20_000, "``a" * 6_000):
         body = render(v, runs, ReadResult("bug", script, 50, (), None), URL, PB, fix_prs=many)
-        assert len(body) < 20_000
+        assert len(body) < 22_000
 
 
 # --- the versions that were tested ---
@@ -559,25 +725,25 @@ def test_the_table_without_a_version():
 @pytest.mark.parametrize("repo, version", [(PB, "0.38.0"), (FMT, "v1.17.1"), (FUN, "v0.27.2")])
 def test_fixed_in_release_names_the_version_and_asks_for_a_reply(repo, version):
     runs = [Run("release", "absent", ""), Run("master", "absent", "")]
-    v = verdict(outcome="fixed_in_release", size=None, repos=(), cause="Fixed in CHANGELOG.md")
+    v = verdict(outcome="fixed_in_release", size=None, repos=(), summary="Fixed in CHANGELOG.md")
     body = render(v, runs, READ, URL, repo, versions=VERSIONS)
     s = body.split("\n\n")[1]
     assert f"no longer shows in the latest release of {FULL[repo]}, `{version}`" in s
     assert "update" in s and "reply" in s and "maintainer" in s
-    assert "**Why:** Fixed in CHANGELOG.md" in body
+    assert "\n\nFixed in CHANGELOG.md\n\n" in body
 
 
 def test_the_reason_why_a_script_is_invalid_is_plain_text():
-    text = script_invalid(verdict(outcome="script_invalid", cause="<b>@all</b>\n# x [a](http://b)"))
-    assert "<b>" not in text and "@all" not in text and "](" not in text and "http://b" not in text
+    text = script_invalid(verdict(outcome="script_invalid", summary="<b>@all</b>\n# x [a](http://b)"))
+    assert "<b>" not in text and "@all" not in text and r"\[a\](" in text and "http://b" not in text
     assert len(text.splitlines()) == 3
 
 
 def test_worst_case_with_versions_stays_under_the_limit():
     longest = "v1." + "0" * 37
     versions = {t: {PB: longest, FMT: longest, FUN: longest} for t in VERSIONS}
-    v = verdict(outcome="not_reproduced", cause="&" * 1_500, missing=("&" * 300,) * 10)
+    v = verdict(outcome="not_reproduced", summary="&" * 1_500, missing=("&" * 300,) * 10)
     runs = [Run(t, "unavailable", "a" * 20_000) for t in VERSIONS]
     url = URL + "0" * 12
     body = render(v, runs, ReadResult("bug", "a" * 20_000, 50, (), None), url, PB, versions=versions)
-    assert len(body) < 20_000
+    assert len(body) < 22_000

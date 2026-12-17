@@ -107,7 +107,7 @@ For `too_thin`: what the reporter has to add, one thing per item, as a short and
 
 ## `reason`
 
-For `needs_private_or_large_data`: which data is needed and why a small made-up input cannot show the problem, in at most 1,500 characters of plain text for the reporter and the maintainer. For every other kind: null.
+For `needs_private_or_large_data`: which data is needed and why a small made-up input cannot show the problem. Write one or two short sentences, at most 300 characters, for the person who reported the bug, and put names and files into single backticks, like `read_bed` or `src/lib.rs`. For every other kind: null.
 
 If `kind` is not `bug`, `script` is an empty text and `repeat` is 1.
 
