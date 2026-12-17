@@ -82,6 +82,14 @@ def codex(findings=0, commits=PUSHED, status="done"):
     }
 
 
+def disputed(findings=1, others=0):
+    """Findings of Codex that the fix disputes, and some that it does not."""
+    reviews = codex(findings + others)
+    found = reviews["functions"].findings
+    changed = tuple(replace(x, disputed=n < findings) for n, x in enumerate(found))
+    return reviews | {"functions": replace(reviews["functions"], findings=changed)}
+
+
 MISSING = Review("missing", {}, ())
 
 
@@ -189,6 +197,9 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set(codex_asked=ASKED_TOO_LONG_AGO), facts(codex={}), "hand_over", "Codex"),
         (fix_set(codex_asked=ASKED_TOO_LONG_AGO), facts(codex=codex(status="running")), "hand_over", "Codex"),
         (fix_set(codex_asked=ASKED_TOO_LONG_AGO), facts(), "mark_ready", "green"),
+        # With the reason why what Codex wrote does not count.
+        (fix_set(codex_asked=ASKED_TOO_LONG_AGO), facts(codex={"functions": replace(MISSING, why="bob wrote")}),
+         "hand_over", "3 hours in functions, polars-bio; bob wrote"),
         # A scan came late.
         (fix_set(codex_asked=(NOW - 5 * HOUR,)), facts(codex={}), "request_codex", "once more"),
         (fix_set(codex_asked=(NOW - 5 * HOUR, NOW - MINUTE)), facts(codex={}), "wait", "Codex"),
@@ -203,6 +214,17 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set(round=3, open_findings=(3, 2)), facts(codex=codex(2)), "start_fix_round", "2 open"),
         (fix_set(round=2, open_findings=(3,)), facts(codex=codex(3)), "start_fix_round", "3 open"),
         (fix_set(), facts(claude=review(2, severity="note")), "mark_ready", "green"),
+        # Nobody but a person can decide about a finding of Codex that the fix disputes.
+        (fix_set(), facts(codex=disputed()), "hand_over", "disputes"),
+        (fix_set(round=5), facts(codex=disputed(2)), "hand_over", "disputes"),
+        (fix_set(), facts(codex=disputed(), claude=review(1, severity="note")), "hand_over", "disputes"),
+        (fix_set(), facts(codex=disputed(1, others=1)), "start_fix_round", "2 open"),
+        (fix_set(), facts(codex=disputed(), claude=review(1)), "start_fix_round", "2 open"),
+        (fix_set(), facts(codex=disputed(), evidence="failed"), "start_fix_round", "evidence"),
+        (fix_set(), facts(codex=disputed(), review_accepted=True), "mark_ready", "green"),
+        # A person saw it and let the set go on, so it is to be fixed. Then the same again.
+        (fix_set(round=2, resumed_round=2), facts(codex=disputed()), "start_fix_round", "1 open"),
+        (fix_set(round=3, resumed_round=2), facts(codex=disputed()), "hand_over", "disputes"),
         (fix_set(round=5), facts(claude=review(2), codex={}, review_accepted=True), "mark_ready", "green"),
         # 7. From green to ready.
         (fix_set(), facts(), "mark_ready", "green"),
@@ -913,3 +935,11 @@ def test_a_change_that_was_not_saved_is_an_error():
     with pytest.raises(GhError, match="502"):
         start_review(server)
     assert server.sets == [fix_set()]
+
+
+def test_a_person_lets_a_set_with_a_dispute_go_on():
+    seen = facts(codex=disputed())
+    s = after(fix_set(), "hand_over", seen, NOW)
+    assert next_step(s, replace(seen, issue_labels=NEEDS_HUMAN), CONFIG, NOW)[0] == "wait"
+    assert next_step(s, seen, CONFIG, NOW)[0] == "start_fix_round"  # mary removed the label
+    assert next_step(s, facts(), CONFIG, NOW)[0] == "mark_ready"  # and resolved the thread

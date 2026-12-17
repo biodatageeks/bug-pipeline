@@ -1,0 +1,98 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["checks", "findings", "decisions"],
+  "properties": {
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["test", "cause", "siblings", "behaviour", "format", "api"],
+      "properties": {
+        "test": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        },
+        "cause": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        },
+        "siblings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown", "not_applicable"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        },
+        "behaviour": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        },
+        "format": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown", "not_applicable"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        },
+        "api": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["result", "why"],
+          "properties": {
+            "result": {"type": "string", "enum": ["ok", "problem", "unknown"]},
+            "why": {"type": "string", "maxLength": 600}
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "file", "line", "severity", "text"],
+        "properties": {
+          "repo": {"type": "string", "enum": ["polars-bio", "formats", "functions"]},
+          "file": {"type": "string", "minLength": 1, "maxLength": 300},
+          "line": {"type": ["integer", "null"], "minimum": 1, "maximum": 999999999},
+          "severity": {"type": "string", "enum": ["blocking", "note"]},
+          "text": {"type": "string", "maxLength": 2000}
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "decision", "reason"],
+        "properties": {
+          "id": {"type": "string", "maxLength": 40},
+          "decision": {"type": "string", "enum": ["fixed", "withdrawn", "open"]},
+          "reason": {"type": "string", "maxLength": 1000}
+        }
+      }
+    }
+  }
+}

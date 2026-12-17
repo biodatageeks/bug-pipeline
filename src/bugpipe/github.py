@@ -150,6 +150,63 @@ query($owner: String!, $name: String!, $number: Int!) {
 """
 
 
+# Whoever may write to a repository can edit what a bot wrote, and only GraphQL tells who did.
+_WRITTEN = """
+fragment written on Comment {
+  createdAt
+  author { __typename login }
+  body
+  lastEditedAt
+  editor { __typename login }
+}
+"""
+
+_PR_PART = (
+    """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      commits(last: 1) { nodes { commit { oid committedDate } } }
+      %s(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { %s }
+      }
+    }
+  }
+}
+"""
+    + _WRITTEN
+)
+_IN_THREAD = "fullDatabaseId ...written originalCommit { oid }"
+# The newest first. Too dear for the comments in threads, which are a level deeper.
+_VERSIONS = "userContentEdits(first: 100) { totalCount nodes { editedAt diff editor { __typename login } } }"
+_PR_NODES = {
+    "comments": f"fullDatabaseId ...written {_VERSIONS}",
+    "reviews": f"fullDatabaseId ...written {_VERSIONS} commit {{ oid }} comments {{ totalCount }}",
+    "reviewThreads": f"""
+          id isResolved resolvedBy {{ __typename login }} path line originalLine
+          comments(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ {_IN_THREAD} }} }}""",
+}
+
+_THREAD = (
+    """
+query($id: ID!, $endCursor: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { %s }
+      }
+    }
+  }
+}
+"""
+    % _IN_THREAD
+    + _WRITTEN
+)
+
+
 class GhError(Exception):
     """A call to `gh` failed. The message never contains the request or the answer."""
 
@@ -220,6 +277,61 @@ class Comment:
     id: int
     author: str
     body: str
+
+
+@dataclass(frozen=True)
+class Version:
+    """The text of a comment as somebody left it."""
+
+    at: datetime
+    by: str
+    body: str
+
+
+@dataclass(frozen=True)
+class PrComment:
+    """A comment on a PR or on a line of it, or the text of a review."""
+
+    id: int
+    author: str  # a bot ends with [bot]
+    body: str
+    created: datetime
+    edited: datetime | None = None  # the last time
+    edited_by: str | None = None  # who edited it last, or None if nobody did
+    # If it was edited: all versions, the oldest first. Empty if they cannot all be read, or
+    # if it is in a thread.
+    versions: tuple[Version, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrReview:
+    text: PrComment
+    commit: str | None
+    comments: int  # how many it has on lines. Those that were deleted do not count.
+
+
+@dataclass(frozen=True)
+class PrThread:
+    """Comments on a line of a PR. There is always a first one."""
+
+    commit: str | None  # what the first comment was written for; never changes
+    path: str
+    line: int | None
+    resolved_by: str | None  # None if it is not resolved
+    comments: tuple[PrComment, ...]
+
+
+@dataclass(frozen=True)
+class PrTalk:
+    """All that was written on a PR."""
+
+    head: str  # the newest commit
+    # When that commit was made, so shortly before it was pushed. None if the list of commits
+    # ends with another one.
+    committed: datetime | None
+    comments: tuple[PrComment, ...]
+    reviews: tuple[PrReview, ...]
+    threads: tuple[PrThread, ...]
 
 
 def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -456,6 +568,30 @@ def _open_issue(repo: str, full_name: str, node: dict[str, Any]) -> OpenIssue:
     )
 
 
+def _written(node: dict[str, Any]) -> PrComment:
+    edited = node["lastEditedAt"]
+    return PrComment(
+        id=int(node["fullDatabaseId"]),
+        author=_actor(node["author"]),
+        body=node["body"] or "",
+        created=datetime.fromisoformat(node["createdAt"]),
+        edited=datetime.fromisoformat(edited) if edited else None,
+        edited_by=_actor(node["editor"]) if edited or node["editor"] else None,
+        versions=_versions(node.get("userContentEdits")),
+    )
+
+
+def _versions(edits: dict[str, Any] | None) -> tuple[Version, ...]:
+    """Nothing if one is missing: there are more than 100, or somebody deleted it."""
+    nodes = edits["nodes"] if edits else []
+    if not nodes or edits["totalCount"] != len(nodes) or any(e["diff"] is None for e in nodes):
+        return ()
+    return tuple(
+        Version(datetime.fromisoformat(e["editedAt"]), _actor(e["editor"]), e["diff"])
+        for e in reversed(nodes)
+    )
+
+
 class GitHub:
     """Issues and pull requests of the repositories in the settings.
 
@@ -547,6 +683,48 @@ class GitHub:
             for page in _run(self._runner, path, args)
             for c in page
         ]
+
+    def pr_talk(self, repo: str, n: int) -> PrTalk:
+        """All comments, reviews and threads of a PR, with who edited and resolved them.
+
+        The threads are read last. Codex writes its findings before it says in a comment that
+        it has finished, so the findings of a finished review are always among them.
+        """
+        comments = self._pr_part(repo, n, "comments")[1]
+        reviews = self._pr_part(repo, n, "reviews")[1]
+        pr, threads = self._pr_part(repo, n, "reviewThreads")
+        (last,) = (node["commit"] for node in pr["commits"]["nodes"])
+        fits = last["oid"] == pr["headRefOid"]
+        return PrTalk(
+            head=pr["headRefOid"],
+            committed=datetime.fromisoformat(last["committedDate"]) if fits else None,
+            comments=tuple(_written(c) for c in comments),
+            reviews=tuple(
+                PrReview(_written(r), (r["commit"] or {}).get("oid"), r["comments"]["totalCount"])
+                for r in reviews
+            ),
+            threads=tuple(self._thread(t) for t in threads if t["comments"]["nodes"]),
+        )
+
+    def _pr_part(self, repo: str, n: int, part: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """The PR with its newest commit, and all comments, reviews or threads."""
+        pages = self._graphql(_PR_PART % (part, _PR_NODES[part]), repo, n)
+        prs = [page["data"]["repository"]["pullRequest"] for page in pages]
+        return prs[-1], [node for pr in prs for node in pr[part]["nodes"]]
+
+    def _thread(self, node: dict[str, Any]) -> PrThread:
+        comments = node["comments"]["nodes"]
+        if node["comments"]["pageInfo"]["hasNextPage"]:
+            args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={_THREAD}"]
+            pages = _run(self._runner, "graphql", [*args, "-f", f"id={node['id']}"])
+            comments = [c for p in pages for c in p["data"]["node"]["comments"]["nodes"]]
+        return PrThread(
+            commit=(comments[0]["originalCommit"] or {}).get("oid"),
+            path=node["path"],
+            line=node["line"] or node["originalLine"],
+            resolved_by=_actor(node["resolvedBy"]) if node["isResolved"] else None,
+            comments=tuple(_written(c) for c in comments),
+        )
 
     def open_fix_prs(self, repo: str, n: int) -> list[int]:
         """Open pull requests by people, in the same repository, that would close the issue."""

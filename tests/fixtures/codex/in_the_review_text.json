@@ -1,0 +1,830 @@
+{
+ "source": "https://github.com/biodatageeks/datafusion-bio-functions/pull/272, as it was at 2026-10-18T10:24:26Z",
+ "about": "The finding of the last commit is in the text of a review and not on a line.",
+ "head": {
+  "oid": "4c248738e4b08f411c181de8ca53a1ee02cbf2e4",
+  "committedDate": "2026-10-18T10:19:30Z"
+ },
+ "comments": [
+  {
+   "fullDatabaseId": "6248260038",
+   "createdAt": "2026-10-18T09:30:19Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248261798",
+   "createdAt": "2026-10-18T09:30:30Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"4c248738e4b08f411c181de8ca53a1ee02cbf2e4\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:24:26.035615Z\">2026-10-18T10:24:26.035615Z</relative-time> | `4c24873` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": "2026-10-18T10:24:26Z",
+   "editor": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "userContentEdits": {
+    "totalCount": 16,
+    "nodes": [
+     {
+      "editedAt": "2026-10-18T10:24:26Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"4c248738e4b08f411c181de8ca53a1ee02cbf2e4\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:24:26.035615Z\">2026-10-18T10:24:26.035615Z</relative-time> | `4c24873` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:20:48Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"4c248738e4b08f411c181de8ca53a1ee02cbf2e4\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:20:45.696579Z\">2026-10-18T10:20:45.696579Z</relative-time> | `4c24873` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:20:40Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"aa7fd3b79ead8df617569d16ebb55c61e24b804d\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:20:40.205290Z\">2026-10-18T10:20:40.205290Z</relative-time> | `aa7fd3b` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:17:40Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"aa7fd3b79ead8df617569d16ebb55c61e24b804d\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:17:39.153907Z\">2026-10-18T10:17:39.153907Z</relative-time> | `aa7fd3b` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:17:27Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"518cf1bd13249efe215a68c1137da390ca0bdef5\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:17:26.367667Z\">2026-10-18T10:17:26.367667Z</relative-time> | `518cf1b` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:13:54Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"518cf1bd13249efe215a68c1137da390ca0bdef5\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:13:53.173422Z\">2026-10-18T10:13:53.173422Z</relative-time> | `518cf1b` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:10:52Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d68d1076dbf2bcf0b7e9bad76941627b11597882\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:10:51.707402Z\">2026-10-18T10:10:51.707402Z</relative-time> | `d68d107` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:06:14Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d68d1076dbf2bcf0b7e9bad76941627b11597882\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:06:12.486881Z\">2026-10-18T10:06:12.486881Z</relative-time> | `d68d107` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:04:07Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"1a7feae431852fe9bf0313ea7886e9bb7ebff414\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:04:03.872554Z\">2026-10-18T10:04:03.872554Z</relative-time> | `1a7feae` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:01:44Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"0843d5a7cbdfb3b0870a72f9a35e5ce40d938387\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T10:01:43.086609Z\">2026-10-18T10:01:43.086609Z</relative-time> | `0843d5a` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T10:00:09Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d363459484a2d356b2f86c87612fe7341deb8a56\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T10:00:08.524055Z\">2026-10-18T10:00:08.524055Z</relative-time> | `d363459` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T09:57:47Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d363459484a2d356b2f86c87612fe7341deb8a56\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T09:57:45.590739Z\">2026-10-18T09:57:45.590739Z</relative-time> | `d363459` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T09:46:38Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3a03268c462d3f079d2eb2dc9d7e608aa11e8b67\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T09:46:37.222602Z\">2026-10-18T09:46:37.222602Z</relative-time> | `3a03268` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T09:43:28Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3a03268c462d3f079d2eb2dc9d7e608aa11e8b67\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T09:43:26.354656Z\">2026-10-18T09:43:26.354656Z</relative-time> | `3a03268` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T09:34:03Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-18T09:34:02.560564Z\">2026-10-18T09:34:02.560564Z</relative-time> | `6bb55a2` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-18T09:30:30Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-18T09:30:29.086409Z\">2026-10-18T09:30:29.086409Z</relative-time> | `6bb55a2` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fullDatabaseId": "6248370942",
+   "createdAt": "2026-10-18T09:43:11Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248493844",
+   "createdAt": "2026-10-18T09:57:34Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248528675",
+   "createdAt": "2026-10-18T10:01:32Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248548820",
+   "createdAt": "2026-10-18T10:03:48Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248567269",
+   "createdAt": "2026-10-18T10:05:57Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248633261",
+   "createdAt": "2026-10-18T10:13:42Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248665007",
+   "createdAt": "2026-10-18T10:17:27Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6248691122",
+   "createdAt": "2026-10-18T10:20:32Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  }
+ ],
+ "reviews": [
+  {
+   "fullDatabaseId": "5562378508",
+   "createdAt": "2026-10-18T09:33:59Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `6bb55a2108`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0"
+   },
+   "comments": {
+    "totalCount": 2
+   }
+  },
+  {
+   "fullDatabaseId": "5562432551",
+   "createdAt": "2026-10-18T09:46:34Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `3a03268c46`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "3a03268c462d3f079d2eb2dc9d7e608aa11e8b67"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  },
+  {
+   "fullDatabaseId": "5562468963",
+   "createdAt": "2026-10-18T10:00:05Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `d363459484`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "d363459484a2d356b2f86c87612fe7341deb8a56"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  },
+  {
+   "fullDatabaseId": "5562498510",
+   "createdAt": "2026-10-18T10:10:48Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `d68d1076db`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "d68d1076dbf2bcf0b7e9bad76941627b11597882"
+   },
+   "comments": {
+    "totalCount": 2
+   }
+  },
+  {
+   "fullDatabaseId": "5562516917",
+   "createdAt": "2026-10-18T10:17:23Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `518cf1bd13`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "518cf1bd13249efe215a68c1137da390ca0bdef5"
+   },
+   "comments": {
+    "totalCount": 2
+   }
+  },
+  {
+   "fullDatabaseId": "5562526214",
+   "createdAt": "2026-10-18T10:20:36Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `aa7fd3b79e`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "aa7fd3b79ead8df617569d16ebb55c61e24b804d"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  },
+  {
+   "fullDatabaseId": "5562536305",
+   "createdAt": "2026-10-18T10:24:24Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-code-review-finding:v1 -->\n\n\n### 💡 Codex Review\n\nhttps://github.com/biodatageeks/datafusion-bio-functions/blob/4c248738e4b08f411c181de8ca53a1ee02cbf2e4/datafusion/bio-function-vep/src/annotate_provider.rs#L1437\n**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Retain implied check_existing before pruning AF flags**\n\nWhen options enable `af` without explicitly setting `check_existing` and the query projects only another co-located output such as `CLIN_SIG`, `af` is first pruned because `AF` itself is unread, so this condition also loses the original flag's `check_existing` implication. The full scan performs the lookup and fills `CLIN_SIG`, while the projected scan can set `skip_probing` and return an empty value. Derive the implication from the raw enabled options before pruning their individual outputs; the same issue applies to the other AF, `max_af`, and `pubmed` flags.\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "4c248738e4b08f411c181de8ca53a1ee02cbf2e4"
+   },
+   "comments": {
+    "totalCount": 0
+   }
+  }
+ ],
+ "threads": [
+  {
+   "id": "thread-4306525373",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/projection_needs.rs",
+   "line": null,
+   "originalLine": 340,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306525373",
+      "createdAt": "2026-10-18T09:33:59Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Preserve HGVS for dependent reference outputs**\n\nWhen `everything=true` is narrowed for a projection containing only `USED_REF`, this condition does not re-enable HGVS because it checks only `HGVSc` and `HGVSp`, even though `USED_REF` is explicitly listed as HGVS-dependent. For shifted deletions in RefSeq/BAM-edited transcripts, the full run derives `USED_REF` from the shifted deleted reference, while the narrowed run disables `shift_hgvs` and can return the original reference instead, so merely changing the SQL projection changes annotation results. Preserve HGVS whenever any HGVS-dependent output is read; `REFSEQ_OFFSET`, which is populated only when HGVSc is enabled, should also be included in that dependency mapping.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0"
+      }
+     },
+     {
+      "fullDatabaseId": "4306549347",
+      "createdAt": "2026-10-18T09:42:50Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306525380",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/cache/lookup_exec.rs",
+   "line": 550,
+   "originalLine": 543,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306525380",
+      "createdAt": "2026-10-18T09:34:00Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Filter AF cache columns before projecting them**\n\nWhen a projection needs the variation lookup but only one or no AF group, `cache_columns` still comes from `cache_lookup_column_names()` and already contains every AF column; the earlier loop adds all of them unconditionally. Consequently this new `af_groups` condition only suppresses duplicate additions and the Parquet shard still reads and decodes all AF groups, defeating the advertised AF projection pushdown and retaining its memory/I/O cost. Filter AF names while processing `cache_columns`, or prune that list before building this projection.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0"
+      }
+     },
+     {
+      "fullDatabaseId": "4306549400",
+      "createdAt": "2026-10-18T09:42:51Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "6bb55a21087eb0b3bb005c130b27b01a2cb9d6f0"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306559330",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/annotate_provider.rs",
+   "line": 1732,
+   "originalLine": 1730,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306559330",
+      "createdAt": "2026-10-18T09:46:34Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Retain HGVS work for HGVS-dependent plugins**\n\nWhen CSQ is projected with a `fields` subset that omits HGVSc/HGVSp but an enabled custom plugin has a supported match-column template such as `{HGVSc}`, the plugin fields are still appended to CSQ and consume that HGVS value. This condition disables both HGVS flags (and the related reference/shift work), so the plugin discriminator becomes absent and its lookup silently emits an empty value, whereas an unprojected run produces an annotation. Include plugin-template dependencies when deciding whether HGVS can be pruned.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "3a03268c462d3f079d2eb2dc9d7e608aa11e8b67"
+      }
+     },
+     {
+      "fullDatabaseId": "4306588022",
+      "createdAt": "2026-10-18T09:57:29Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "3a03268c462d3f079d2eb2dc9d7e608aa11e8b67"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306594755",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/projection_needs.rs",
+   "line": 113,
+   "originalLine": 93,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306594755",
+      "createdAt": "2026-10-18T10:00:06Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Keep subpopulation CSQ fields in the co-located group**\n\nWhen `everything=true` is combined with a CSQ `fields` selection containing a population field such as `gnomADe_AFR` or `gnomADg_AMI`, these names are absent from `COLOCATED_COLUMNS` (only the aggregate `gnomADe_AF`/`gnomADg_AF` names are present). Consequently `narrow_options()` removes `everything` without restoring the co-located options, the variation lookup is skipped, and the requested CSQ frequency is silently empty even though the full run has a value. Include both CSQ and typed spellings for every gnomAD subpopulation when deciding whether to preserve this group.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d363459484a2d356b2f86c87612fe7341deb8a56"
+      }
+     },
+     {
+      "fullDatabaseId": "4306604570",
+      "createdAt": "2026-10-18T10:03:46Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d363459484a2d356b2f86c87612fe7341deb8a56"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306622908",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/projection_needs.rs",
+   "line": 362,
+   "originalLine": 362,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306622908",
+      "createdAt": "2026-10-18T10:10:49Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Preserve cached consequences when deciding to skip lookup**\n\nWhen a variation shard contains the optional `most_severe_consequence`/`consequence_types` columns, a projection of only `most_severe_consequence` makes this return false unless `check_existing` happens to be enabled. The full scan reads those preferred cache columns and `annotate_batch_with_transcript_engine` takes the cached fast path, whereas the projected scan now skips probing and recomputes the consequence from transcript context; cached values can legitimately differ from that recomputation, so projection changes the returned annotation. Treat consumers of the cached consequence fast path as variation-lookup consumers as well.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d68d1076dbf2bcf0b7e9bad76941627b11597882"
+      }
+     },
+     {
+      "fullDatabaseId": "4306630793",
+      "createdAt": "2026-10-18T10:13:38Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d68d1076dbf2bcf0b7e9bad76941627b11597882"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306622913",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/annotate_provider.rs",
+   "line": 16411,
+   "originalLine": 16380,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306622913",
+      "createdAt": "2026-10-18T10:10:49Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Propagate implicit HGVSc reads to the reference gate**\n\nWhen CSQ `fields` omits `HGVSc` but a selected plugin template contains `{HGVSc}`, this augmentation retains the HGVS flags but does not update the provider's `csq_field_projection`. Consequently `output_needs_genomic_reference()` still reports false, and for RefSeq/BAM-edited or other reference-mismatch variants the plugin discriminator is built from HGVSc computed without the genomic reference and can silently miss. Fresh evidence after the earlier fix is that the genomic-reference gate still consults only the explicit projection; it should consult these augmented needs too.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d68d1076dbf2bcf0b7e9bad76941627b11597882"
+      }
+     },
+     {
+      "fullDatabaseId": "4306630868",
+      "createdAt": "2026-10-18T10:13:40Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "d68d1076dbf2bcf0b7e9bad76941627b11597882"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306641185",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/annotate_provider.rs",
+   "line": null,
+   "originalLine": 15949,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306641185",
+      "createdAt": "2026-10-18T10:17:23Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Include every AF group when max_af is active**\n\nWhen `max_af` is enabled directly rather than through `everything` or the individual AF flags, `VepFlags::from_options_json_reading` sets `flags.max_af` but leaves `af`, `af_1kg`, `af_gnomade`, and `af_gnomadg` false. This array therefore prunes every AF column from the Parquet lookup, even though `frequency_fields` processes all AF columns when `max_af` is true, causing projected and full scans using `{\"max_af\":true}` to return empty/null `MAX_AF` and `MAX_AF_POPS`. Make `max_af` enable all three lookup groups.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "518cf1bd13249efe215a68c1137da390ca0bdef5"
+      }
+     },
+     {
+      "fullDatabaseId": "4306649900",
+      "createdAt": "2026-10-18T10:20:26Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "518cf1bd13249efe215a68c1137da390ca0bdef5"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306641187",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/annotate_provider.rs",
+   "line": null,
+   "originalLine": 15931,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306641187",
+      "createdAt": "2026-10-18T10:17:23Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Gate cached-consequence lookup on an output consumer**\n\nOn any variation shard containing either optional precomputed-consequence column, this returns true even for projections that read only VCF columns, `Allele`, or `VARIANT_CLASS`. Since those projections consume no consequence value, the condition prevents `set_skip_probing(true)` and still opens and probes the variation shard for every row, defeating the advertised VCF-only/count projection optimization. Require a transcript/consequence output consumer before treating these cache columns as a reason to retain lookup.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "518cf1bd13249efe215a68c1137da390ca0bdef5"
+      }
+     },
+     {
+      "fullDatabaseId": "4306649972",
+      "createdAt": "2026-10-18T10:20:28Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "518cf1bd13249efe215a68c1137da390ca0bdef5"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "thread-4306650389",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-function-vep/src/annotate_provider.rs",
+   "line": 10421,
+   "originalLine": 10419,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4306650389",
+      "createdAt": "2026-10-18T10:20:37Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Bypass the engine for variant-only projections**\n\nWhen the projection contains only VCF or variant-level outputs and a row has no matching precomputed consequence, this branch merely supplies an empty transcript context; `annotate_batch_with_transcript_engine` still constructs a `VariantInput` and calls `evaluate_variant_prepared_with_reference` for every such row. The advertised variant-only fast path therefore continues paying per-row engine and consequence-collapse costs on the common cache-miss case, so it needs a row path that bypasses the transcript engine rather than only skipping context loads.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "aa7fd3b79ead8df617569d16ebb55c61e24b804d"
+      }
+     },
+     {
+      "fullDatabaseId": "4306651661",
+      "createdAt": "2026-10-18T10:21:06Z",
+      "author": {
+       "__typename": "User",
+       "login": "maintainer"
+      },
+      "body": "(a reply by a person, shortened)",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "aa7fd3b79ead8df617569d16ebb55c61e24b804d"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

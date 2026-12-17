@@ -7,12 +7,15 @@ from typing import Literal
 
 @dataclass(frozen=True)
 class Finding:
-    id: str  # "claude-1", "codex-<comment id>"
+    # "claude-201" (round 2), "codex-<id of the comment in a thread>", "codex-review-<review id>" or
+    # "codex-comment-<id of the comment on the PR>"
+    id: str
     repo: str
     file: str
     line: int | None
     severity: Literal["blocking", "note"]  # a note is shown, but keeps nothing from going on
     text: str
+    disputed: bool = False  # the fixer says that it is wrong, and only a person can decide
 
 
 @dataclass(frozen=True)
@@ -25,3 +28,4 @@ class Review:
     status: Literal["missing", "running", "done"]
     commits: Mapping[str, str]  # repo -> the commit that was reviewed
     findings: tuple[Finding, ...]  # those that are still open
+    why: str = ""  # why it is missing. Only to show.
