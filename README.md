@@ -64,7 +64,7 @@ GitHub disables the timer of `scan.yml` after 60 days without activity. While th
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
 - `evals/` - the trial on 15 issues (`triage.csv`): the last verdict of the pipeline next to the one the maintainer accepted. The maintainer looked at a table of verdicts from Claude and Codex and gave none of their own before. An empty cell means that the maintainer has not judged the last verdict.
-- `config/` - the limits (`pipeline.toml`) and what Claude may not read (`claude-settings.json`).
+- `config/` - the limits (`pipeline.toml`), what Claude may not read (`claude-settings.json`), and the sandbox for the job that will write fixes (`fix-settings.json`, not used yet).
 - `.github/workflows/` - GitHub Actions workflows.
 
 ## Running the tests

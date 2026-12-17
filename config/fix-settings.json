@@ -1,0 +1,68 @@
+{
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "3600000",
+    "BASH_MAX_TIMEOUT_MS": "3600000"
+  },
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": ["Bash", "Edit(//home/runner/work/bug-pipeline/bug-pipeline/source/**)"],
+    "deny": [
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.claude.json)",
+      "Read(~/actions-runner/**)",
+      "Read(~/runners/**)",
+      "Read(~/work/_temp/**)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyWrite": [
+        "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
+        "/etc/ssh",
+        "/home/linuxbrew",
+        "/opt",
+        "~/.bun",
+        "~/.cache",
+        "~/.composer",
+        "~/.config",
+        "~/.curlrc",
+        "~/.docker",
+        "~/.dotnet",
+        "~/.local",
+        "~/.npm",
+        "~/.nvm",
+        "~/.rustup",
+        "~/.cargo/bin",
+        "~/.cargo/env",
+        "~/.cargo/config",
+        "~/.cargo/config.toml",
+        "~/work/_PipelineMapping"
+      ]
+    },
+    "network": {
+      "strictAllowlist": true,
+      "allowedDomains": [
+        "crates.io",
+        "static.crates.io",
+        "index.crates.io",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "github.com"
+      ]
+    },
+    "credentials": {
+      "files": [{ "path": "~/.claude/.credentials.json", "mode": "deny" }],
+      "envVars": [
+        { "name": "GITHUB_TOKEN", "mode": "deny" },
+        { "name": "GH_TOKEN", "mode": "deny" },
+        { "name": "OVERRIDE_GITHUB_TOKEN", "mode": "deny" },
+        { "name": "DEFAULT_WORKFLOW_TOKEN", "mode": "deny" },
+        { "name": "INPUT_GITHUB_TOKEN", "mode": "deny" },
+        { "name": "ALL_INPUTS", "mode": "deny" }
+      ]
+    }
+  }
+}
