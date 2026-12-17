@@ -1,0 +1,406 @@
+name: triage
+
+# Triage of one issue:
+#
+#   admit -> read -> prepare -> run -> judge -> publish -> finish -> give-up
+#
+# The text of an issue comes from a stranger, and so does the program that `run`
+# starts. So the jobs that run Claude (read, judge) or the program (run) have no
+# token that can write, and the jobs that write (admit, publish, finish, give-up)
+# run neither. What they get from the other jobs is checked by `bugpipe`.
+#
+# A dry run, which is the default, writes only to its job summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repo of the issue
+        type: choice
+        options: [polars-bio, formats, functions]
+        required: true
+      number:
+        description: Number of the issue
+        type: string
+        required: true
+      dry_run:
+        description: Only show what would be written
+        type: boolean
+        default: true
+
+run-name: triage ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: triage-${{ inputs.repo }}-${{ inputs.number }}
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ inputs.repo }}
+  NUMBER: ${{ inputs.number }}
+  # Anything but a real `false` is a dry run.
+  DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+  ISSUE_REPO: ${{ inputs.repo == 'polars-bio' && 'polars-bio' || format('datafusion-bio-{0}', inputs.repo) }}
+  # The account that writes the comments: the PR App.
+  BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+
+jobs:
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    outputs:
+      start: ${{ steps.admit.outputs.start }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - id: admit
+        name: Decide whether the triage may start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
+          # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
+          MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+        run: |
+          uv run --no-dev --project bug-pipeline bugpipe admit --repo "$REPO" --number "$NUMBER" \
+            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+
+  # Claude without any tool: it gets the issue and returns a script.
+  read:
+    needs: admit
+    if: needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      repeat: ${{ steps.check.outputs.repeat }}
+      crate: ${{ steps.check.outputs.crate }}
+    steps:
+      # Not at the top of the workspace, where Claude's action would write its
+      # token into .git/config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Get the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir read
+          uv run --no-dev --project bug-pipeline bugpipe fetch \
+            --repo "$REPO" --number "$NUMBER" --out read/issue.json --login "$BOT_LOGIN"
+      - id: input
+        name: Write the prompt
+        run: |
+          bug-pipeline/scripts/claude_input.sh bug-pipeline/prompts/read.md \
+            bug-pipeline/schemas/read.json read/issue.json
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot] # scan.yml starts this workflow as this account
+          show_full_output: "false"
+          display_report: "false"
+          prompt: ${{ steps.input.outputs.prompt }}
+          # `--tools=` is no tool at all; the action drops the value of `--tools ""`.
+          claude_args: |
+            --model opus
+            --max-turns 10
+            --tools=
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+            --json-schema '${{ steps.input.outputs.schema }}'
+      - id: check
+        name: Check the answer
+        # From the file and not from the output of the step, which GitHub would print.
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          jq -e '[.[] | select(.type == "result")][-1].structured_output' "$LOG" > "$RUNNER_TEMP/answer.json"
+          uv run --no-dev --project bug-pipeline bugpipe check-read \
+            --repo "$REPO" --answer "$RUNNER_TEMP/answer.json" --out read
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: read
+          path: read
+          if-no-files-found: error
+          retention-days: 30
+
+  # Finds the versions to test and passes the newest wheels on, so that `run`
+  # needs no token.
+  prepare:
+    needs: read
+    if: needs.read.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # the wheels of wheels.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - name: Find the versions and get the wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 bug-pipeline/scripts/triage_versions.py "$REPO" prepared
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepared
+          path: prepared
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs the program from the report, in a container. Nothing to steal here: no
+  # permission, no secret.
+  run:
+    needs: [read, prepare]
+    runs-on: ubuntu-24.04
+    # A Rust program: 10 minutes to fetch, 40 to compile and 20 to run, and the image.
+    timeout-minutes: 90
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [release, master, upstream]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: read
+          path: read
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepared
+          path: prepared
+      - name: Free disk space
+        if: inputs.repo != 'polars-bio'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Run the script
+        env:
+          TARGET: ${{ matrix.target }}
+          REPEAT: ${{ needs.read.outputs.repeat }}
+          CRATE: ${{ needs.read.outputs.crate }}
+        run: bug-pipeline/scripts/reproduce.sh "$TARGET" prepared read "runs/$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: run-${{ matrix.target }}
+          path: runs
+          if-no-files-found: error
+          retention-days: 30
+
+  # Claude with tools that only read: it gets the issue, the runs and the source of
+  # the three repos. Skipped if a run could not be carried out, because a broken
+  # job says nothing about the bug.
+  judge:
+    needs: [read, prepare, run]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # Into the temp folder, which Claude may not read. judge_files.sh copies what it needs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: read
+          path: ${{ runner.temp }}/read
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepared
+          path: ${{ runner.temp }}/prepared
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: run-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/runs
+      - name: Collect the files for Claude
+        run: |
+          bug-pipeline/scripts/judge_files.sh \
+            "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/read" "$RUNNER_TEMP/runs"
+      - id: input
+        name: Write the prompt
+        run: bug-pipeline/scripts/claude_input.sh bug-pipeline/prompts/judge.md bug-pipeline/schemas/judge.json
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot]
+          show_full_output: "false"
+          display_report: "false"
+          settings: ${{ github.workspace }}/bug-pipeline/config/claude-settings.json
+          prompt: ${{ steps.input.outputs.prompt }}
+          claude_args: |
+            --model opus
+            --max-turns 80
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+            --json-schema '${{ steps.input.outputs.schema }}'
+      # Artifacts are public, so a refused answer must not become one. A publish
+      # that only shows the comment makes all the checks.
+      - name: Check the answer
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir judge
+          jq -e '[.[] | select(.type == "result")][-1].structured_output' "$LOG" > judge/judge.json
+          GITHUB_STEP_SUMMARY=/dev/null uv run --no-dev --project bug-pipeline bugpipe publish \
+            --repo "$REPO" --number "$NUMBER" --read "$RUNNER_TEMP/read/read.json" \
+            --judge judge/judge.json --runs "$RUNNER_TEMP/runs" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --login "$BOT_LOGIN" --dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: judge
+          path: judge
+          if-no-files-found: error
+          retention-days: 30
+
+  # Takes the artifacts as text from a stranger: `bugpipe` checks and escapes them.
+  publish:
+    needs: [read, run, judge]
+    # Without a script, judge was skipped and there is nothing to wait for.
+    if: >-
+      !cancelled() && needs.read.result == 'success' &&
+      (needs.read.outputs.run == 'false' || needs.judge.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: read
+          path: answers/read
+      - if: needs.read.outputs.run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: judge
+          path: answers/judge
+      - if: needs.read.outputs.run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: run-*
+          merge-multiple: true
+          path: answers/runs
+      - id: app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: ${{ env.ISSUE_REPO }}
+          permission-issues: write
+          permission-pull-requests: read
+      - name: Write the result to the issue, or to the summary in a dry run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          JUDGE: ${{ needs.read.outputs.run == 'true' && 'answers/judge/judge.json' || '' }}
+        run: |
+          uv run --no-dev --project bug-pipeline bugpipe publish \
+            --repo "$REPO" --number "$NUMBER" --read answers/read/read.json \
+            ${JUDGE:+--judge "$JUDGE"} --runs answers/runs \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --login "$BOT_LOGIN" ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}
+
+  # Also after a failure or a cancelled run, so that the issue waits for its next turn.
+  finish:
+    needs: [admit, read, prepare, run, judge, publish]
+    if: always() && !inputs.dry_run && needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    outputs:
+      give_up: ${{ steps.finish.outputs.give_up }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - id: finish
+        name: Record how the triage ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.publish.result == 'success' && 'done' || 'failed' }}
+        run: |
+          uv run --no-dev --project bug-pipeline bugpipe finish \
+            --repo "$REPO" --number "$NUMBER" --result "$RESULT"
+
+  # After the third failure in a row: hand the issue to a maintainer.
+  give-up:
+    needs: finish
+    if: always() && !inputs.dry_run && needs.finish.outputs.give_up == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: ${{ env.ISSUE_REPO }}
+          permission-issues: write
+          permission-pull-requests: read
+      - name: Tell the reporter that a maintainer takes over
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          uv run --no-dev --project bug-pipeline bugpipe give-up \
+            --repo "$REPO" --number "$NUMBER" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --login "$BOT_LOGIN"

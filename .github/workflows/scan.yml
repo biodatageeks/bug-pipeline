@@ -1,0 +1,42 @@
+name: scan
+
+# Starts triage.yml for every issue in the three repos that needs a triage.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+# Scans never overlap: a new one waits for the one that is running.
+concurrency:
+  group: scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: vars.PIPELINE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # starts triage.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Start a triage for each issue that needs one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
+        run: uv run --no-dev --project bug-pipeline bugpipe scan

@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "deny": [
+      "Read(//proc/**)",
+      "Read(//sys/**)",
+      "Read(//dev/**)",
+      "Read(//etc/**)",
+      "Read(//run/**)",
+      "Read(//var/**)",
+      "Read(//tmp/**)",
+      "Read(//opt/**)",
+      "Read(//usr/**)",
+      "Read(//mnt/**)",
+      "Read(//root/**)",
+      "Read(~/.*)",
+      "Read(~/actions-runner/**)",
+      "Read(~/runners/**)",
+      "Read(~/work/_*/**)",
+      "Read(//**/.git/**)"
+    ]
+  }
+}

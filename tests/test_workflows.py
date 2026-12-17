@@ -1,0 +1,609 @@
+"""Rules that every workflow must keep, and the scripts and prompts it uses."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+WORKFLOWS = {
+    p.name: yaml.safe_load(p.read_text()) for p in sorted((ROOT / ".github/workflows").glob("*.yml"))
+}
+JOBS = [
+    pytest.param(workflow, job, id=f"{name}:{job_name}")
+    for name, workflow in WORKFLOWS.items()
+    for job_name, job in workflow["jobs"].items()
+]
+STEPS = [
+    pytest.param(step, id=f"{name}:{job_name}:{i}")
+    for name, workflow in WORKFLOWS.items()
+    for job_name, job in workflow["jobs"].items()
+    for i, step in enumerate(job["steps"])
+]
+CLAUDE = "anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367"
+APP_TOKEN = "actions/create-github-app-token@"
+LIVE = "!inputs.dry_run"
+
+
+def triage():
+    return WORKFLOWS["triage.yml"]["jobs"]
+
+
+def jobs_with(text):
+    """The jobs of triage.yml and scan.yml that contain the text anywhere."""
+    return {
+        job_name
+        for name in ("scan.yml", "triage.yml")
+        for job_name, job in WORKFLOWS[name]["jobs"].items()
+        if text in json.dumps(job)
+    }
+
+
+def step_using(job_name, action):
+    (step,) = [s for s in triage()[job_name]["steps"] if s.get("uses", "").startswith(action)]
+    return step
+
+
+def triggers(name):
+    return WORKFLOWS[name][True]  # YAML reads the key `on` as true
+
+
+# --- every workflow ---
+
+
+@pytest.mark.parametrize("workflow, job", JOBS)
+def test_job(workflow, job):
+    assert workflow["permissions"] == {}
+    assert isinstance(job["permissions"], dict)
+    assert job["runs-on"] == "ubuntu-24.04"
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_step(step):
+    if "uses" in step:
+        assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", step["uses"])
+    if step.get("uses", "").startswith("actions/checkout@"):
+        assert step["with"]["persist-credentials"] is False
+    # Values reach a script through env, never as a part of its text.
+    assert "${{" not in step.get("run", "")
+
+
+# --- triage.yml and scan.yml ---
+
+
+def test_triage_starts_by_hand_or_from_the_scan():
+    assert set(triggers("triage.yml")) == {"workflow_dispatch"}
+    inputs = triggers("triage.yml")["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"repo", "number", "dry_run"}
+    assert inputs["repo"]["options"] == ["polars-bio", "formats", "functions"]
+    assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] is True
+
+
+def test_one_triage_per_issue_at_a_time():
+    concurrency = WORKFLOWS["triage.yml"]["concurrency"]
+    assert "inputs.repo" in concurrency["group"] and "inputs.number" in concurrency["group"]
+    assert concurrency["cancel-in-progress"] is False
+
+
+def test_permissions():
+    read = {"contents": "read"}
+    assert {name: job["permissions"] for name, job in triage().items()} == {
+        "admit": {"contents": "write"},
+        "read": read,
+        "prepare": {"contents": "read", "actions": "read"},
+        "run": {},
+        "judge": read,
+        "publish": read,
+        "finish": {"contents": "write"},
+        "give-up": read,
+    }
+
+
+def test_every_job_has_a_time_limit():
+    for name in ("scan.yml", "triage.yml"):
+        assert all(job["timeout-minutes"] <= 90 for job in WORKFLOWS[name]["jobs"].values())
+    assert triage()["read"]["timeout-minutes"] == 20
+    assert triage()["judge"]["timeout-minutes"] == 30
+
+
+def test_no_secret_is_given_to_a_whole_workflow_or_job():
+    for name in ("scan.yml", "triage.yml"):
+        workflow = WORKFLOWS[name]
+        assert "secrets" not in workflow  # a key of this name would pass them all on
+        for part in [workflow, *workflow["jobs"].values()]:
+            env = json.dumps(part.get("env", {}))
+            assert "secrets." not in env and "token" not in env.lower()
+
+
+def test_where_the_secrets_are():
+    assert jobs_with("secrets.CLAUDE_CODE_OAUTH_TOKEN") == {"read", "judge"}
+    assert jobs_with(CLAUDE) == {"read", "judge"}
+    assert jobs_with("secrets.PR_APP_KEY") == {"publish", "give-up"}
+    assert jobs_with("secrets.PR_APP_ID") == {"publish", "give-up"}
+    assert jobs_with(APP_TOKEN) == {"publish", "give-up"}
+    assert jobs_with("secrets.") == {"read", "judge", "publish", "give-up"}
+    # `secrets: inherit`, `toJSON(secrets)` and `secrets['X']` would hide a name.
+    for name in ("scan.yml", "triage.yml"):
+        text = json.dumps(WORKFLOWS[name])
+        assert not re.search(r"secrets(?!\.(CLAUDE_CODE_OAUTH_TOKEN|PR_APP_ID|PR_APP_KEY)\b)", text)
+
+
+def test_the_job_that_runs_reported_code_has_no_token():
+    assert jobs_with("scripts/reproduce.sh") == {"run"}
+    text = json.dumps(triage()["run"]).lower()
+    assert "secrets" not in text and "token" not in text
+    assert triage()["run"]["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"target": ["release", "master", "upstream"]},
+    }
+
+
+@pytest.mark.parametrize("job_name", ["publish", "give-up"])
+def test_app_token(job_name):
+    step = step_using(job_name, APP_TOKEN)
+    live = {"publish": step, "give-up": triage()["give-up"]}[job_name]
+    assert LIVE in live["if"]
+    given = step["with"]
+    assert given["owner"] == "biodatageeks" and given["repositories"] == "${{ env.ISSUE_REPO }}"
+    assert {k: v for k, v in given.items() if k.startswith("permission-")} == {
+        "permission-issues": "write",
+        "permission-pull-requests": "read",
+    }
+
+
+def test_admit_knows_who_started_the_run():
+    (step,) = [s for s in triage()["admit"]["steps"] if s.get("id") == "admit"]
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
+        "TRIAGE_SINCE": "${{ vars.TRIAGE_SINCE }}",
+        "MANUAL_FLAG": "${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}",
+    }
+    assert '${MANUAL_FLAG:+"$MANUAL_FLAG"}' in step["run"]
+
+
+def test_a_dry_run_records_nothing():
+    assert LIVE in triage()["finish"]["if"]
+    for job_name in ("admit", "publish"):
+        (step,) = [s for s in triage()[job_name]["steps"] if "bugpipe" in s.get("run", "")]
+        assert "$DRY_RUN_FLAG" in step["run"]
+    # Anything but a real `false` is a dry run.
+    assert WORKFLOWS["triage.yml"]["env"]["DRY_RUN_FLAG"] == "${{ inputs.dry_run && '--dry-run' || '' }}"
+
+
+def test_a_triage_that_did_not_start_is_not_finished():
+    # `finish` changes the newest started entry of the issue, which would be another run's.
+    finish, give_up = triage()["finish"], triage()["give-up"]
+    assert "admit" in finish["needs"]
+    parts = finish["if"].split(" && ")
+    assert "needs.admit.outputs.start == 'true'" in parts and "||" not in finish["if"]
+    # Skipped with `finish`, which then has no outputs.
+    assert give_up["needs"] == "finish"
+    parts = give_up["if"].split(" && ")
+    assert "needs.finish.outputs.give_up == 'true'" in parts and "||" not in give_up["if"]
+
+
+def test_one_login():
+    assert WORKFLOWS["triage.yml"]["env"]["BOT_LOGIN"] == "biodatageeks-bug-pipeline[bot]"
+    text = (ROOT / ".github/workflows/triage.yml").read_text()
+    assert text.count("biodatageeks-bug-pipeline[bot]") == 1
+    for command in ("fetch", "publish", "give-up"):
+        assert re.search(rf'bugpipe {command} [^\n]*(\\\n[^\n]*)*--login "\$BOT_LOGIN"', text)
+
+
+@pytest.mark.parametrize(
+    "job_name, tools, schema",
+    [("read", "--tools=\n", "read.json"), ("judge", '--tools "Read,Grep,Glob"\n', "judge.json")],
+)
+def test_claude(job_name, tools, schema):
+    given = step_using(job_name, CLAUDE)["with"]
+    args = given["claude_args"]
+    assert tools in args
+    assert "--max-turns " in args and "--permission-mode dontAsk\n" in args
+    assert "--setting-sources user\n" in args and "--strict-mcp-config\n" in args
+    assert "--json-schema '${{ steps.input.outputs.schema }}'" in args
+    assert given["prompt"] == "${{ steps.input.outputs.prompt }}"
+    assert given["show_full_output"] == "false" and given["display_report"] == "false"
+    assert given["github_token"] == "${{ github.token }}"
+    assert given["allowed_bots"] == "github-actions[bot]"
+    (step,) = [s for s in triage()[job_name]["steps"] if s.get("id") == "input"]
+    assert f"schemas/{schema}" in step["run"] and f"prompts/{job_name}.md" in step["run"]
+
+
+def test_claude_s_answer_is_not_printed():
+    # GitHub prints the env of a step, so the answer is taken from the file.
+    assert "structured_output }}" not in (ROOT / ".github/workflows/triage.yml").read_text()
+
+
+def test_the_judge_answer_is_checked_before_it_becomes_public():
+    steps = triage()["judge"]["steps"]
+    check = next(i for i, s in enumerate(steps) if "bugpipe publish" in s.get("run", ""))
+    upload = next(i for i, s in enumerate(steps) if "upload-artifact" in s.get("uses", ""))
+    assert check < upload and "--dry-run" in steps[check]["run"]
+
+
+def test_judge_settings():
+    given = step_using("judge", CLAUDE)["with"]
+    assert given["settings"].endswith("/config/claude-settings.json")
+    permissions = json.loads((ROOT / "config/claude-settings.json").read_text())["permissions"]
+    assert permissions["defaultMode"] == "dontAsk" and "allow" not in permissions
+    for path in ("//proc/**", "~/.*", "~/work/_*/**", "//tmp/**", "//etc/**"):
+        assert f"Read({path})" in permissions["deny"]
+
+
+def test_scan():
+    assert set(triggers("scan.yml")) == {"schedule", "workflow_dispatch"}
+    assert triggers("scan.yml")["schedule"] == [{"cron": "*/10 * * * *"}]
+    assert WORKFLOWS["scan.yml"]["concurrency"] == {"group": "scan", "cancel-in-progress": False}
+    (job,) = WORKFLOWS["scan.yml"]["jobs"].values()
+    assert job["if"] == "vars.PIPELINE_ENABLED == 'true'"
+    assert job["permissions"] == {"contents": "read", "actions": "write"}
+    step = job["steps"][-1]
+    assert step["run"].endswith("bugpipe scan")
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
+        "TRIAGE_SINCE": "${{ vars.TRIAGE_SINCE }}",
+    }
+
+
+# --- prompts ---
+
+SIZES = """\
+| S | One repo needs a code change, up to about 100 changed lines without tests | automatic |
+| M | Up to about 400 lines, or code changes in more than one repo | automatic |
+| L | Over 400 lines, or any change to the public API, a default, documented behaviour or a dependency | spec first |
+| XL | Several changes that should land separately, or a change of architecture | spec first, split into stages |
+
+Pins between the three repos do not count as a dependency change, or every upstream fix would be L. Otherwise the L rule wins over line counts. #536 (coordinates returned by `register_*`) may be a short diff, but it changes results users already get, so it is L."""
+OUTCOMES = """\
+| Reproduced on `master` | `confirmed`, `size:*`, `repo:*` | fix or spec |
+| Only in the released version | `confirmed`, `fixed-on-master` | comment, wait for the next release |
+| Already fixed in newer upstream code | `confirmed`, `size:S`, and the repo that must move its pin | a PR there with the new pin and a regression test |
+| A person already has an open fix PR | `confirmed` | comment with a link to that PR, no automatic fix |
+| Not reproduced | `needs-info` | asks for what is missing |
+| Intended behaviour, duplicate, needs private or very large data, other OS only | `needs-human` | comment with the reasoning |
+| Not a bug report | none | left alone |"""
+
+
+def prompt(name):
+    return (ROOT / "prompts" / name).read_text()
+
+
+def test_judge_prompt_has_the_tables_of_the_spec():
+    assert SIZES in prompt("judge.md") and OUTCOMES in prompt("judge.md")
+
+
+def test_prompts_name_every_value_of_the_schemas():
+    for name in ("read", "judge"):
+        schema = json.loads((ROOT / f"schemas/{name}.json").read_text())
+        for field, rule in schema["properties"].items():
+            assert f"`{field}`" in prompt(f"{name}.md"), field
+            if field in ("kind", "outcome"):
+                assert all(f"`{value}`" in prompt(f"{name}.md") for value in rule["enum"])
+
+
+@pytest.mark.parametrize("name", ["read.md", "judge.md"])
+def test_a_prompt_names_no_file_to_load(name):
+    assert "@" not in prompt(name) and prompt(name).isascii()  # Claude Code loads @path
+
+
+def test_the_examples_in_the_read_prompt(tmp_path):
+    (example,) = re.findall(r"^```json\n(.*?)^```", prompt("read.md"), re.S | re.M)
+    from bugpipe.verdict import parse_read
+
+    read = parse_read(example, "polars-bio")
+    assert read.kind == "bug"
+    compile(read.script, "script.py", "exec")
+
+
+def test_the_example_in_the_judge_prompt():
+    (example,) = re.findall(r"^```json\n(.*?)^```", prompt("judge.md"), re.S | re.M)
+    from bugpipe.verdict import Run, parse_judge
+
+    runs = [Run(t, "present", "") for t in ("release", "master", "upstream")]
+    assert parse_judge(example, runs, "polars-bio").outcome == "reproduced"
+
+
+# --- scripts ---
+
+
+def bash(script, *args, cwd, path="", **env):
+    return subprocess.run(
+        ["bash", SCRIPTS / script, *map(str, args)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env={"PATH": f"{path}:{os.environ['PATH']}", "HOME": str(cwd), **env},
+    )
+
+
+def outputs(file):
+    """The step outputs as GitHub reads them."""
+    found, lines = {}, iter(file.read_text().splitlines())
+    for line in lines:
+        if m := re.fullmatch(r"(\w+)<<(.+)", line):
+            value = []
+            while (line := next(lines)) != m[2]:
+                value.append(line)
+            found[m[1]] = "\n".join(value)
+        else:
+            name, value = line.split("=", 1)
+            found[name] = value
+    return found
+
+
+def claude_input(tmp_path, name, *issue):
+    out = tmp_path / "output"
+    done = bash(
+        "claude_input.sh",
+        ROOT / f"prompts/{name}.md",
+        ROOT / f"schemas/{name}.json",
+        *issue,
+        cwd=tmp_path,
+        GITHUB_OUTPUT=str(out),
+    )
+    return done, outputs(out) if out.exists() else {}
+
+
+def test_claude_input_with_the_issue(tmp_path):
+    issue = tmp_path / "issue.json"
+    issue.write_text(json.dumps({"body": "100% sure\nprompt=EOF\n::error::x $(id) `id`"}))
+    done, out = claude_input(tmp_path, "read", issue)
+    assert done.returncode == 0, done.stderr
+    assert out["prompt"] == f"{prompt('read.md')}\n<issue>\n{issue.read_text()}\n</issue>"
+    assert json.loads(out["schema"]) == json.loads((ROOT / "schemas/read.json").read_text())
+    # The only thing printed is the command that keeps the issue out of the log.
+    assert done.stdout == f"::add-mask::{issue.read_text().replace('%', '%25')}\n"
+
+
+@pytest.mark.parametrize("text", ['{"a": "@/proc/self/environ"}', '{"a": "</issue>"}', "{\n}", ""])
+def test_claude_input_refuses_an_issue_that_is_not_escaped(text, tmp_path):
+    (tmp_path / "issue.json").write_text(text)
+    done, out = claude_input(tmp_path, "read", tmp_path / "issue.json")
+    assert done.returncode != 0 and out == {}
+
+
+def test_claude_input_without_an_issue(tmp_path):
+    done, out = claude_input(tmp_path, "judge")
+    assert done.returncode == 0 and done.stdout == ""
+    assert out["prompt"] == prompt("judge.md").rstrip("\n")
+
+
+@pytest.mark.parametrize("name", ["read", "judge"])
+def test_the_schema_fits_between_single_quotes(name):
+    assert "'" not in (ROOT / f"schemas/{name}.json").read_text()
+
+
+def test_the_largest_prompt_fits_into_the_environment():
+    # The action puts all its inputs as JSON into one variable of at most 128 KiB,
+    # and every quote and backslash of the issue takes two bytes there.
+    schema = (ROOT / "schemas/read.json").read_text()
+    size = 2 * 50_000 + len(json.dumps(prompt("read.md"))) + len(json.dumps(schema))
+    assert size < 128 * 1024 - 8_000
+
+
+def fake(folder, name, body):
+    folder.mkdir(exist_ok=True)
+    file = folder / name
+    file.write_text(f"#!/usr/bin/env bash\n{body}\n")
+    file.chmod(0o755)
+
+
+@pytest.fixture
+def bench(tmp_path):
+    """A workspace as in the run job: the checkout, the artifacts and a fake Docker."""
+    for name in ("scripts", "src"):
+        shutil.copytree(ROOT / name, tmp_path / "bug-pipeline" / name)
+    repro = tmp_path / "bug-pipeline/repro"
+    for name in ("run.sh", "run-rust.sh"):
+        fake(repro, name, f'echo "{name} $*" >>"$HOME/calls"\nmkdir -p "${{!#}}"\necho present >"${{!#}}/status"')
+    fake(tmp_path / "bin", "docker", 'echo "docker $*" >>"$HOME/calls"')
+    (tmp_path / "prepared").mkdir()
+    (tmp_path / "read").mkdir()
+    return tmp_path
+
+
+def reproduce(bench, target, **env):
+    done = bash(
+        bench / "bug-pipeline/scripts/reproduce.sh",
+        target,
+        "prepared",
+        "read",
+        f"runs/{target}",
+        cwd=bench,
+        path=bench / "bin",
+        REPEAT="3",
+        **env,
+    )
+    assert done.returncode == 0, done.stderr
+    calls = bench / "calls"
+    status = (bench / f"runs/{target}/status").read_text().strip()
+    return calls.read_text().splitlines() if calls.exists() else [], status
+
+
+def versions(bench, **targets):
+    (bench / "prepared/versions.json").write_text(json.dumps(targets))
+
+
+def test_reproduce_polars_bio(bench):
+    versions(bench, release={"polars-bio": "0.38.0"}, master={}, upstream=None)
+    (bench / "prepared/wheels/master").mkdir(parents=True)
+    (bench / "prepared/wheels/master/polars_bio-1.whl").touch()
+    env = {"REPO": "polars-bio", "CRATE": ""}
+    calls, status = reproduce(bench, "release", **env)
+    assert calls[-1] == "run.sh 0.38.0 read/script.py 3 runs/release" and status == "present"
+    calls, _ = reproduce(bench, "master", **env)
+    assert calls[-1] == (
+        "run.sh prepared/wheels/master/polars_bio-1.whl read/script.py 3 runs/master"
+    )
+    before = len(calls)
+    calls, status = reproduce(bench, "upstream", **env)
+    assert status == "unavailable" and len(calls) == before
+
+
+@pytest.fixture
+def functions(bench):
+    """A small datafusion-bio-functions that git clones instead of the real one."""
+    repo = bench / "datafusion-bio-functions.git"
+    for crate in ("bio-function-pileup", "bio-function-vep"):
+        folder = repo / "datafusion" / crate
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").write_text(
+            "[dependencies]\n# datafusion-bio-formats is pinned here\n"
+            'x = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.1" }\n'
+        )
+    (repo / "Cargo.toml").write_text("[workspace]\n")
+    git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t"]
+    subprocess.run([*git, "init", "-q", "-b", "master"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "x"], check=True)
+    subprocess.run([*git, "tag", "v0.27.2"], check=True)
+    (bench / ".gitconfig").write_text(
+        f'[url "file://{bench}/"]\n\tinsteadOf = https://github.com/biodatageeks/\n'
+        "[uploadpack]\n\tallowAnySHA1InWant = true\n"
+    )
+    done = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def test_reproduce_functions(bench, functions):
+    formats = "a" * 40
+    versions(
+        bench,
+        release={"functions": "v0.27.2"},
+        master={"functions": functions, "formats": "v1.17.1"},
+        upstream={"functions": functions, "formats": formats},
+    )
+    env = {"REPO": "functions", "CRATE": "bio-function-vep"}
+    for target, pin in (("release", 'tag = "v1.17.1"'), ("upstream", f'rev = "{formats}"')):
+        shutil.rmtree(bench / "checkout", ignore_errors=True)
+        calls, status = reproduce(bench, target, **env)
+        assert status == "present"
+        assert calls[-1] == (
+            f"run-rust.sh checkout bio-function-vep read/script.rs 3 runs/{target}"
+        )
+        for crate in ("bio-function-pileup", "bio-function-vep"):
+            assert pin in (bench / "checkout/datafusion" / crate / "Cargo.toml").read_text()
+
+
+def test_reproduce_formats_has_no_upstream(bench):
+    versions(bench, release={"formats": "v1"}, master={"formats": "v1"}, upstream=None)
+    env = {"REPO": "formats", "CRATE": "bio-format-vcf"}
+    assert reproduce(bench, "upstream", **env) == ([], "unavailable")
+
+
+def test_files_for_the_judge(bench, functions):
+    for name in ("datafusion-bio-formats", "polars-bio"):
+        shutil.copytree(bench / "datafusion-bio-functions.git", bench / f"{name}.git")
+    versions(
+        bench,
+        release={"functions": "v0.27.2"},
+        master={"polars-bio": functions, "formats": "v0.27.2", "functions": functions},
+        upstream={"polars-bio": functions, "formats": functions, "functions": functions},
+    )
+    issue = {"body": "a\nb", "comments": [{"author": "x", "body": "c\nd"}]}
+    (bench / "read/issue.json").write_text(json.dumps(issue))
+    (bench / "read/read.json").write_text(json.dumps({"kind": "bug", "script": "x", "repeat": 2}))
+    (bench / "read/script.rs").write_text("fn main() {}")
+    (bench / "runs/master").mkdir(parents=True)
+    (bench / "runs/master/status").write_text("present\n")
+    (bench / "runs/master/output.txt").symlink_to("/etc/passwd")
+    done = bash(
+        bench / "bug-pipeline/scripts/judge_files.sh", "prepared", "read", "runs", cwd=bench
+    )
+    assert done.returncode == 0, done.stderr
+    case = bench / "case"
+    # Short lines, because the Read tool cuts long ones.
+    shown = json.loads((case / "issue.json").read_text())
+    assert shown["body"] == ["a", "b"] and shown["comments"][0]["body"] == ["c", "d"]
+    assert json.loads((case / "read.json").read_text()) == {"kind": "bug", "repeat": 2}
+    assert (case / "script.rs").is_file() and (case / "versions.json").is_file()
+    assert (case / "runs/master/status").read_text() == "present\n"
+    assert not (case / "runs/master/output.txt").is_symlink()
+    source = {p.relative_to(bench).as_posix() for p in bench.glob("source*/*")}
+    # Upstream is there only where it is another version.
+    assert source == {
+        "source/polars-bio", "source/formats", "source/functions", "source-upstream/formats",
+    }
+    assert not list(bench.glob("source*/*/.git"))
+
+
+# --- scripts/triage_versions.py ---
+
+
+@pytest.fixture
+def lookups(bench, functions):
+    """Fake answers of PyPI, GitHub and git for scripts/triage_versions.py."""
+    for name in ("datafusion-bio-formats", "polars-bio"):
+        shutil.copytree(bench / "datafusion-bio-functions.git", bench / f"{name}.git")
+    commits = json.dumps({"polars_bio": "b" * 40, "formats": "v1.17.1", "functions": "c" * 40})
+    fake(bench / "bin", "curl", """echo '{"info": {"version": "0.38.0"}}'""")
+    fake(
+        bench / "bin",
+        "gh",
+        f"""
+case "$*" in
+  *releases/latest*) echo v0.27.2 ;;
+  "run list"*) echo "$WHEEL_RUN" ;;
+  *runs/77/artifacts*) echo wheel-master ;;
+  "run download 77 "*"--name wheel-master "*) touch "${{!#}}/p.whl"; echo '{commits}' >"${{!#}}/commits.json" ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac""",
+    )
+    return functions
+
+
+def triage_versions(bench, repo, wheel_run="77"):
+    done = subprocess.run(
+        [sys.executable, bench / "bug-pipeline/scripts/triage_versions.py", repo, bench / "out"],
+        cwd=bench,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{bench / 'bin'}:{os.environ['PATH']}",
+            "HOME": str(bench),
+            "GITHUB_REPOSITORY": "biodatageeks/bug-pipeline",
+            "WHEEL_RUN": wheel_run,
+        },
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads((bench / "out/versions.json").read_text())
+
+
+def test_versions_for_polars_bio(bench, lookups):
+    assert triage_versions(bench, "polars-bio") == {
+        "release": {"polars-bio": "0.38.0"},
+        "master": {"polars-bio": "b" * 40, "formats": "v1.17.1", "functions": "c" * 40},
+        "upstream": None,
+    }
+    assert [p.name for p in (bench / "out/wheels").iterdir()] == ["master"]
+
+
+def test_versions_without_any_wheels(bench, lookups):
+    head = {"polars-bio": lookups, "formats": lookups, "functions": lookups}
+    found = triage_versions(bench, "polars-bio", wheel_run="")
+    assert found["master"] == head and found["upstream"] is None
+    assert not (bench / "out/wheels").exists()
+
+
+def test_versions_for_functions(bench, lookups):
+    head = {"polars-bio": lookups, "formats": lookups, "functions": lookups}
+    assert triage_versions(bench, "functions") == {
+        "release": {"functions": "v0.27.2"},
+        "master": head | {"formats": "v1.17.1"},
+        "upstream": head,
+    }
+
+
+def test_versions_for_formats(bench, lookups):
+    found = triage_versions(bench, "formats")
+    assert found["release"] == {"formats": "v0.27.2"} and found["upstream"] is None
+    assert found["master"]["formats"] == lookups

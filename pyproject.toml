@@ -10,7 +10,7 @@ dependencies = ["jsonschema"]
 bugpipe = "bugpipe.cli:main"
 
 [dependency-groups]
-dev = ["pytest", "actionlint-py"]
+dev = ["pytest", "actionlint-py", "pyyaml"]
 
 [build-system]
 requires = ["hatchling"]
