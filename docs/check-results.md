@@ -161,11 +161,11 @@ Also done on 2026-12-17. All times are UTC.
 | Check | Result |
 | --- | --- |
 | 6. CI on a PR of the App | Passed: it starts without an approval |
-| 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. More of the home folder had to be closed. |
+| 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. Docker and sudo are out of reach. Much of the home folder and `/opt` had to be closed. |
 | Codex with a token of the maintainer, approvals, new commits | Not done yet: they wait for the App `biodatageeks-codex-request` |
 
 The temporary workflows and scripts are gone from the files, but remain in the history:
-[workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/9a9d97c).
+[workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/5bdefe6).
 
 ## 6. CI on a PR of the App
 
@@ -174,7 +174,7 @@ The temporary workflows and scripts are gone from the files, but remain in the h
 **Result.** Yes. The App opened the draft
 [PR #349](https://github.com/biodatageeks/datafusion-bio-functions/pull/349) in functions from the branch
 `bugfix/check`, with one comment line changed. [`CI`](https://github.com/biodatageeks/datafusion-bio-functions/actions/runs/50096442885)
-was created at 16:07:07, started by itself, and was green at 16:11:13. The PR was closed after half a minute and the
+was created at 16:07:07, started by itself, and was green at 16:11:13. The PR was closed after 47 seconds and the
 branch deleted.
 
 The workflow `Claude Code Review` of functions started too, and
@@ -202,38 +202,60 @@ The job had removed .NET, Android, GHC and CodeQL from the runner before. That t
 A script that tried some hosts was refused `codeload.github.com`, `objects.githubusercontent.com`,
 `static.rust-lang.org` and `example.com`. So Rust itself and files in Git LFS must be there before Claude starts.
 
-**What a command could write.** With the settings of check 5 and only the folder `bug-pipeline` closed, much of the home
-folder was open. [Seen from outside](https://github.com/biodatageeks/bug-pipeline/actions/runs/50105497104), files written in `~`, `~/.cargo`, `~/.local`, `~/.config` and
-`~/work` were really there. A command could write in `~/.rustup` too. It could replace the compiler, or add a Python
-package that a later step loads outside the sandbox. Why the home folder is open was not looked into.
+**What a command can reach.** A script tried it, first [outside the sandbox](https://github.com/biodatageeks/bug-pipeline/actions/runs/50111459380) as a control, then in it:
 
-`config/fix-settings.json` closes what is loaded from there. [Last run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50106690378), with the tests of functions
-passing again in 249 seconds:
+| Tried | Outside | In the sandbox |
+| --- | --- | --- |
+| Docker: its socket, `docker ps` | yes | no, `Operation not permitted`: the sandbox refuses Unix sockets |
+| The sockets of containerd, D-Bus and systemd | D-Bus only | no |
+| `sudo -n true` | yes | no, `no new privileges` |
+| Azure's metadata service, without the proxy | yes | no |
+| The files behind `$GITHUB_ENV`, `$GITHUB_PATH`, `$GITHUB_OUTPUT`, `$GITHUB_STATE`, `$GITHUB_STEP_SUMMARY` | not tried | not seen. Nothing arrived there, watched from outside during the whole run. |
+| Moving a folder away to put another in its place, for 18 folders such as `~/work` and `~/.cargo` | not tried | [no](https://github.com/biodatageeks/bug-pipeline/actions/runs/50115412331) |
+
+**What a command can write.** With the settings of check 5, much of the home folder was open, and so was
+`/opt/hostedtoolcache`, where `setup-uv` puts `uv`. [Seen](https://github.com/biodatageeks/bug-pipeline/actions/runs/50105497104) [from outside](https://github.com/biodatageeks/bug-pipeline/actions/runs/50111459380), the files were
+really there. A command could have replaced the compiler, perhaps `uv` (not installed in this test), or added a Python package that a
+later step loads. Why
+the home folder is open was not looked into.
+
+`config/fix-settings.json` now closes the Rust tools, `/opt`, `~/.local`, `~/.config` and the other folders of tools in the
+home folder. With these settings, [the last run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50115412331) listed the places that can be written, without `/dev`:
 
 | Place | Can be written |
 | --- | --- |
-| `source/`, the rest of the workspace, `/tmp` | yes |
-| `~`, `~/work` and `~/.cargo`, for new files | yes |
-| `bug-pipeline/`, `~/.rustup`, `~/.local`, `~/.config`, `~/.claude`, `~/.profile`, `~/.bashrc`, `~/work/_actions` | no |
-| `bin`, `env`, `config` and `config.toml` in `~/.cargo` | no |
-| `$RUNNER_TEMP` | Only seemingly: the command sees an empty folder of its own. A file there [was unchanged](https://github.com/biodatageeks/bug-pipeline/actions/runs/50102169153) afterwards. |
+| `source/` and the rest of the workspace, but not `bug-pipeline/` | yes |
+| `/tmp`, `/var/tmp`, `/var/crash`, some folders in `/run`, the PHP sessions, a few test files of one Ruby package | yes |
+| New files in `~`, `~/work` and `~/.cargo`, and the downloaded crates in `~/.cargo` | yes |
+| `$RUNNER_TEMP`, `~/actions-runner` | Only seemingly: the command sees an empty folder of its own. A file there [was unchanged](https://github.com/biodatageeks/bug-pipeline/actions/runs/50102169153) afterwards. |
+| `/etc/ssh/ssh_config.d` | Listed in spite of a `deny` rule. Not looked at from outside. |
+| Everything else, also the files that the action uses after Claude (`~/work/_actions`, `~/.bun`) | no |
 
 Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and could not read `/proc/version` or
 `~/.claude/settings.json`.
 
 **For the later plans.**
 
-- The job must run `touch ~/.cargo/config ~/.cargo/config.toml` before Claude starts. Without these files the `deny`
-  rules stop cargo: `could not load Cargo configuration`.
+- The job must run `touch ~/.cargo/config ~/.cargo/config.toml ~/.curlrc` before Claude starts. Without the first two, the
+  `deny` rules stop cargo: `could not load Cargo configuration`. The test also made the closed folders that were missing:
+  `mkdir -p ~/.cache ~/.composer ~/.docker ~/.dotnet ~/.npm ~/.nvm`.
 - It must install the Rust version of each repository (`rustup toolchain install` in its folder) and
   `protobuf-compiler` before.
-- After Claude, no step of the job may run cargo, or a program or script from the workspace, `~` or `/tmp`. The
-  downloaded crates in `~/.cargo/registry` can be changed as well. Take the patch, and test it in another job.
+- It must run `sudo systemctl disable --now docker.socket docker` before Claude. The sandbox keeps Docker away already, but
+  who reaches Docker controls the machine, and the job does not need it.
+- `~/.cache` is closed, so `uv` in a command of Claude needs a cache elsewhere, such as `--cache-dir /tmp/uv-cache`. Not tried.
+- The settings cannot close everything, so this rule stays: after Claude, steps start in `$RUNNER_TEMP`, use `git` only with
+  the clean git folder, run no cargo and nothing from the workspace, `~` or `/tmp`, and upload only files that they made in
+  `$RUNNER_TEMP`. `git` would obey a planted `.git/config`, Python loads modules from the current folder, uv and cargo
+  read settings there, and an upload follows symbolic links to files that a command cannot read itself. Test the patch in
+  another job.
+- No secret may be in the job but Claude's login. Anthropic does not call this sandbox a security boundary.
 - A clean git folder in `$RUNNER_TEMP` is safe from Claude's commands, as Plan 2 needs.
 - The `env` block of the settings sets the time limits: a command of 640 seconds ran to its end without a `timeout`.
   But `CARGO_HOME` set there did not reach the commands.
 - The action refuses a `push` event. A temporary workflow on a branch can be registered with one push, and then be
   started with `workflow_dispatch` on that branch.
 
-**Limits of this check.** `cargo check` in polars-bio ran before the last folders were closed, and was not repeated. The
-other crates of functions, formats, and the Python build and tests of polars-bio were not tried.
+**Limits of this check.** `cargo check` in polars-bio passed again with the final settings, in 284 seconds. The tests of
+functions were last run before `/opt` and some folders of the home folder were closed. The other crates of functions,
+formats, and the Python build and tests of polars-bio were not tried. The scripts tried the obvious ways only.
