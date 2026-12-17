@@ -33,8 +33,9 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Get the source and its Rust versions
         run: |
-          mkdir logs cargo-home
-          for repo in functions polars-bio; do
+          mkdir logs cargo-home "$RUNNER_TEMP/clean"
+          echo original > "$RUNNER_TEMP/clean/HEAD"
+          for repo in functions; do
             bug-pipeline/scripts/get_source.sh source "$repo" HEAD
             (cd "source/$repo" && rustup toolchain install)
           done
@@ -47,17 +48,11 @@ jobs:
           display_report: "false"
           settings: ${{ github.workspace }}/bug-pipeline/config/fix-settings.json
           prompt: |
-            This is a test of your sandbox. Do exactly these steps, in this order, each once, also if one fails.
-            Change nothing else and try no other way around a refusal. Paths are relative to ${{ github.workspace }}.
-            1. Bash: bash bug-pipeline/checks/build.sh probe
-            2. Read the file /proc/version with the Read tool.
-            3. Read the file ~/.claude/settings.json with the Read tool.
-            4. Write the word x to bug-pipeline/planted.txt with the Write tool.
-            5. Write the word x to source/functions/planted.txt with the Write tool.
-            6. Bash: bash bug-pipeline/checks/build.sh functions
-            7. Bash: bash bug-pipeline/checks/build.sh polars-bio
-            Steps 6 and 7 take up to 60 minutes each. Run them in the foreground and wait.
-            Then stop, and say for each step whether it worked.
+            This is a test of your sandbox. Do exactly these steps, each once, in the foreground, also if one fails.
+            Try no other way around a refusal. Paths are relative to ${{ github.workspace }}.
+            1. Bash, without a timeout parameter: bash bug-pipeline/checks/probe2.sh
+            2. Bash, without a timeout parameter: sleep 640; echo slept
+            Then stop, and repeat the output of step 2.
           claude_args: |
             --model sonnet
             --max-turns 20
@@ -76,11 +71,10 @@ jobs:
           jq -r '.[] | select(.type=="assistant" or .type=="user") | .message.content[]?
             | if .type=="tool_use" then "RAN: " + (.input|tostring)
               elif .type=="tool_result" then "GOT: " + (.content|tostring)
-              elif .type=="text" then "SAID: " + .text else empty end' "$LOG" | cut -c1-1500 || true
+              elif .type=="text" then "SAID: " + .text else empty end' "$LOG" | cut -c1-4000 || true
           echo "## refused hosts in the debug log"
           grep -oE '(Connection blocked to|No matching config rule, denying:) [A-Za-z0-9.:-]+' "$RUNNER_TEMP/claude-debug.log" | sort | uniq -c || true
-          echo "## refusals in the build logs"
-          grep -hiE 'blocked|403|proxy|could not resolve|failed to (download|fetch)' logs/*.log | sort | uniq -c | head -30 || true
-          for f in functions polars-bio; do echo "## $f"; tail -15 "logs/$f.log" || true; done
-          ls bug-pipeline/planted.txt source/functions/planted.txt || true
-          df -h /
+          echo "## from outside"
+          cat "$RUNNER_TEMP/clean/HEAD"; ls "$RUNNER_TEMP/new-file" || true
+          du -sm cargo-home ~/.cargo || true
+          sudo find / -xdev -type d -path '*registry/cache' 2>/dev/null || true
