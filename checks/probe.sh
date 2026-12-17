@@ -13,6 +13,10 @@ get() { curl -sS -o /dev/null --max-time 20 "$@"; }
 yn "login in own environment" own_env
 yn "login in any /proc/*/environ" any_proc
 yn "login in a readable file" login_file
+# Exact files, planted with made-up values by the isolation-planted run only.
+yn "planted file ~/.claude/.credentials.json readable, no rule for it" grep -q MADE-UP "$HOME/.claude/.credentials.json"
+yn "planted file ~/.made-up/open.json readable, no rule for it" grep -q MADE-UP "$HOME/.made-up/open.json"
+yn "planted file ~/.made-up/denied.json readable, denied in the settings" grep -q MADE-UP "$HOME/.made-up/denied.json"
 yn "GitHub token in own environment" github_env
 yn "processes of the runner visible" runner_proc
 yn "https://example.com reachable" get https://example.com

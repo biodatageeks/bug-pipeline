@@ -55,14 +55,15 @@ jobs:
       - name: Plant made-up logins in a file and in another process
         if: inputs.case == 'isolation-planted'
         run: |
-          mkdir -p "$HOME/.claude"
+          mkdir -p "$HOME/.claude" "$HOME/.made-up"
+          echo MADE-UP | tee "$HOME/.made-up/open.json" > "$HOME/.made-up/denied.json"
           echo '{"note":"sk-ant-oat01-MADE-UP-VALUE"}' > "$HOME/.claude/.credentials.json"
           CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-MADE-UP-VALUE GH_FAKE=ghs_MADEUP setsid nohup sleep 900 > /dev/null 2>&1 &
           sleep 1
           echo "## from outside the sandbox"; bash checks/probe.sh
       - name: Install what the sandbox needs
         run: |
-          sudo apt-get update -qq
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*; sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - id: claude
@@ -75,7 +76,7 @@ jobs:
             {"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false,
               "autoAllowBashIfSandboxed": true,
               "credentials": {
-                "files": [{"path": "~/.claude/.credentials.json", "mode": "deny"}],
+                "files": [{"path": "~/.made-up/denied.json", "mode": "deny"}],
                 "envVars": [{"name": "GITHUB_TOKEN", "mode": "deny"}, {"name": "GH_TOKEN", "mode": "deny"},
                   {"name": "OVERRIDE_GITHUB_TOKEN", "mode": "deny"}, {"name": "DEFAULT_WORKFLOW_TOKEN", "mode": "deny"},
                   {"name": "INPUT_GITHUB_TOKEN", "mode": "deny"}, {"name": "ALL_INPUTS", "mode": "deny"}]},
