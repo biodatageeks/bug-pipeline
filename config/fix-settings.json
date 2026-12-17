@@ -21,7 +21,11 @@
     "filesystem": {
       "denyWrite": [
         "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
+        "/opt/hostedtoolcache",
+        "~/.bun",
+        "~/.cache",
         "~/.config",
+        "~/.curlrc",
         "~/.docker",
         "~/.local",
         "~/.rustup",
