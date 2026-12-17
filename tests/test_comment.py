@@ -12,7 +12,7 @@ RUNS = [
     Run("master", "present", "boom"),
     Run("upstream", "present", "boom"),
 ]
-ZWSP = "​"
+ZWSP = "\u200b"
 OUTCOMES = [
     "reproduced",
     "fixed_on_master",
@@ -109,7 +109,7 @@ def test_issue_references_and_mentions_are_broken():
 
 def test_newlines_cannot_break_out_of_the_paragraph():
     body = render(
-        verdict(cause="a\n\n# Title\n\n- item\r\n--- > quote\x0b```\nb"), RUNS, READ, URL
+        verdict(cause="a\n\n# Title\n\n- item\r\n---\u2028> quote\x0b```\nb"), RUNS, READ, URL
     )
     cause = [l for l in body.splitlines() if l.startswith("**Likely cause")]
     assert len(cause) == 1
@@ -280,3 +280,56 @@ def test_realistic_legit_comment_is_not_cut():
     v = verdict(outcome="not_reproduced", cause=cause[:1_400], missing=("the input file",) * 3)
     body = render(v, RUNS, READ, URL)
     assert "shortened" not in body
+
+
+# --- fix round 1: GH-N references, formulas, letter case ---
+
+
+def _cause_line(text):
+    body = outside_fences(render(verdict(cause=text), RUNS, READ, URL))
+    line = next(l for l in body.splitlines() if l.startswith("**Likely cause"))
+    return line.removeprefix("**Likely cause:** ")
+
+
+@pytest.mark.parametrize("ref", ["GH-12", "gh-12", "Gh-12", "gH-7"])
+def test_gh_references_are_broken(ref):
+    assert not re.search(r"(?i)gh-\d", _cause_line(f"see {ref} now"))
+    body = render(verdict(outcome="not_reproduced", missing=(f"see {ref}",)), RUNS, READ, URL)
+    assert not re.search(r"(?i)gh-\d", outside_fences(body))
+
+
+@pytest.mark.parametrize("text", ["$x$", "$$x$$", "$`x`$", "a $ 5 b"])
+def test_dollar_signs_cannot_form_a_formula(text):
+    line = _cause_line(text)
+    # GitHub reads backslash-escaped dollars as math too, so each one is walled off.
+    assert "\\$" not in line
+    for m in re.finditer(r"\$", line):
+        assert line[m.start() - 1] == ZWSP and line[m.end()] == ZWSP
+
+
+@pytest.mark.parametrize("link", ["WWW.Example.com", "Www.a.b", "www.a.b", "HTTP://a.b", "Https://a.b"])
+def test_autolink_breaking_keeps_the_letter_case(link):
+    line = _cause_line(f"go {link} now")
+    assert not re.search(r"(?i)(https?|ftp)://|www\.", line)
+    assert link[:4].lower() in line.lower().replace(ZWSP, "")
+    assert link[:3] in line  # the case is kept
+
+
+def test_worst_case_with_dollars_and_gh_stays_under_the_limit():
+    for ch in ("$", "GH-1 "):
+        v = verdict(
+            outcome="not_reproduced",
+            cause=(ch * 1_500)[:1_500],
+            missing=tuple((ch * 300)[:300] for _ in range(10)),
+        )
+        runs = [Run(t, "present", "x" * 9_000) for t in ("release", "master", "upstream")]
+        body = render(v, runs, ReadResult("bug", "a" * 20_000, 1, ()), URL)
+        assert len(body) < 20_000
+
+
+def test_source_has_no_invisible_literals():
+    from pathlib import Path
+
+    src = Path(__file__).parents[1] / "src/bugpipe/comment.py"
+    text = src.read_text(encoding="utf-8")
+    assert not any(c in text for c in "\u200b\u2028\u2029")

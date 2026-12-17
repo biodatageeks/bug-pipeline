@@ -15,7 +15,7 @@ from bugpipe.verdict import ReadResult, Run, Verdict
 
 MARKER = "<!-- bug-pipeline:triage -->"
 
-ZWSP = "​"
+ZWSP = "\u200b"
 DISCLAIMER = "Written by an automated agent. A maintainer makes the final decision."
 
 # Budgets in characters. The sum of every block stays under 20,000.
@@ -49,9 +49,14 @@ _PLAIN_ESCAPES = {
     "&": "&amp;",
     "@": "@" + ZWSP,
     "#": "#" + ZWSP,
-    **{c: "\\" + c for c in "\\`*_[]()~|$"},
+    # GitHub renders $x$ as a formula even when the dollars are backslash-escaped,
+    # so each one gets a zero-width space on both sides instead.
+    "$": ZWSP + "$" + ZWSP,
+    **{c: "\\" + c for c in "\\`*_[]()~|"},
 }
-_AUTOLINK = re.compile(r"(?i)\b(https?|ftp)(:)(//)|\b(www)(\.)")
+# What GitHub turns into a link: http://, https://, ftp://, www. and GH-123.
+# The zero-width space goes after the part that triggers it; the case is kept.
+_AUTOLINK = re.compile(r"(?i)(?:https?|ftp):(?=//)|www(?=\.)|gh-(?=\d)")
 _ANSI = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI
     r"|\x9b[0-?]*[ -/]*[@-~]"
@@ -61,7 +66,7 @@ _ANSI = re.compile(
 
 
 def _break_autolinks(m: re.Match) -> str:
-    return m.group(0).replace(":", ":" + ZWSP).replace("www.", "www" + ZWSP + ".")
+    return m.group(0) + ZWSP
 
 
 def _plain(text: str, budget: int) -> tuple[str, bool]:
@@ -75,7 +80,7 @@ def _plain(text: str, budget: int) -> tuple[str, bool]:
         unit = _PLAIN_ESCAPES.get(c, c)
         if used + len(unit) > budget - 2:
             # The guard keeps a cut-off "@", "#" or "http:" from joining the note.
-            return "".join(out) + ZWSP + "…", True
+            return "".join(out) + ZWSP + "\u2026", True
         out.append(unit)
         used += len(unit)
     return "".join(out), False
@@ -84,7 +89,7 @@ def _plain(text: str, budget: int) -> tuple[str, bool]:
 def _clean_output(text: str) -> str:
     text = _ANSI.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = text.replace(" ", "\n").replace(" ", "\n")
+    text = text.replace("\u2028", "\n").replace("\u2029", "\n")
     return "".join(
         c
         for c in text
