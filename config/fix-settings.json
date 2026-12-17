@@ -1,6 +1,5 @@
 {
   "env": {
-    "CARGO_HOME": "/home/runner/work/bug-pipeline/bug-pipeline/cargo-home",
     "BASH_DEFAULT_TIMEOUT_MS": "3600000",
     "BASH_MAX_TIMEOUT_MS": "3600000"
   },
@@ -21,7 +20,14 @@
     "allowUnsandboxedCommands": false,
     "autoAllowBashIfSandboxed": true,
     "filesystem": {
-      "denyWrite": ["/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline"]
+      "denyWrite": [
+        "/home/runner/work/bug-pipeline/bug-pipeline/bug-pipeline",
+        "~/.rustup",
+        "~/.cargo/bin",
+        "~/.cargo/env",
+        "~/.cargo/config",
+        "~/.cargo/config.toml"
+      ]
     },
     "network": {
       "strictAllowlist": true,

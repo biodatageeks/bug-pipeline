@@ -37,8 +37,14 @@ def test_claude_changes_only_the_source():
     permissions = SETTINGS["permissions"]
     assert permissions["defaultMode"] == "dontAsk"
     assert permissions["allow"] == ["Bash", f"Edit(/{WORKSPACE}/source/**)"]
-    # A command could otherwise change the scripts that later steps run outside the sandbox.
-    assert SANDBOX["filesystem"] == {"denyWrite": [f"{WORKSPACE}/bug-pipeline"]}
+
+
+def test_no_command_changes_what_runs_outside_the_sandbox():
+    """Without these a command can write there: most of the home folder is open to it."""
+    assert set(SANDBOX["filesystem"]["denyWrite"]) == {
+        f"{WORKSPACE}/bug-pipeline", "~/.rustup", "~/.cargo/bin", "~/.cargo/env",
+        "~/.cargo/config", "~/.cargo/config.toml",
+    }
 
 
 def test_a_build_has_an_hour():

@@ -50,9 +50,9 @@ jobs:
           prompt: |
             This is a test of your sandbox. Do exactly these steps, each once, in the foreground, also if one fails.
             Try no other way around a refusal. Paths are relative to ${{ github.workspace }}.
-            1. Bash, without a timeout parameter: bash bug-pipeline/checks/probe2.sh
-            2. Bash, without a timeout parameter: sleep 640; echo slept
-            Then stop, and repeat the output of step 2.
+            1. Bash: bash bug-pipeline/checks/probe3.sh
+            2. Bash: bash bug-pipeline/checks/build.sh functions
+            Then stop, and say whether each step worked.
           claude_args: |
             --model sonnet
             --max-turns 20
@@ -75,6 +75,8 @@ jobs:
           echo "## refused hosts in the debug log"
           grep -oE '(Connection blocked to|No matching config rule, denying:) [A-Za-z0-9.:-]+' "$RUNNER_TEMP/claude-debug.log" | sort | uniq -c || true
           echo "## from outside"
-          cat "$RUNNER_TEMP/clean/HEAD"; ls "$RUNNER_TEMP/new-file" || true
+          sudo find / -xdev -name 'made-up-marker*' 2>/dev/null || true
+          ls -la ~/.cargo; cat ~/.cargo/config.toml ~/.cargo/config || true
+          tail -3 ~/.profile ~/.cargo/env
           du -sm cargo-home ~/.cargo || true
           sudo find / -xdev -type d -path '*registry/cache' 2>/dev/null || true
