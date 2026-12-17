@@ -1,6 +1,7 @@
 import json
 import re
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -31,6 +32,16 @@ def actions(tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(tmp_path / name))
     monkeypatch.setenv("PIPELINE_ENABLED", "true")
     monkeypatch.setenv("TRIAGE_SINCE", "2026-12-10T00:00:00Z")
+
+
+@pytest.fixture(autouse=True)
+def limits(monkeypatch):
+    """Fixed limits, because a maintainer may change those of the real file at any time."""
+
+    def load(path):
+        return replace(load_config(path), per_reporter_per_day=3, total_per_day=15)
+
+    monkeypatch.setattr(cli, "load_config", load)
 
 
 @pytest.fixture

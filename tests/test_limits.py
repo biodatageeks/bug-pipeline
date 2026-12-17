@@ -1,13 +1,13 @@
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 from typing import get_args
 
 import pytest
 
-from bugpipe.config import load_config
+from bugpipe.config import Config
 from bugpipe.limits import Entry, Status, failures_in_a_row, may_start
 
-CONFIG = load_config(Path("config/pipeline.toml"))
+# Not the limits of config/pipeline.toml, which a maintainer may change at any time.
+CONFIG = Config(approvers=("mwiewior",), per_reporter_per_day=3, total_per_day=15, repos={})
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 
 
