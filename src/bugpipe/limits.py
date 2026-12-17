@@ -9,6 +9,16 @@ from bugpipe.config import Config
 
 FAILURES_TO_GIVE_UP = 3
 
+Status = Literal[
+    "started",  # it is running, or it ended without a record
+    "done",
+    "fixed",  # done: the latest release has the fix, unless the reporter replies that it has not
+    "skipped",  # the issue was closed, locked or skipped by a person before its triage ended
+    "failed",
+    "blocked",  # no answer from Claude or no wheel, which is not the fault of the issue
+    "waiting",  # not a run: the issue waits for its turn
+]
+
 
 @dataclass(frozen=True)
 class Entry:
@@ -18,7 +28,7 @@ class Entry:
     number: int
     reporter: str
     at: datetime
-    status: Literal["started", "waiting", "done"]
+    status: Status
 
     def __post_init__(self) -> None:
         _require_zone(self.at)
@@ -32,12 +42,14 @@ def _require_zone(at: datetime) -> None:
 def failures_in_a_row(entries: Iterable[Entry]) -> int:
     """How many runs failed since the last one that worked. The entries are those of one issue.
 
-    A failed run stays "started".
+    A run without a record of its end failed too. A blocked run changes nothing.
     """
     failures = 0
     for e in sorted(entries, key=lambda e: e.at):
-        if e.status != "waiting":
-            failures = failures + 1 if e.status == "started" else 0
+        if e.status in ("started", "failed"):
+            failures += 1
+        elif e.status not in ("blocked", "waiting"):
+            failures = 0
     return failures
 
 

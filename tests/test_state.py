@@ -1,11 +1,13 @@
 import base64
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import pytest
 
 from bugpipe.github import GhError
-from bugpipe.limits import Entry
+from bugpipe.limits import Entry, Status
 from bugpipe.state import State, StateConflict, StateError
 from fake_gh import FakeGh, http_error
 
@@ -242,6 +244,22 @@ def test_three_old_failures_in_a_row_are_not_forgotten():
         101,
         102,
     ]
+
+
+def test_old_failures_are_not_forgotten_because_of_blocked_runs():
+    runs = [(1, "failed", 106), (1, "failed", 105), (1, "blocked", 104), (1, "blocked", 103)]
+    assert kept(*runs, (1, "failed", 102)) == [106, 105, 102]
+    # The newest run stays in any case.
+    assert kept(*runs) == [106, 105, 103]
+
+
+@pytest.mark.parametrize("status", get_args(Status))
+def test_every_status_can_be_saved_and_loaded(status):
+    s, gh = state({LOAD: file_json("[]"), PUT: {"content": {"sha": "def"}}})
+    s.load_entries()
+    s.save_entries([replace(STARTED, status=status)], now=NOW)
+    again, _ = state({LOAD: file_json(json.dumps(saved(gh.writes[0][2])))})
+    assert again.load_entries() == [replace(STARTED, status=status)]
 
 
 def test_another_repo():

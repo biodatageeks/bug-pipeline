@@ -10,9 +10,12 @@ from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_st
 
 # A run that started longer ago than this will not finish any more.
 RUN_TIME = timedelta(hours=6)
-
+# An issue that waits longer than this for Claude or a wheel needs a person.
+STUCK_TIME = timedelta(hours=24)
 
 REPLIED = "the reporter replied"
+# With one of these labels, the last triage may have asked the reporter for a reply.
+ASKING_LABELS = frozenset({"needs-info", "needs-human"})
 
 
 class Answer(NamedTuple):
@@ -24,6 +27,12 @@ class Found(NamedTuple):
     repo: str
     number: int
     reason: str
+
+
+class Stuck(NamedTuple):
+    repo: str
+    number: int
+    since: datetime
 
 
 def due(
@@ -66,6 +75,33 @@ def entries_of(entries: list[Entry], repo: str, number: int) -> list[Entry]:
     return [e for e in entries if (e.repo, e.number) == (repo, number)]
 
 
+def stuck(issues: list[OpenIssue], entries: list[Entry], now: datetime) -> list[Stuck]:
+    """The open issues whose runs have all been blocked for too long."""
+    found = []
+    for issue in issues:
+        own = entries_of(entries, issue.repo, issue.number)
+        # A run that is going on may be the first one that works again.
+        if _left_alone(issue) or not check_running(own, now).due:
+            continue
+        since = None
+        for e in sorted(own, key=lambda e: e.at, reverse=True):
+            if e.status == "blocked":
+                since = e.at
+            elif e.status not in ("started", "waiting"):  # these two say nothing about Claude
+                break
+        if since and now - since > STUCK_TIME:
+            found.append(Stuck(issue.repo, issue.number, since))
+    return found
+
+
+def _left_alone(issue: OpenIssue) -> str | None:
+    if "pipeline:skip" in issue.labels:
+        return "the issue has the label pipeline:skip"
+    if issue.is_locked:
+        return "the issue is locked"
+    return None
+
+
 def check_running(entries: list[Entry], now: datetime) -> Answer:
     """Whether no triage of the issue may still be running. `entries` are those of the issue."""
     if any(e.status == "started" and now - e.at < RUN_TIME for e in entries):
@@ -81,23 +117,33 @@ def check(
     `entries` are those of the issue, and `reply` is the time of the reporter's newest
     comment. An issue that arrived up to `since` is not new.
     """
-    if "pipeline:skip" in issue.labels:
-        return Answer(False, "the issue has the label pipeline:skip")
+    if reason := _left_alone(issue):
+        return Answer(False, reason)
     running = check_running(entries, now)
     if not running.due:
         return running
     runs = [e for e in entries if e.status != "waiting"]
-    if failures_in_a_row(runs) >= FAILURES_TO_GIVE_UP:
-        return Answer(False, f"the last {FAILURES_TO_GIVE_UP} triages failed")
+    last = max(runs, key=lambda e: e.at, default=None)
+    if last and last.status in ("failed", "blocked") and now - last.at < RUN_TIME:
+        return Answer(False, "the last triage did not work and started less than 6 hours ago")
+    # Before the failures: an issue that was given up waits only if a person wants it.
     if len(runs) < len(entries):
         return Answer(True, "it waited for its turn")
-    if not runs:
+    if failures_in_a_row(runs) >= FAILURES_TO_GIVE_UP:
+        return Answer(False, f"the last {FAILURES_TO_GIVE_UP} triages failed")
+    if not last:
         if issue.arrived > since:
             return Answer(True, "it is new")
         return Answer(False, "the issue is older than TRIAGE_SINCE")
-    last = max(runs, key=lambda e: e.at)
-    if last.status == "started":
+    if last.status in ("started", "failed", "blocked"):
         return Answer(True, "the last triage did not finish")
-    if "needs-info" in issue.labels and reply and reply > last.at:
+    if last.status == "skipped":
+        return Answer(
+            True, "its triage ended without a comment, because it was closed, locked or skipped"
+        )
+    asked = "needs-info" in issue.labels or (
+        last.status == "fixed" and "needs-human" in issue.labels
+    )
+    if asked and reply and reply > last.at:
         return Answer(True, REPLIED)
     return Answer(False, "the issue was triaged already")

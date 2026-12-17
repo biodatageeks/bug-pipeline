@@ -16,6 +16,7 @@ from urllib.parse import quote
 from bugpipe.config import Config
 
 PIPELINE_REPO = "biodatageeks/bug-pipeline"
+WORKFLOW_LOGIN = "github-actions[bot]"  # who writes with the token of a workflow
 
 # The labels the pipeline sets and removes. `pipeline:skip` is set by people only.
 TRIAGE_LABELS = frozenset(
@@ -63,6 +64,7 @@ _ISSUE_FIELDS = """
 fragment fields on Issue {
   number
   createdAt
+  locked
   author { __typename login }
   labels(first: 100) { nodes { name } }
   timelineItems(last: 1, itemTypes: TRANSFERRED_EVENT) {
@@ -133,6 +135,7 @@ class Issue:
     is_open: bool
     is_pull_request: bool
     is_moved: bool  # transferred: this is the issue at its new place, with other numbers
+    is_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,7 @@ class OpenIssue:
     author: str
     arrived: datetime  # when it was created, or transferred to this repository
     labels: frozenset[str]
+    is_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,27 @@ def start_triage(runner: Runner, repo: str, number: int) -> None:
     _call(runner, path, ["api", "--method", "POST", path, "--input", "-"], payload)
 
 
+def enable_workflow(runner: Runner, file: str) -> None:
+    """Enable a workflow of this repository, also when it is enabled already."""
+    path = f"repos/{PIPELINE_REPO}/actions/workflows/{file}/enable"
+    _call(runner, path, ["api", "--method", "PUT", path])
+
+
+def open_alert(runner: Runner, marker: str, title: str, body: str) -> bool:
+    """Open an issue in this repository, unless the last one with the marker is still open.
+
+    Only one that a workflow of this repository opened counts: anybody can write the marker.
+    """
+    path = f"repos/{PIPELINE_REPO}/issues"
+    listed = f"{path}?state=open&per_page=100"
+    for page in _run(runner, listed, ["api", "--method", "GET", listed, "--paginate", "--slurp"]):
+        for i in page:
+            if _login(i["user"]) == WORKFLOW_LOGIN and (i["body"] or "").startswith(marker):
+                return False
+    api(runner, "POST", path, {"title": title, "body": body})
+    return True
+
+
 def _login(user: dict[str, Any] | None) -> str:
     # GitHub shows content of deleted accounts as written by "ghost".
     return user["login"] if user else "ghost"
@@ -214,6 +239,7 @@ def _open_issue(repo: str, node: dict[str, Any]) -> OpenIssue:
         author=_actor(node["author"]),
         arrived=datetime.fromisoformat(arrived),
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
+        is_locked=node["locked"],
     )
 
 
@@ -249,6 +275,7 @@ class GitHub:
             is_open=data["state"] == "open",
             is_pull_request="pull_request" in data,
             is_moved=not same_repo or data["number"] != n,
+            is_locked=data["locked"],
         )
 
     def _graphql(

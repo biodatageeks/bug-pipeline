@@ -20,6 +20,8 @@ def skip_reason(issue: Issue) -> str | None:
         return "it is a pull request"
     if not issue.is_open:
         return "the issue is closed"
+    if issue.is_locked:
+        return "the issue is locked"
     if "pipeline:skip" in issue.labels:
         return "the issue has the label pipeline:skip"
     return None
@@ -34,16 +36,17 @@ def publish(
     read: ReadResult,
     run_url: str,
     dry_run: bool,
-) -> str:
+) -> str | None:
     """Write the verdict to the issue and return the comment text.
 
-    The text is empty when no comment was written. A dry run writes nothing and
-    puts a line with the label changes before the text.
+    The text is empty when the verdict needs no comment, and None when the issue must
+    be left alone. A dry run writes nothing and puts a line with the label changes
+    before the text.
     """
     # The issue may have changed since the triage started.
     issue = gh.issue(repo, n)
     if skip_reason(issue):
-        return ""
+        return None
     labels = labels_for(verdict)
     fix_prs = gh.open_fix_prs(repo, n) if verdict.outcome == "reproduced" else []
     if fix_prs:

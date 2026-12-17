@@ -79,11 +79,11 @@ WRITES = [("comment", "formats", 299), ("labels", "formats", 299)]
 OLD = Comment(1, "bot", f"{MARKER}\n\nan older verdict")
 
 
-@pytest.mark.parametrize("change", [dict(is_open=False), dict(labels=frozenset({"pipeline:skip"})), dict(is_pull_request=True), dict(is_moved=True, number=5298)])
+@pytest.mark.parametrize("change", [dict(is_open=False), dict(labels=frozenset({"pipeline:skip"})), dict(is_pull_request=True), dict(is_moved=True, number=5298), dict(is_locked=True)])
 def test_nothing_is_posted_when_the_issue_changed(change):
     for dry_run in (False, True):
         gh = FakeGitHub(issue=issue(**change))
-        assert publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=dry_run) == ""
+        assert publish(gh, "formats", 299, VERDICT, RUNS, READ, URL, dry_run=dry_run) is None
         give_up(gh, "formats", 299, URL)
         assert gh.writes == []
 

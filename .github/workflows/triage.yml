@@ -93,6 +93,8 @@ jobs:
       run: ${{ steps.check.outputs.run }}
       repeat: ${{ steps.check.outputs.repeat }}
       crate: ${{ steps.check.outputs.crate }}
+      # `true` if Claude gave no answer. GitHub keeps the outputs of a job that failed.
+      waiting: ${{ steps.answer.outputs.waiting }}
     steps:
       # Not at the top of the workspace, where Claude's action would write its
       # token into .git/config.
@@ -143,13 +145,18 @@ jobs:
             --setting-sources user
             --strict-mcp-config
             --json-schema '${{ steps.input.outputs.schema }}'
-      - id: check
-        name: Check the answer
-        # From the file and not from the output of the step, which GitHub would print.
+      - id: answer
+        name: Take the answer out of the log
+        # Also if Claude failed, to tell its limit or login from a bad answer. From the
+        # file and not from the output of the step, which GitHub would print.
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
         env:
           LOG: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" "$RUNNER_TEMP/answer.json"
+      - id: check
+        name: Check the answer
         run: |
-          jq -e '[.[] | select(.type == "result")][-1].structured_output' "$LOG" > "$RUNNER_TEMP/answer.json"
           uv run --no-sync --project bug-pipeline bugpipe check-read \
             --repo "$REPO" --answer "$RUNNER_TEMP/answer.json" --out "$RUNNER_TEMP/read"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -169,12 +176,15 @@ jobs:
     permissions:
       contents: read
       actions: read # the wheels of wheels.yml
+    outputs:
+      waiting: ${{ steps.versions.outputs.waiting }} # `true` if there is no wheel for master
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: bug-pipeline
           persist-credentials: false
-      - name: Find the versions and get the wheels
+      - id: versions
+        name: Find the versions and get the wheels
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 bug-pipeline/scripts/triage_versions.py "$REPO" prepared
@@ -235,6 +245,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      waiting: ${{ steps.answer.outputs.waiting }} # as in `read`
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -285,15 +297,21 @@ jobs:
             --setting-sources user
             --strict-mcp-config
             --json-schema '${{ steps.input.outputs.schema }}'
+      - id: answer
+        name: Take the answer out of the log
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" "$RUNNER_TEMP/judge.json"
       # Artifacts are public, so a refused answer must not become one. A publish
       # that only shows the comment makes all the checks.
       - name: Check the answer
         env:
-          LOG: ${{ steps.claude.outputs.execution_file }}
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir judge
-          jq -e '[.[] | select(.type == "result")][-1].structured_output' "$LOG" > judge/judge.json
+          cp "$RUNNER_TEMP/judge.json" judge/
           GITHUB_STEP_SUMMARY=/dev/null uv run --no-sync --project bug-pipeline bugpipe publish \
             --repo "$REPO" --number "$NUMBER" --read "$RUNNER_TEMP/read/read.json" \
             --judge judge/judge.json --runs "$RUNNER_TEMP/runs" \
@@ -317,6 +335,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      result: ${{ steps.publish.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -353,7 +373,8 @@ jobs:
           repositories: ${{ env.ISSUE_REPO }}
           permission-issues: write
           permission-pull-requests: read
-      - name: Write the result to the issue, or to the summary in a dry run
+      - id: publish
+        name: Write the result to the issue, or to the summary in a dry run
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           JUDGE: ${{ needs.read.outputs.run == 'true' && 'answers/judge/judge.json' || '' }}
@@ -389,7 +410,11 @@ jobs:
         name: Record how the triage ended
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.publish.result == 'success' && 'done' || 'failed' }}
+          # Without an answer of Claude or a wheel the issue waits, and no failure is counted.
+          RESULT: >-
+            ${{ needs.publish.result == 'success' && needs.publish.outputs.result ||
+            (needs.read.outputs.waiting || needs.prepare.outputs.waiting ||
+            needs.judge.outputs.waiting) == 'true' && 'waiting' || 'failed' }}
         run: |
           uv run --no-sync --project bug-pipeline bugpipe finish \
             --repo "$REPO" --number "$NUMBER" --result "$RESULT"

@@ -73,11 +73,14 @@ def pages(*items):
     return Pages(items)
 
 
-def issue_node(number, login, created, labels=(), transferred=None, kind="User"):
+def issue_node(
+    number, login, created, labels=(), transferred=None, kind="User", locked=False
+):
     """An issue in the GraphQL list of open issues."""
     return {
         "number": number,
         "createdAt": created,
+        "locked": locked,
         "author": {"__typename": kind, "login": login} if login else None,
         "labels": {"nodes": [{"name": name} for name in sorted(labels)]},
         "timelineItems": {"nodes": [{"createdAt": transferred}] if transferred else []},
@@ -100,7 +103,8 @@ class FakeServer(FakeGh):
     one per call, before the request has any effect; None lets one call through.
     `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
-    transfer. `poster` is the account that posts.
+    transfer. `poster` is the account that posts. `alerts` are the issues of
+    bug-pipeline itself, and `enabled` the workflows that were enabled.
     """
 
     LOGIN = "bug-pipeline[bot]"
@@ -116,6 +120,7 @@ class FakeServer(FakeGh):
             "repository_url": f"https://api.github.com/repos/{repo}",
             "title": "It crashes",
             "state": "open",
+            "locked": False,
             "user": {"login": "alice"},
             "body": "the report",
             "created_at": "2026-12-16T00:00:00Z",
@@ -126,6 +131,8 @@ class FakeServer(FakeGh):
         self.transferred_at = None
         self.more_issues = []  # numbers, each by another reporter, only in the list of issues
         self.started = []  # inputs of the workflow runs
+        self.enabled = []
+        self.alerts = []
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
         self.failures = defaultdict(list)
@@ -133,6 +140,12 @@ class FakeServer(FakeGh):
     def comment(self, login, body, at="2026-12-17T11:00:00Z"):
         n = len(self.comments) + 1
         self.comments.append({"id": n, "user": {"login": login}, "body": body, "created_at": at})
+
+    def alert(self, login, title, body):
+        number = len(self.alerts) + 1
+        self.alerts.append(
+            {"number": number, "user": {"login": login}, "title": title, "body": body, "state": "open"}
+        )
 
     @property
     def entries(self):
@@ -184,7 +197,8 @@ class FakeServer(FakeGh):
 
     def _node(self):
         login, created = self.issue["user"]["login"], self.issue["created_at"]
-        return issue_node(7, login, created, self.labels, self.transferred_at)
+        locked = self.issue["locked"]
+        return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked)
 
     def _comment_pages(self):
         number = next(a for a in self.calls[-1][2] if a.startswith("number="))
@@ -195,6 +209,15 @@ class FakeServer(FakeGh):
         if method == "POST" and path.endswith("/actions/workflows/triage.yml/dispatches"):
             self.started.append(payload)
             return NO_CONTENT
+        if method == "PUT" and (name := re.search(r"/actions/workflows/([^/]+)/enable$", path)):
+            self.enabled.append(name[1])
+            return NO_CONTENT
+        if method == "GET" and path.endswith("/bug-pipeline/issues?state=open&per_page=100"):
+            return pages([a for a in self.alerts if a["state"] == "open"])
+        if method == "POST" and path.endswith("/bug-pipeline/issues"):
+            assert set(payload) == {"title", "body"}
+            self.alert("github-actions[bot]", **payload)
+            return self.alerts[-1]
         if method == "GET" and "/contents/triage.json?ref=state" in path:
             if self.state is None:
                 return http_error(404, "Not Found")

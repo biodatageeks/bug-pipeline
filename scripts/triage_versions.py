@@ -10,7 +10,8 @@ Writes to <out-dir>:
                    repo, or null if there is no such version
   wheels/<target>  for a polars-bio issue, the newest wheels of wheels.yml
 
-Fails if there is no wheel for `master`, because there is no verdict without it.
+Fails if there is no wheel for `master`, because there is no verdict without it, and
+writes `waiting=true` to $GITHUB_OUTPUT: the issue is not at fault.
 Without one for `upstream`, that target is not tested.
 
 `master` always names all three repos, because the judge reads their source.
@@ -72,6 +73,8 @@ def polars_bio(out: Path) -> dict:
         if not list(folder.glob("*.whl")):
             problem = f"There is no wheel for polars-bio {target}. Look at the runs of wheels.yml."
             if target == "master":
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                    f.write("waiting=true\n")
                 raise SystemExit(problem)
             print(problem)
             continue

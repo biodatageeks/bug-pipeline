@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
+from bugpipe import alert
 from bugpipe.comment import MARKER
 from bugpipe.config import load_config
 from bugpipe.github import (
@@ -26,12 +27,23 @@ from bugpipe.github import (
     Issue,
     Runner,
     WrongLogin,
+    enable_workflow,
+    open_alert,
     run_gh,
     start_triage,
 )
 from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
 from bugpipe.publish import give_up, publish, skip_reason
-from bugpipe.scan import check, check_running, due, entries_of, undecided
+from bugpipe.scan import (
+    ASKING_LABELS,
+    Stuck,
+    check,
+    check_running,
+    due,
+    entries_of,
+    stuck,
+    undecided,
+)
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -126,7 +138,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true")
 
     p = add("finish", _finish)
-    p.add_argument("--result", choices=("done", "failed"), required=True)
+    # skipped: the issue was closed, locked or skipped before there was a result.
+    # waiting: Claude gave no answer, or there is no wheel.
+    results = ("done", "fixed", "skipped", "waiting", "failed")
+    p.add_argument("--result", choices=results, required=True)
 
     p = add("give-up", _give_up)
     p.add_argument("--run-url", required=True)
@@ -196,6 +211,23 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
         print("No issue needs a triage.")
     elif len(found) > STARTS_PER_SCAN:
         print(f"{len(found) - STARTS_PER_SCAN} more issues are left for the next scan.")
+    _report_stuck(stuck(issues, entries, env.now), env)
+    _keep_schedules_alive(env)
+
+
+def _report_stuck(found: list[Stuck], env: Env) -> None:
+    if found and open_alert(env.runner, alert.MARKER, alert.TITLE, alert.text(found)):
+        print(f"Opened an issue in this repository: {len(found)} triages are stuck.")
+
+
+def _keep_schedules_alive(env: Env) -> None:
+    """GitHub disables the timers of a repository after 60 days without activity.
+
+    One scan a day falls into these ten minutes, or none if GitHub is late.
+    """
+    if env.now.hour == 3 and 30 <= env.now.minute < 40:
+        for file in ("scan.yml", "wheels.yml"):
+            enable_workflow(env.runner, file)
 
 
 def _triage_since() -> datetime:
@@ -257,7 +289,7 @@ def _decide(args: argparse.Namespace, env: Env) -> tuple[bool, str]:
         return True, "this is a dry run"
 
     issue = hub.open_issue(args.repo, args.number)
-    reply = hub.last_reply(issue) if by_rule and "needs-info" in issue.labels else None
+    reply = hub.last_reply(issue) if by_rule and issue.labels & ASKING_LABELS else None
     start, why = False, ""
 
     def change(entries: list[Entry]) -> list[Entry]:
@@ -286,24 +318,29 @@ def _decide(args: argparse.Namespace, env: Env) -> tuple[bool, str]:
 
 def _finish(args: argparse.Namespace, env: Env) -> None:
     """record how a triage that was started has ended"""
+    status = "blocked" if args.result == "waiting" else args.result
+    if status == "failed":
+        hub = GitHub(load_config(CONFIG_FILE), runner=env.runner)
+        if skip_reason(hub.issue(args.repo, args.number)):
+            status = "skipped"  # nobody could be told, so it starts again when it is open
     giving_up = False
 
     def change(entries: list[Entry]) -> list[Entry]:
         nonlocal giving_up
-        runs = sorted(entries_of(entries, args.repo, args.number), key=lambda e: e.at)
-        started = [e for e in runs if e.status == "started"]
-        if not started:
+        own = sorted(entries_of(entries, args.repo, args.number), key=lambda e: e.at)
+        waiting = [e for e in own if e.status == "waiting"]
+        runs = [e for e in own if e.status != "waiting"]
+        # A person can start the failed jobs of a run again, so the run may have ended before.
+        if not runs or runs[-1].status in ("done", "fixed"):
             raise CommandError("the issue has no started entry")
-        newest = started[-1]
-        if args.result == "done":
-            return [replace(e, status="done") if e is newest else e for e in entries]
-        giving_up = failures_in_a_row(runs) >= FAILURES_TO_GIVE_UP
-        waiting = [e for e in runs if e.status == "waiting"]
-        if giving_up:
-            return [e for e in entries if e not in waiting]
-        if waiting:
-            return entries
-        return [*entries, Entry(args.repo, args.number, newest.reporter, env.now, "waiting")]
+        ended = replace(runs[-1], status=status)
+        failures = failures_in_a_row([*runs[:-1], ended])
+        giving_up = status == "failed" and failures >= FAILURES_TO_GIVE_UP
+        again = status in ("failed", "blocked") and not giving_up
+        entries = [ended if e is runs[-1] else e for e in entries if again or e not in waiting]
+        if again and not waiting:
+            entries.append(Entry(args.repo, args.number, ended.reporter, env.now, "waiting"))
+        return entries
 
     _update(env, change)
     _output(give_up=_true_or_false(giving_up))
@@ -438,6 +475,8 @@ def _publish(args: argparse.Namespace, env: Env) -> None:
         text = text or "Nothing would be written to this issue.\n"
         _append("GITHUB_STEP_SUMMARY", f"{found}\n\n{text}")
     else:
+        # What `finish` records. A skipped issue is triaged again when it is open again.
+        _output(result="skipped" if text is None else "done")
         print("Comment written." if text else "No comment written.")
 
 

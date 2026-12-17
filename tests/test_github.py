@@ -13,6 +13,8 @@ from bugpipe.github import (
     Issue,
     OpenIssue,
     WrongLogin,
+    enable_workflow,
+    open_alert,
     run_gh,
     start_triage,
 )
@@ -38,6 +40,7 @@ def issue_json(**change):
         "repository_url": f"https://api.github.com/{FORMATS}",
         "title": "Crash",
         "state": "open",
+        "locked": False,
         "user": {"login": "alice", "type": "User"},
         "body": "it crashes",
         "labels": [{"id": 1, "name": "bug"}, {"id": 2, "name": "needs-info"}],
@@ -65,6 +68,15 @@ def test_issue():
         is_moved=False,
     )
     assert gh.writes == []
+
+
+def test_a_locked_issue():
+    hub, _ = github({("GET", ISSUE): issue_json(locked=True)})
+    assert hub.issue("formats", 299).is_locked
+    node = issue_node(299, "alice", "2026-12-01T10:00:00Z", locked=True)
+    hub, gh = github({("POST", "graphql"): {"data": {"repository": {"issue": node}}}})
+    assert hub.open_issue("formats", 299).is_locked
+    assert "\n  locked\n" in " ".join(gh.calls[0][2])
 
 
 @pytest.mark.parametrize(
@@ -336,6 +348,44 @@ def test_start_triage_that_is_refused():
     gh = FakeGh({("POST", DISPATCH): http_error(403, "Resource not accessible by integration")})
     with pytest.raises(GhError, match="HTTP 403"):
         start_triage(gh, "formats", 299)
+
+
+def test_enable_workflow():
+    path = "repos/biodatageeks/bug-pipeline/actions/workflows/scan.yml/enable"
+    gh = FakeGh({("PUT", path): NO_CONTENT})
+    enable_workflow(gh, "scan.yml")
+    assert gh.writes == [("PUT", path, None)]
+
+
+ALERTS = "repos/biodatageeks/bug-pipeline/issues"
+ALERT = "<!-- x -->\n\nlook here"
+
+
+def alerts(*issues):
+    return FakeGh(
+        {("GET", f"{ALERTS}?state=open&per_page=100"): pages([], list(issues)), ("POST", ALERTS): {}}
+    )
+
+
+def test_open_alert():
+    gh = alerts()
+    assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is True
+    assert gh.writes == [("POST", ALERTS, {"title": "Stuck", "body": ALERT})]
+
+
+def test_open_alert_not_twice():
+    gh = alerts({"user": {"login": "github-actions[bot]"}, "title": "renamed", "body": ALERT})
+    assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is False
+    assert gh.writes == []
+
+
+def test_an_issue_of_a_stranger_does_not_hide_the_alert():
+    gh = alerts(
+        {"user": {"login": "mallory"}, "title": "Stuck", "body": ALERT},
+        {"user": None, "title": "Stuck", "body": None},
+        {"user": {"login": "github-actions[bot]"}, "title": "Stuck", "body": None},
+    )
+    assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is True
 
 
 def test_an_empty_answer_to_a_read_is_still_an_error():

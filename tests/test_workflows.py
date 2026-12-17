@@ -169,8 +169,32 @@ def test_what_each_job_waits_for():
         "give-up": ("finish", f"always() && {LIVE} && needs.finish.outputs.give_up == 'true'"),
     }
     (finish,) = [s for s in triage()["finish"]["steps"] if s.get("id") == "finish"]
-    result = "${{ needs.publish.result == 'success' && 'done' || 'failed' }}"
-    assert finish["env"]["RESULT"] == result
+    assert " ".join(finish["env"]["RESULT"].split()) == (
+        "${{ needs.publish.result == 'success' && needs.publish.outputs.result || "
+        "(needs.read.outputs.waiting || needs.prepare.outputs.waiting || "
+        "needs.judge.outputs.waiting) == 'true' && 'waiting' || 'failed' }}"
+    )
+    outputs = {name: triage()[name]["outputs"] for name in ("read", "prepare", "judge", "publish")}
+    assert outputs["publish"] == {"result": "${{ steps.publish.outputs.result }}"}
+    assert outputs["prepare"] == {"waiting": "${{ steps.versions.outputs.waiting }}"}
+    for name in ("read", "judge"):
+        assert outputs[name]["waiting"] == "${{ steps.answer.outputs.waiting }}"
+
+
+@pytest.mark.parametrize("job_name", ["read", "judge"])
+def test_the_answer_is_looked_for_also_if_claude_failed(job_name):
+    steps = triage()[job_name]["steps"]
+    claude = next(i for i, s in enumerate(steps) if s.get("id") == "claude")
+    step = steps[claude + 1]
+    assert step["id"] == "answer"
+    # Not if an earlier step failed: that says nothing about Claude.
+    assert step["if"] == "${{ !cancelled() && steps.claude.outcome != 'skipped' }}"
+    assert step["env"] == {
+        "LOG": "${{ steps.claude.outputs.execution_file }}",
+        "OUTCOME": "${{ steps.claude.outcome }}",
+    }
+    assert step["run"].startswith('bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" ')
+    assert all("if" not in s for s in steps[claude + 2 :])
 
 
 INSTALL = "uv sync --locked --no-dev --project bug-pipeline"
@@ -311,7 +335,8 @@ def test_scan():
     assert WORKFLOWS["scan.yml"]["concurrency"] == {"group": "scan", "cancel-in-progress": False}
     (job,) = WORKFLOWS["scan.yml"]["jobs"].values()
     assert job["if"] == "vars.PIPELINE_ENABLED == 'true'"
-    assert job["permissions"] == {"contents": "read", "actions": "write"}
+    # A job's token is for this repository only.
+    assert job["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
     step = job["steps"][-1]
     assert step["run"].endswith("bugpipe scan")
     assert step["env"] == {
@@ -463,6 +488,79 @@ def test_claude_input_without_an_issue(tmp_path):
     done, out = claude_input(tmp_path, "judge")
     assert done.returncode == 0 and done.stdout == ""
     assert out["prompt"] == prompt("judge.md").rstrip("\n")
+
+
+def claude_answer(tmp_path, outcome, *log):
+    """Run claude_answer.sh on a log with these messages, or on none."""
+    if log:
+        (tmp_path / "log.json").write_text(json.dumps(log))
+    (tmp_path / "github_output").touch()
+    done = bash(
+        *("claude_answer.sh", outcome, tmp_path / "log.json" if log else "", "answer.json"),
+        cwd=tmp_path,
+        GITHUB_OUTPUT=str(tmp_path / "github_output"),
+    )
+    # The log holds the issue and the answer.
+    assert "secret" not in done.stdout + done.stderr
+    answer = tmp_path / "answer.json"
+    return (
+        done.returncode == 0,
+        outputs(tmp_path / "github_output"),
+        json.loads(answer.read_text()) if answer.exists() else None,
+    )
+
+
+INIT = {"type": "system", "subtype": "init"}
+ANSWER = {"kind": "not_a_bug", "reason": "secret"}
+
+
+def result(subtype="success", is_error=False, **more):
+    return {"type": "result", "subtype": subtype, "is_error": is_error, "result": "secret", **more}
+
+
+def test_claude_s_answer(tmp_path):
+    log = [INIT, result(structured_output={}), result(structured_output=ANSWER)]
+    assert claude_answer(tmp_path, "success", *log) == (True, {}, ANSWER)
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        [],  # the action did not even start Claude
+        [INIT],
+        [INIT, result(is_error=True)],  # the limit is reached, or the login has expired
+        [INIT, result("error_during_execution", is_error=True)],
+    ],
+)
+def test_claude_gave_no_answer(log, tmp_path):
+    assert claude_answer(tmp_path, "failure", *log) == (False, {"waiting": "true"}, None)
+
+
+@pytest.mark.parametrize(
+    "outcome, message",
+    [
+        # Claude worked, so it is a failure like a refused answer.
+        ("failure", result("error_max_turns", is_error=True)),
+        ("failure", result("error_max_structured_output_retries", is_error=True)),
+        ("failure", result(structured_output=ANSWER)),  # with more turns than allowed
+        ("success", result()),
+        ("failure", result()),
+    ],
+)
+def test_claude_worked_but_there_is_no_good_answer(outcome, message, tmp_path):
+    assert claude_answer(tmp_path, outcome, INIT, message) == (False, {}, None)
+
+
+@pytest.mark.parametrize("text", ["", "{", "[[]]", "{}", "[1]"])
+def test_a_damaged_log_is_no_answer(text, tmp_path):
+    (tmp_path / "log.json").write_text(text)
+    (tmp_path / "out").touch()
+    done = bash(
+        *("claude_answer.sh", "failure", "log.json", "answer.json"),
+        cwd=tmp_path,
+        GITHUB_OUTPUT=str(tmp_path / "out"),
+    )
+    assert done.returncode != 0 and outputs(tmp_path / "out") == {"waiting": "true"}
 
 
 @pytest.mark.parametrize("name", ["read", "judge"])
@@ -712,6 +810,7 @@ esac""",
 
 
 def run_triage_versions(bench, repo, wheel_run="77"):
+    (bench / "github_output").touch()
     return subprocess.run(
         [sys.executable, bench / "bug-pipeline/scripts/triage_versions.py", repo, bench / "out"],
         cwd=bench,
@@ -722,6 +821,7 @@ def run_triage_versions(bench, repo, wheel_run="77"):
             "HOME": str(bench),
             "GITHUB_REPOSITORY": "biodatageeks/bug-pipeline",
             "WHEEL_RUN": wheel_run,
+            "GITHUB_OUTPUT": str(bench / "github_output"),
         },
     )
 
@@ -729,6 +829,7 @@ def run_triage_versions(bench, repo, wheel_run="77"):
 def triage_versions(bench, repo):
     done = run_triage_versions(bench, repo)
     assert done.returncode == 0, done.stderr
+    assert (bench / "github_output").read_text() == ""
     return json.loads((bench / "out/versions.json").read_text())
 
 
@@ -755,6 +856,15 @@ def test_a_polars_bio_triage_stops_without_a_master_wheel(problem, bench, lookup
     assert done.returncode == 1
     assert done.stderr == "There is no wheel for polars-bio master. Look at the runs of wheels.yml.\n"
     assert not (bench / "out/versions.json").exists()
+    # So that the issue is tried again later and not given up.
+    assert outputs(bench / "github_output") == {"waiting": "true"}
+
+
+def test_a_request_that_fails_does_not_mean_that_there_is_no_wheel(bench, lookups):
+    gh = bench / "bin/gh"
+    gh.write_text(gh.read_text().replace("echo wheel-master", "exit 1"))
+    assert run_triage_versions(bench, "polars-bio").returncode != 0
+    assert outputs(bench / "github_output") == {}
 
 
 def test_versions_for_functions(bench, lookups):

@@ -8,17 +8,16 @@ import base64
 import json
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, get_args
 
 from bugpipe.github import PIPELINE_REPO, GhError, Runner, api, run_gh
-from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry
+from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, Status
 
 BRANCH = "state"
 FILE = "triage.json"
 KEEP = timedelta(days=30)
 
 _FIELDS = {"repo": str, "number": int, "reporter": str, "at": str, "status": str}
-_STATUSES = ("started", "waiting", "done")
 
 
 class StateError(Exception):
@@ -116,19 +115,17 @@ def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
     """The entries without those before `oldest` that nobody needs any more.
 
     The newest runs of each issue stay: they show that it was triaged, or that
-    it was given up after some failures in a row.
+    it was given up after some failures in a row. Blocked runs do not count there.
     """
-    times = defaultdict(list)
-    for e in entries:
+    runs = defaultdict(list)
+    for e in sorted(entries, key=lambda e: e.at):
         if e.status != "waiting":
-            times[e.repo, e.number].append(e.at)
-    return [
-        e
-        for e in entries
-        if e.status == "waiting"
-        or e.at >= oldest
-        or e.at in sorted(times[e.repo, e.number])[-FAILURES_TO_GIVE_UP:]
-    ]
+            runs[e.repo, e.number].append(e)
+    needed = set()
+    for own in runs.values():
+        needed.add(own[-1])
+        needed.update([e for e in own if e.status != "blocked"][-FAILURES_TO_GIVE_UP:])
+    return [e for e in entries if e.status == "waiting" or e.at >= oldest or e in needed]
 
 
 def _format(entries: list[Entry]) -> str:
@@ -163,6 +160,6 @@ def _entry(item: Any) -> Entry:
     for field, kind in _FIELDS.items():
         if type(item[field]) is not kind:
             raise ValueError(f"{field} has the wrong type")
-    if item["status"] not in _STATUSES:
+    if item["status"] not in get_args(Status):
         raise ValueError("unknown status")
     return Entry(**item | {"at": datetime.fromisoformat(item["at"])})

@@ -1,4 +1,6 @@
 import json
+import re
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -120,9 +122,10 @@ def test_admit_gives_the_reason_on_stdout(capsys):
         lambda: FakeServer(pull_request={}),
         lambda: FakeServer(labels=["pipeline:skip"]),
         lambda: FakeServer(moved_to=MOVED),
+        lambda: FakeServer(locked=True),
     ],
 )
-@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+@pytest.mark.parametrize("flags", [[], ["--dry-run"], ["--manual"]])
 def test_admit_leaves_some_issues_alone(server, flags, outputs):
     server = server()
     assert run(server, "admit", *ISSUE, *flags) == 0
@@ -228,7 +231,7 @@ def test_a_missing_state_stops_admit(outputs, capsys):
     assert "init-state" in capsys.readouterr().err
 
 
-FAILED_THREE_TIMES = [entry(days=n) for n in (1, 2, 3)]
+FAILED_THREE_TIMES = [entry("failed", days=n) for n in (1, 2, 3)]
 
 
 @pytest.mark.parametrize(
@@ -237,6 +240,8 @@ FAILED_THREE_TIMES = [entry(days=n) for n in (1, 2, 3)]
         (lambda: FakeServer(entries=[entry("done", hours=1)]), "triaged already"),
         (lambda: FakeServer(entries=[entry(hours=1)]), "6 hours"),
         (lambda: FakeServer(entries=[entry(hours=1), entry("waiting")]), "6 hours"),
+        (lambda: FakeServer(entries=[entry("failed", hours=1), entry("waiting")]), "6 hours"),
+        (lambda: FakeServer(entries=[entry("blocked", hours=1), entry("waiting")]), "6 hours"),
         (lambda: FakeServer(entries=FAILED_THREE_TIMES), "3 triages"),
         (lambda: FakeServer(created_at="2026-12-01T00:00:00Z"), "TRIAGE_SINCE"),
     ],
@@ -256,6 +261,10 @@ def test_admit_lets_the_same_issues_through_as_scan(outputs):
     assert outputs() == {"start": "false"}
     server.comment("alice", "here is the file")
     run(server, "admit", *ISSUE)
+    assert outputs() == {"start": "true"}
+    fixed = FakeServer(labels=["needs-human"], entries=[entry("fixed", days=1)])
+    fixed.comment("alice", "I still see it")
+    run(fixed, "admit", *ISSUE)
     assert outputs() == {"start": "true"}
     moved_here = FakeServer(created_at="2026-12-01T00:00:00Z")
     moved_here.transferred_at = "2026-12-16T00:00:00Z"
@@ -294,6 +303,8 @@ def test_admit_needs_the_start_time_unless_it_decides_nothing(monkeypatch, outpu
     [
         lambda: FakeServer(entries=[entry("done", hours=1)]),
         lambda: FakeServer(entries=FAILED_THREE_TIMES),
+        lambda: FakeServer(entries=[entry("failed", minutes=5)]),
+        lambda: FakeServer(entries=[entry("blocked", minutes=5)]),
         lambda: FakeServer(created_at="2026-12-01T00:00:00Z"),
     ],
 )
@@ -528,9 +539,10 @@ def files(tmp_path):
 PRESENT = dict(release=(b"present\n", b"boom"), master=(b"present\n", b"bad \xff byte"))
 
 
-def test_publish(files, capsys):
+def test_publish(files, capsys, outputs):
     server = FakeServer(labels=["bug", "needs-info"])
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
+    assert outputs() == {"result": "done"}
     assert server.labels == {"bug", "confirmed", "size:S", "repo:formats"}
     [comment] = server.comments
     assert comment["body"].startswith(MARKER) and "bad � byte" in comment["body"]
@@ -565,6 +577,12 @@ def test_publish_without_a_run(files):
     assert server.labels == {"needs-info"}
     body = server.comments[0]["body"]
     assert "the input file" in body and "Version tested" not in body
+
+
+def test_not_a_bug_is_done_without_a_comment(files, outputs):
+    server = FakeServer()
+    assert run(server, "publish", *ISSUE, *files(answer(kind="not_a_bug"), judge=None)) == 0
+    assert server.comments == [] and outputs() == {"result": "done"}
 
 
 def test_publish_the_reason_for_a_maintainer(files):
@@ -632,11 +650,15 @@ def test_a_dry_run_always_shows_the_verdict(change, files, tmp_path):
     assert summary.startswith("Outcome: not_a_bug. Size: none. Repos: none.\n\n")
 
 
-@pytest.mark.parametrize("change", [dict(state="closed"), dict(moved_to=MOVED)])
-def test_publish_leaves_a_closed_or_transferred_issue_alone(change, files, capsys):
+@pytest.mark.parametrize(
+    "change",
+    [dict(state="closed"), dict(moved_to=MOVED), dict(locked=True), dict(labels=["pipeline:skip"])],
+)
+def test_publish_leaves_a_closed_or_transferred_issue_alone(change, files, capsys, outputs):
     server = FakeServer(**change)
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
     assert server.writes == []
+    assert outputs() == {"result": "skipped"}
     assert "no comment" in capsys.readouterr().out.lower()
 
 
@@ -655,29 +677,68 @@ def test_finish_done_marks_the_newest(outputs):
     assert server.entries == [entry("done", hours=1), *before[1:]]
 
 
-def test_finish_failed_waits_for_another_try(outputs):
-    before = [entry(hours=1), entry(number=8)]
-    server = FakeServer(entries=before)
-    for _ in range(2):  # running it again changes nothing
-        assert finish(server, "failed") == 0
+@pytest.mark.parametrize("result, status", [("failed", "failed"), ("waiting", "blocked")])
+def test_finish_waits_for_another_try(result, status, outputs):
+    other = entry(number=8)
+    server = FakeServer(entries=[entry(hours=1), other])
+    for later in (0, 1):  # running it again changes nothing
+        now = NOW + timedelta(minutes=later)
+        assert run(server, "finish", *ISSUE, "--result", result, now=now) == 0
         assert outputs() == {"give_up": "false"}
-        assert server.entries == [*before, entry("waiting")]
+        assert server.entries == [entry(status, hours=1), other, entry("waiting")]
 
 
 def test_the_third_failure_in_a_row_gives_up(outputs):
     server = FakeServer(entries=[entry(hours=h) for h in (3, 2, 1)])
-    assert finish(server, "failed") == 0
-    assert outputs() == {"give_up": "true"}
-    assert server.statuses == ["started"] * 3
+    for _ in range(2):
+        assert finish(server, "failed") == 0
+        assert outputs() == {"give_up": "true"}
+        assert server.statuses == ["started", "started", "failed"]
 
 
 def test_giving_up_removes_the_waiting_entries(outputs):
-    failed = [entry(hours=h) for h in (3, 2, 1)]
+    failed = [entry("failed", hours=h) for h in (3, 2)]
     other = entry("waiting", number=8)
-    server = FakeServer(entries=[*failed, entry("waiting"), other, entry("waiting", hours=1)])
+    server = FakeServer(
+        entries=[*failed, entry(hours=1), entry("waiting"), other, entry("waiting", hours=1)]
+    )
     assert finish(server, "failed") == 0
     assert outputs() == {"give_up": "true"}
-    assert server.entries == [*failed, other]
+    assert server.entries == [*failed, entry("failed", hours=1), other]
+
+
+def test_without_an_answer_of_claude_an_issue_is_never_given_up(outputs):
+    server = FakeServer(entries=[entry("failed", hours=h) for h in (9, 8, 7)] + [entry(hours=1)])
+    assert finish(server, "waiting") == 0
+    assert outputs() == {"give_up": "false"}
+    assert server.statuses == ["failed"] * 3 + ["blocked", "waiting"]
+
+
+@pytest.mark.parametrize("result", ["done", "fixed", "skipped"])
+def test_a_triage_that_ended_well_waits_for_nothing(result, outputs):
+    other = entry("waiting", number=8)
+    server = FakeServer(entries=[entry(hours=1), entry("waiting", hours=2), other])
+    assert finish(server, result) == 0
+    assert outputs() == {"give_up": "false"}
+    assert server.entries == [entry(result, hours=1), other]
+
+
+@pytest.mark.parametrize("before", ["failed", "blocked"])
+def test_the_failed_jobs_of_a_run_are_started_again(before):
+    """GitHub then runs `finish` a second time, without `admit`."""
+    server = FakeServer(entries=[entry(before, hours=1), entry("waiting")])
+    assert finish(server, "done") == 0
+    assert server.entries == [entry("done", hours=1)]
+
+
+@pytest.mark.parametrize("change", [dict(state="closed"), dict(locked=True), dict(moved_to=MOVED)])
+def test_a_failure_of_an_issue_that_was_closed_is_not_the_third(change, outputs):
+    # `give-up` would write nothing, and nobody would hear of it after it is open again.
+    failed = [entry("failed", days=n) for n in (2, 1)]
+    server = FakeServer(entries=[*failed, entry(hours=1)], **change)
+    assert finish(server, "failed") == 0
+    assert outputs() == {"give_up": "false"}
+    assert server.entries == [*failed, entry("skipped", hours=1)]
 
 
 def test_a_success_in_between_starts_the_count_again(outputs):
@@ -696,10 +757,10 @@ def test_admit_and_finish_until_giving_up(outputs):
         run(server, "finish", *ISSUE, "--result", "failed", now=now)
         seen.append(outputs())
     assert seen == [{"start": "true", "give_up": g} for g in ("false", "false", "true")]
-    assert server.statuses == ["started"] * 3
+    assert server.statuses == ["failed"] * 3
 
 
-@pytest.mark.parametrize("result", ["done", "failed"])
+@pytest.mark.parametrize("result", ["done", "failed", "waiting"])
 def test_finish_without_a_started_entry(result, outputs, capsys):
     server = FakeServer(entries=[entry(number=8), entry("done")])
     assert finish(server, result) == 1
@@ -724,7 +785,7 @@ def test_give_up():
     assert server.comments[0]["body"].startswith(MARKER)
 
 
-@pytest.mark.parametrize("change", [dict(labels=["pipeline:skip"]), dict(moved_to=MOVED)])
+@pytest.mark.parametrize("change", [dict(labels=["pipeline:skip"]), dict(moved_to=MOVED), dict(locked=True)])
 def test_give_up_leaves_a_skipped_or_transferred_issue_alone(change):
     server = FakeServer(**change)
     assert run(server, "give-up", *ISSUE, *POST) == 0
@@ -736,9 +797,9 @@ def test_give_up_leaves_a_skipped_or_transferred_issue_alone(change):
 OLD = "2026-12-01T00:00:00Z"
 
 
-def scan(server, monkeypatch, since="2026-12-10T00:00:00Z"):
+def scan(server, monkeypatch, since="2026-12-10T00:00:00Z", now=NOW):
     monkeypatch.setenv("TRIAGE_SINCE", since)
-    return main(["scan"], runner=server, now=NOW, sleep=no_wait)
+    return main(["scan"], runner=server, now=now, sleep=no_wait)
 
 
 def test_scan_starts_a_triage(monkeypatch, capsys, outputs):
@@ -775,7 +836,7 @@ def test_scan_takes_an_old_issue_that_was_transferred_lately(monkeypatch):
     assert len(server.started) == 1
 
 
-@pytest.mark.parametrize("change", [{"state": "closed"}, {"moved_to": MOVED}])
+@pytest.mark.parametrize("change", [{"state": "closed"}, {"moved_to": MOVED}, {"locked": True}])
 def test_scan_leaves_a_waiting_issue_that_is_gone(change, monkeypatch):
     server = FakeServer(entries=[entry("waiting", days=1)], **change)
     assert scan(server, monkeypatch) == 0
@@ -898,3 +959,224 @@ def test_scan_and_admit_agree(monkeypatch, outputs):
         if left:
             assert run(server, "admit", *ISSUE) == 0
             assert outputs() == {"start": "true"}
+
+
+# --- whole sequences: scan, admit, finish, time passing, scan ---
+
+
+class Days:
+    """A pipeline on one issue, with a clock."""
+
+    def __init__(self, server, outputs):
+        self.server, self.outputs, self.now = server, outputs, NOW
+        self.given_up = False
+
+    def passes(self, **time):
+        self.now += timedelta(**time)
+
+    def command(self, name, *args):
+        assert run(self.server, name, *args, now=self.now) == 0
+        return self.outputs()
+
+    def scan(self):
+        """Whether scan started the triage."""
+        before = len(self.server.started)
+        self.command("scan")
+        return len(self.server.started) > before
+
+    def admit(self, *flags):
+        return self.command("admit", *ISSUE, *flags) == {"start": "true"}
+
+    def finish(self, result):
+        """The triage takes an hour."""
+        self.passes(hours=1)
+        self.given_up = self.command("finish", *ISSUE, "--result", result) == {"give_up": "true"}
+
+    def triage(self, result):
+        assert self.scan() and self.admit()
+        self.finish(result)
+
+
+@pytest.fixture
+def days(outputs):
+    def start(**server):
+        return Days(FakeServer(**server), outputs)
+
+    return start
+
+
+def test_days_without_claude_do_not_give_an_issue_up(days):
+    d = days()
+    tries = 0
+    for _ in range(4 * 24 * 2):  # four days, a scan every half hour
+        if d.scan():
+            assert d.admit()
+            d.finish("waiting")
+            assert not d.given_up
+            tries += 1
+        d.passes(minutes=30)
+    # Every 6 hours, but never more than the limit of the day allows.
+    per_day = Counter(e["at"][:10] for e in d.server.entries if e["status"] != "waiting")
+    assert tries == sum(per_day.values()) > 10 and max(per_day.values()) == 3
+    # Claude is back: the first answer ends it.
+    while not d.scan():
+        d.passes(minutes=30)
+    assert d.admit()
+    d.finish("done")
+    d.passes(days=2)
+    assert not d.scan()
+    assert d.server.statuses.count("waiting") == 0
+
+
+def test_a_blocked_triage_waits_six_hours(days):
+    d = days()
+    d.triage("waiting")
+    d.passes(hours=4, minutes=59)
+    assert not d.scan() and not d.admit()
+    d.passes(minutes=1)
+    assert d.scan() and d.admit()
+
+
+def test_failures_count_also_with_blocked_triages_in_between(days):
+    d = days()
+    for result in ("failed", "waiting", "failed", "waiting", "failed"):
+        assert not d.given_up
+        d.triage(result)
+        d.passes(hours=11)
+    assert d.given_up
+    d.passes(days=60)
+    assert not d.scan()
+
+
+def test_a_person_restarts_a_failed_triage_at_once(days):
+    d = days()
+    d.triage("failed")
+    d.passes(minutes=5)
+    assert not d.scan() and not d.admit()
+    assert d.admit("--manual")
+    d.passes(minutes=5)
+    assert not d.admit("--manual")  # this one is running
+    d.finish("done")
+    assert d.server.statuses == ["failed", "done"]
+    d.passes(days=2)
+    assert not d.scan()
+
+
+def test_a_person_restarts_an_issue_that_was_given_up(days):
+    d = days()
+    for _ in range(3):
+        d.triage("failed")
+        d.passes(hours=11)
+    assert d.given_up and not d.scan()
+    assert d.admit("--manual")
+    d.finish("waiting")  # Claude's limit: the wish of the person is not lost
+    assert not d.given_up
+    d.passes(hours=5)
+    d.triage("done")
+
+
+def test_over_the_limit_an_issue_that_was_given_up_really_waits(days, capsys):
+    others = [entry("done", number=n, hours=1) for n in (1, 2, 3)]
+    d = days(entries=[*FAILED_THREE_TIMES, *others])
+    assert not d.scan()
+    capsys.readouterr()
+    assert not d.admit("--manual")
+    assert "so it waits" in capsys.readouterr().out
+    assert not d.scan()
+    d.passes(days=1)
+    d.triage("failed")
+    assert d.given_up  # it had one more try
+    d.passes(days=1)
+    assert not d.scan()
+
+
+def test_an_issue_closed_during_its_triage_is_due_when_it_is_open_again(days):
+    d = days()
+    assert d.scan() and d.admit()
+    d.server.issue["state"] = "closed"
+    d.finish("skipped")
+    d.passes(days=3)
+    assert not d.scan()
+    d.server.issue["state"] = "open"
+    d.triage("done")
+    assert not d.scan()
+
+
+def test_a_label_to_skip_during_the_triage_and_its_end(days):
+    d = days()
+    assert d.scan() and d.admit()
+    d.server.labels = {"pipeline:skip"}
+    d.finish("skipped")
+    assert not d.scan()
+    d.server.labels = set()
+    d.triage("done")
+
+
+def test_a_reply_after_fixed_in_the_release_starts_a_new_triage(days):
+    d = days()
+    d.triage("fixed")
+    d.server.labels = {"needs-human"}
+    d.passes(hours=1)
+    assert not d.scan()
+    d.server.comment("bob", "me too", at=d.now.isoformat())
+    assert not d.scan()
+    d.server.comment("alice", "I still see it", at=d.now.isoformat())
+    d.triage("done")
+    assert not d.scan()
+
+
+# --- scan looks after itself ---
+
+
+def test_stuck_work_opens_one_issue_here(days, capsys):
+    d = days(title=HOSTILE, body=HOSTILE, user={"login": "mallory-1"})
+    while d.now < NOW + timedelta(hours=24):
+        if d.scan():
+            assert d.admit()
+            d.finish("waiting")
+        d.passes(minutes=30)
+        assert d.server.alerts == []
+    d.passes(minutes=30)
+    capsys.readouterr()
+    for _ in range(3):
+        d.scan()
+    assert "Opened an issue" in capsys.readouterr().out
+    [alert] = d.server.alerts
+    text = alert["title"] + alert["body"]
+    assert "polars-bio 7, since 2026-12-17 12:00 UTC" in text
+    # Nothing a stranger wrote, and no reference, which GitHub would show in the other repo.
+    assert "mallory" not in text and "error" not in text and "touch" not in text
+    assert not re.search(r"#\d|github\.com|@", text)
+    assert d.server.comments == [] and d.server.labels == set()
+    alert["state"] = "closed"
+    d.scan()
+    assert len(d.server.alerts) == 2
+
+
+def test_stuck_work_is_not_reported_when_triage_works(days):
+    d = days()
+    d.triage("waiting")
+    d.passes(hours=30)
+    assert d.scan() and len(d.server.alerts) == 1
+    d.server.alerts.clear()
+    assert d.admit()
+    d.passes(hours=1)
+    d.scan()
+    d.finish("done")
+    d.scan()
+    assert d.server.alerts == []
+
+
+def test_scan_starts_triages_also_if_the_alert_fails(monkeypatch):
+    server = FakeServer(entries=[entry("blocked", days=2)])
+    server.failures["POST", "/bug-pipeline/issues"] = [http_error(403, "Forbidden")]
+    assert scan(server, monkeypatch) == 1  # a red run, so that somebody looks
+    assert len(server.started) == 1
+
+
+def test_scan_keeps_the_schedules_alive_once_a_day(monkeypatch):
+    server = FakeServer(entries=[entry("done")])
+    for minute in range(3, 24 * 60, 10):
+        assert scan(server, monkeypatch, now=datetime(2026, 12, 18, tzinfo=UTC) + timedelta(minutes=minute)) == 0
+    assert server.enabled == ["scan.yml", "wheels.yml"]
+    assert server.entries == [entry("done")]

@@ -1,10 +1,11 @@
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from bugpipe.config import load_config
-from bugpipe.limits import Entry, failures_in_a_row, may_start
+from bugpipe.limits import Entry, Status, failures_in_a_row, may_start
 
 CONFIG = load_config(Path("config/pipeline.toml"))
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
@@ -83,3 +84,24 @@ def test_failures_in_a_row():
     assert count("started", "started") == 2
     assert count("started", "done", "started", "waiting") == 1
     assert count("started", "done") == 0
+
+
+def test_how_each_status_changes_the_count():
+    def count(status):
+        day = [entry(status="failed", hour=1), entry(status="started", hour=2)]
+        return failures_in_a_row([*day, entry(status=status, hour=3)])
+
+    assert {s: count(s) for s in get_args(Status)} == {
+        "started": 3,
+        "failed": 3,
+        "blocked": 2,
+        "waiting": 2,
+        "done": 0,
+        "fixed": 0,
+        "skipped": 0,
+    }
+
+
+@pytest.mark.parametrize("status", ["blocked", "failed", "skipped", "fixed"])
+def test_every_run_counts_for_the_limits_of_the_day(status):
+    assert not may_start([entry(status=status)] * 3, "alice", NOW, CONFIG)
