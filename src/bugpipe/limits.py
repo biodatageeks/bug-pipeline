@@ -53,15 +53,16 @@ def failures_in_a_row(entries: Iterable[Entry]) -> int:
     return failures
 
 
-def may_start(entries: list[Entry], reporter: str, now: datetime, config: Config) -> bool:
-    """Whether one more run for this reporter fits in the limits of the UTC day of `now`."""
+def runs_of_day(entries: Iterable[Entry], now: datetime) -> list[Entry]:
+    """The runs that count for the limits of the UTC day of `now`."""
     _require_zone(now)
     today = now.astimezone(UTC).date()
-    reporters = [
-        e.reporter
-        for e in entries
-        if e.status != "waiting" and e.at.astimezone(UTC).date() == today
-    ]
+    return [e for e in entries if e.status != "waiting" and e.at.astimezone(UTC).date() == today]
+
+
+def may_start(entries: list[Entry], reporter: str, now: datetime, config: Config) -> bool:
+    """Whether one more run for this reporter fits in the limits of the UTC day of `now`."""
+    reporters = [e.reporter for e in runs_of_day(entries, now)]
     return (
         len(reporters) < config.total_per_day
         and reporters.count(reporter) < config.per_reporter_per_day

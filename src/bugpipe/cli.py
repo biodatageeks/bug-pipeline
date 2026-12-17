@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import get_args
 
 from bugpipe import alert
+from bugpipe import status as dashboard
 from bugpipe.comment import MARKER, script_invalid
 from bugpipe.config import load_config
 from bugpipe.github import (
@@ -32,6 +33,7 @@ from bugpipe.github import (
     artifact_names,
     download_artifact,
     enable_workflow,
+    find_alert,
     finished_triages,
     open_alert,
     run_gh,
@@ -141,6 +143,9 @@ def _parser() -> argparse.ArgumentParser:
 
     add("init-state", _init_state, repo=False, number=False)
     add("scan", _scan, repo=False, number=False)
+
+    p = add("status", _status, repo=False, number=False)
+    p.add_argument("--out", type=Path, help="write to this file and not to the branch")
 
     p = add("admit", _admit)
     p.add_argument("--dry-run", action="store_true")
@@ -310,6 +315,27 @@ def _triage_since() -> datetime:
     if since is None or since.utcoffset() != timedelta(0):
         raise CommandError("TRIAGE_SINCE must be a UTC time such as 2026-12-17T12:00:00Z")
     return since
+
+
+def _status(args: argparse.Namespace, env: Env) -> None:
+    """write the summary for the dashboard to the branch `state`, if it has changed"""
+    # In the workflow it is always set, but empty if the repository variable does not exist.
+    if not args.out and "PIPELINE_ENABLED" not in os.environ:
+        raise CommandError("PIPELINE_ENABLED is not set, so use --out to write to a file")
+    config = load_config(CONFIG_FILE)
+    hub = GitHub(config, runner=env.runner)
+    found = dashboard.build(
+        [issue for repo in config.repos for issue in hub.open_issues(repo)],
+        State(runner=env.runner).load_entries(),
+        find_alert(env.runner, alert.MARKER),
+        _switched_on(),
+        config,
+        env.now,
+    )
+    if args.out:
+        args.out.write_text(dashboard.to_text(found), encoding="utf-8")
+    else:
+        print(dashboard.save(env.runner, found, env.now))
 
 
 # --- the record of runs ---

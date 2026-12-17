@@ -400,7 +400,9 @@ def test_scan():
     assert set(triggers("scan.yml")) == {"schedule", "workflow_dispatch"}
     assert triggers("scan.yml")["schedule"] == [{"cron": "7,17,27,37,47,57 * * * *"}]
     assert WORKFLOWS["scan.yml"]["concurrency"] == {"group": "scan", "cancel-in-progress": False}
-    (job,) = WORKFLOWS["scan.yml"]["jobs"].values()
+    assert set(WORKFLOWS["scan.yml"]["jobs"]) == {"scan", "status"}
+    job = WORKFLOWS["scan.yml"]["jobs"]["scan"]
+    assert "needs" not in job
     assert job["if"] == "vars.PIPELINE_ENABLED == 'true'"
     # A job's token is for this repository only.
     assert job["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
@@ -410,6 +412,23 @@ def test_scan():
         "GH_TOKEN": "${{ github.token }}",
         "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
         "TRIAGE_SINCE": "${{ vars.TRIAGE_SINCE }}",
+    }
+
+
+def test_the_status_cannot_disturb_the_scan():
+    job = WORKFLOWS["scan.yml"]["jobs"]["status"]
+    assert job["needs"] == "scan"
+    # Also after a scan that failed, or was left out because the pipeline is switched off.
+    assert job["if"] == "!cancelled()"
+    assert job["continue-on-error"] is True
+    assert job["timeout-minutes"] <= 5  # the next scan waits for it
+    # The scan itself cannot write to the branch `state`, and this job cannot start anything.
+    assert job["permissions"] == {"contents": "write", "issues": "read"}
+    step = job["steps"][-1]
+    assert step["run"].endswith("bugpipe status")
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
     }
 
 

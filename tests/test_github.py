@@ -14,6 +14,7 @@ from bugpipe.github import (
     OpenIssue,
     WrongLogin,
     enable_workflow,
+    find_alert,
     open_alert,
     run_gh,
     start_triage,
@@ -276,7 +277,7 @@ def test_open_issues():
     hub, gh = github(
         {
             ("POST", "graphql"): pages(
-                issue_page(issue_node(1, "alice", created, ["bug"]), issue_node(2, None, created)),
+                issue_page(issue_node(1, "alice", created, ["bug"], title="A title"), issue_node(2, None, created)),
                 issue_page(issue_node(3, "bob", created, transferred=moved)),
                 issue_page(issue_node(4, "renovate", created, kind="Bot")),
             )
@@ -284,7 +285,7 @@ def test_open_issues():
     )
     first = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
     assert hub.open_issues("formats") == [
-        OpenIssue("formats", 1, "alice", first, frozenset({"bug"})),
+        OpenIssue("formats", 1, "alice", first, frozenset({"bug"}), title="A title"),
         OpenIssue("formats", 2, "ghost", first, frozenset()),
         OpenIssue("formats", 3, "bob", datetime(2026, 12, 16, 11, 30, tzinfo=UTC), frozenset()),
         # So that a person with the same name is somebody else.
@@ -381,7 +382,9 @@ def test_open_alert():
 
 
 def test_open_alert_not_twice():
-    gh = alerts({"user": {"login": "github-actions[bot]"}, "title": "renamed", "body": ALERT})
+    mine = {"user": {"login": "github-actions[bot]"}, "title": "renamed", "body": ALERT}
+    gh = alerts(mine | {"number": 3})
+    assert find_alert(gh, "<!-- x -->") == 3
     assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is False
     assert gh.writes == []
 
@@ -392,6 +395,7 @@ def test_an_issue_of_a_stranger_does_not_hide_the_alert():
         {"user": None, "title": "Stuck", "body": None},
         {"user": {"login": "github-actions[bot]"}, "title": "Stuck", "body": None},
     )
+    assert find_alert(gh, "<!-- x -->") is None
     assert open_alert(gh, "<!-- x -->", "Stuck", ALERT) is True
 
 

@@ -10,6 +10,12 @@ Status: triage is live since 2026-12-17 for issues opened after that. Older issu
 
 The scan also starts `wheels.yml`, which builds the wheels of `polars-bio`, when the newest wheels are not of the newest commits of the three repositories, or are 5 days old. If a build failed, or gave no wheel for upstream, the same commits are built again after 6 hours.
 
+After each scan, the job `status` writes `status.json` on the branch `state`: the numbers of the day, how many issues have which label, and what waits for a person. A dashboard can read it [without a login](https://raw.githubusercontent.com/biodatageeks/bug-pipeline/state/status.json). The job writes only if something has changed or the file is 50 minutes old, and if it fails, the scan is not affected. `updated` is the time of the last write, so a file that is over 90 minutes old is out of date. To see what it would write, without writing it:
+
+```
+uv run bugpipe status --out status.json
+```
+
 A triage has these jobs:
 
 1. `admit` checks the stop switch and the daily limits and records the start on the branch `state`.

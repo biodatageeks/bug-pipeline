@@ -5,6 +5,8 @@ name: scan
 # or if one was given up and nobody was told. It also starts wheels.yml when the
 # wheels must be built (see there).
 #
+# The job `status` then writes status.json on the branch `state`, for a dashboard.
+#
 # Home Assistant on the maintainer's Raspberry Pi starts this every 10 minutes
 # (docs/setup.md). The timer below is the fallback: GitHub is often many hours late.
 
@@ -51,3 +53,31 @@ jobs:
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
         run: uv run --no-sync --project bug-pipeline bugpipe scan
+
+  # On its own, so that it cannot disturb the scan, which cannot write to the branch.
+  status:
+    needs: scan
+    # Also when the scan failed, or was left out because the pipeline is switched off.
+    if: "!cancelled()"
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # the branch `state`
+      issues: read # finds the issue that says that triage is stuck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - name: Write the status for the dashboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+        run: uv run --no-sync --project bug-pipeline bugpipe status

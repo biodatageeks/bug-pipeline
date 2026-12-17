@@ -63,7 +63,11 @@ class FakeGh:
             answer = list(answer)
         else:
             assert "--paginate" not in args
-        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(answer), "")
+        text = json.dumps(answer)
+        if path == "graphql" and not re.search(r"\btitle\b", " ".join(args)):
+            # GitHub gives only what the query asks for.
+            text = json.dumps(json.loads(text, object_hook=_without_title))
+        return subprocess.CompletedProcess(["gh", *args], 0, text, "")
 
     def answer(self, method, path, payload):
         return self.answers[method, path]
@@ -78,6 +82,10 @@ class FakeGh:
         ]
 
 
+def _without_title(node):
+    return {k: v for k, v in node.items() if k != "title"}
+
+
 class Pages(tuple):
     """What `gh api --paginate --slurp` prints: one item per page."""
 
@@ -87,11 +95,13 @@ def pages(*items):
 
 
 def issue_node(
-    number, login, created, labels=(), transferred=None, kind="User", locked=False
+    number, login, created, labels=(), transferred=None, kind="User", locked=False,
+    title="",
 ):
     """An issue in the GraphQL list of open issues."""
     return {
         "number": number,
+        "title": title,
         "createdAt": created,
         "locked": locked,
         "author": {"__typename": kind, "login": login} if login else None,
@@ -117,7 +127,7 @@ class FakeServer(FakeGh):
     `entries` is None when there is no branch `state` yet. With `moved_to`, a repo and
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts. `alerts` are the issues of
-    bug-pipeline itself, and `enabled` the workflows that were enabled. `runs` are
+    bug-pipeline itself, `status` is the text of status.json, and `enabled` the workflows that were enabled. `runs` are
     the runs of triage.yml, see `triage_run`, and `builds` those of wheels.yml, see
     `build`. At first there is one that worked, for the newest commits, which are `heads`.
     """
@@ -157,6 +167,8 @@ class FakeServer(FakeGh):
         self.build(WHEELS)
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
+        self.status = None  # the text of status.json
+        self.status_version = 0
         self.failures = defaultdict(list)
 
     def comment(self, login, body, at="2026-12-17T11:00:00Z"):
@@ -297,7 +309,8 @@ class FakeServer(FakeGh):
     def _node(self):
         login, created = self.issue["user"]["login"], self.issue["created_at"]
         locked = self.issue["locked"]
-        return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked)
+        return issue_node(7, login, created, self.labels, self.transferred_at, locked=locked,
+                          title=self.issue["title"])
 
     def _comment_pages(self):
         mine = self.comments if self._number() == 7 else []
@@ -337,6 +350,8 @@ class FakeServer(FakeGh):
                 return http_error(404, "Not Found")
             content = base64.b64encode(self.state.encode()).decode()
             return {"encoding": "base64", "content": content, "sha": f"v{self.version}"}
+        if path.partition("?")[0].endswith("/contents/status.json"):
+            return self._status_file(method, path, payload)
         if method == "GET" and path.endswith("/git/ref/heads/state"):
             return http_error(404, "Not Found") if self.state is None else {}
         if method == "POST" and path.endswith("/git/trees"):
@@ -357,6 +372,23 @@ class FakeServer(FakeGh):
         self.state = base64.b64decode(payload["content"]).decode()
         self.version += 1
         return {"content": {"sha": f"v{self.version}"}}
+
+    def _status_file(self, method, path, payload):
+        sha = f"s{self.status_version}"
+        if method == "GET":
+            assert path.endswith("?ref=state")
+            if self.status is None:
+                return http_error(404, "Not Found")
+            content = base64.b64encode(self.status.encode("latin-1")).decode()
+            return {"encoding": "base64", "content": content, "sha": sha}
+        assert method == "PUT" and payload["branch"] == "state"
+        if self.status is not None and "sha" not in payload:
+            return http_error(422, "sha wasn't supplied")
+        if payload.get("sha", sha) != sha:
+            return http_error(409, "does not match")
+        self.status = base64.b64decode(payload["content"]).decode()
+        self.status_version += 1
+        return {"content": {"sha": f"s{self.status_version}"}}
 
     def _issue(self, method, path, payload):
         issues = "repos/biodatageeks/polars-bio/issues"

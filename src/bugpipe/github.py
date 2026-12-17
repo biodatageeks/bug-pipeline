@@ -64,6 +64,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 _ISSUE_FIELDS = """
 fragment fields on Issue {
   number
+  title
   createdAt
   locked
   author { __typename login }
@@ -165,6 +166,7 @@ class OpenIssue:
     arrived: datetime  # when it was created, or transferred to this repository
     labels: frozenset[str]
     is_locked: bool = False
+    title: str = ""  # only to show it; decides nothing
 
 
 @dataclass(frozen=True)
@@ -294,18 +296,24 @@ def download_artifact(runner: Runner, run: int, name: str, folder: Path) -> None
             file.unlink()
 
 
-def open_alert(runner: Runner, marker: str, title: str, body: str) -> bool:
-    """Open an issue in this repository, unless the last one with the marker is still open.
+def find_alert(runner: Runner, marker: str) -> int | None:
+    """The number of the open issue in this repository with the marker.
 
     Only one that a workflow of this repository opened counts: anybody can write the marker.
     """
-    path = f"repos/{PIPELINE_REPO}/issues"
-    listed = f"{path}?state=open&per_page=100"
+    listed = f"repos/{PIPELINE_REPO}/issues?state=open&per_page=100"
     for page in _run(runner, listed, ["api", "--method", "GET", listed, "--paginate", "--slurp"]):
         for i in page:
             if _login(i["user"]) == WORKFLOW_LOGIN and (i["body"] or "").startswith(marker):
-                return False
-    api(runner, "POST", path, {"title": title, "body": body})
+                return i["number"]
+    return None
+
+
+def open_alert(runner: Runner, marker: str, title: str, body: str) -> bool:
+    """Open an issue in this repository, unless the last one with the marker is still open."""
+    if find_alert(runner, marker) is not None:
+        return False
+    api(runner, "POST", f"repos/{PIPELINE_REPO}/issues", {"title": title, "body": body})
     return True
 
 
@@ -330,6 +338,7 @@ def _open_issue(repo: str, node: dict[str, Any]) -> OpenIssue:
         arrived=datetime.fromisoformat(arrived),
         labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
         is_locked=node["locked"],
+        title=node["title"],
     )
 
 
