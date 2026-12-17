@@ -18,3 +18,5 @@ packages = ["src/bugpipe"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not docker'"
+markers = ["docker: runs real containers; select with -m docker"]
