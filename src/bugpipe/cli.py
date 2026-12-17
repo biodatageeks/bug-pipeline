@@ -13,15 +13,25 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
 from bugpipe.comment import MARKER
 from bugpipe.config import load_config
-from bugpipe.github import Comment, GhError, GitHub, Issue, Runner, WrongLogin, run_gh
-from bugpipe.limits import Entry, may_start
+from bugpipe.github import (
+    Comment,
+    GhError,
+    GitHub,
+    Issue,
+    Runner,
+    WrongLogin,
+    run_gh,
+    start_triage,
+)
+from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
 from bugpipe.publish import give_up, publish, skip_reason
+from bugpipe.scan import due
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -40,11 +50,12 @@ CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 
 SAVE_ATTEMPTS = 5
 RETRY_SECONDS = (0.5, 3.0)  # a random wait, so that two runs do not collide again
-FAILURES_TO_GIVE_UP = 3
+STARTS_PER_SCAN = 5
 
 # Characters in the file that `fetch` writes, and in the issue text within it.
-FETCH_LIMIT = 200_000
-FETCH_BODY_LIMIT = 100_000
+# The file becomes part of a prompt, which must fit in an environment variable (128 KiB).
+FETCH_LIMIT = 50_000
+FETCH_BODY_LIMIT = 25_000
 CUT_NOTE = "The report is very long. Some text was cut, and the oldest comments may be missing."
 
 
@@ -80,13 +91,18 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bugpipe", allow_abbrev=False)
     commands = parser.add_subparsers(required=True)
 
-    def add(name: str, command: Callable, number: bool = True) -> argparse.ArgumentParser:
+    def add(
+        name: str, command: Callable, repo: bool = True, number: bool = True
+    ) -> argparse.ArgumentParser:
         p = commands.add_parser(name, help=command.__doc__, allow_abbrev=False)
         p.set_defaults(command=command)
-        p.add_argument("--repo", choices=ISSUE_REPOS, required=True)
+        if repo:
+            p.add_argument("--repo", choices=ISSUE_REPOS, required=True)
         if number:
             p.add_argument("--number", type=_issue_number, required=True)
         return p
+
+    add("scan", _scan, repo=False, number=False)
 
     p = add("admit", _admit)
     p.add_argument("--dry-run", action="store_true")
@@ -142,8 +158,53 @@ def _append(variable: str, text: str) -> None:
         print(text, end="")
 
 
+def _switched_on() -> bool:
+    return os.environ.get("PIPELINE_ENABLED") == "true"
+
+
 def _true_or_false(value: bool) -> str:
     return "true" if value else "false"
+
+
+# --- finding issues ---
+
+
+def _scan(args: argparse.Namespace, env: Env) -> None:
+    """start a triage for the issues that need one"""
+    if not _switched_on():
+        print("Nothing started: the pipeline is switched off.")
+        return
+    since = _triage_since()
+    config = load_config(CONFIG_FILE)
+    hub = GitHub(config, runner=env.runner)
+    # The entries are read last, so that an issue that is admitted meanwhile is not new.
+    issues = [issue for repo in config.repos for issue in hub.open_issues(repo)]
+    entries = State(runner=env.runner).load_entries()
+    known = {(e.repo, e.number) for e in entries}
+    replies = {
+        (i.repo, i.number): hub.last_reply(i.repo, i.number, i.author)
+        for i in issues
+        if "needs-info" in i.labels and (i.repo, i.number) in known
+    }
+    found = due(issues, entries, replies, since, env.now, config)
+    for repo, number, reason in found[:STARTS_PER_SCAN]:
+        start_triage(env.runner, repo, number)
+        print(f"Started {repo} {number}: {reason}.")
+    if not found:
+        print("No issue needs a triage.")
+    elif len(found) > STARTS_PER_SCAN:
+        print(f"{len(found) - STARTS_PER_SCAN} more issues are left for the next scan.")
+
+
+def _triage_since() -> datetime:
+    """The time in TRIAGE_SINCE. Without it, the whole backlog would be triaged."""
+    try:
+        since = datetime.fromisoformat(os.environ.get("TRIAGE_SINCE", ""))
+    except ValueError:
+        since = None
+    if since is None or since.utcoffset() != timedelta(0):
+        raise CommandError("TRIAGE_SINCE must be a UTC time such as 2026-12-17T12:00:00Z")
+    return since
 
 
 # --- the record of runs ---
@@ -175,7 +236,7 @@ def _admit(args: argparse.Namespace, env: Env) -> None:
 
 
 def _decide(args: argparse.Namespace, env: Env) -> tuple[bool, str]:
-    if not args.dry_run and os.environ.get("PIPELINE_ENABLED") != "true":
+    if not args.dry_run and not _switched_on():
         return False, "the pipeline is switched off"
     config = load_config(CONFIG_FILE)
     issue = GitHub(config, runner=env.runner).issue(args.repo, args.number)
@@ -215,13 +276,7 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
         newest = started[-1]
         if args.result == "done":
             return [replace(e, status="done") if e is newest else e for e in entries]
-        # A failed run stays "started", so the failures in a row are the
-        # started entries after the last one that is done.
-        failures = 0
-        for e in runs:
-            if e.status != "waiting":
-                failures = failures + 1 if e.status == "started" else 0
-        giving_up = failures >= FAILURES_TO_GIVE_UP
+        giving_up = failures_in_a_row(runs) >= FAILURES_TO_GIVE_UP
         waiting = [e for e in runs if e.status == "waiting"]
         if giving_up:
             return [e for e in entries if e not in waiting]
@@ -277,13 +332,20 @@ def _report(repo: str, issue: Issue, comments: list[Comment]) -> str:
     return _json(data)
 
 
+# Claude Code replaces @path in a prompt by the file, even without any tools,
+# and tags could look like parts of the prompt.
+_ESCAPES = str.maketrans({c: f"\\u{ord(c):04x}" for c in "@<>"})
+
+
 def _json(value: object) -> str:
+    """The value in JSON, as one line of ASCII without @, < and >."""
     text = json.dumps(value, ensure_ascii=False)
-    return text.encode("utf-8", "replace").decode()  # a lone surrogate cannot be written
+    text = text.encode("utf-8", "replace").decode()  # half a surrogate pair is not a character
+    return json.dumps(json.loads(text)).translate(_ESCAPES)
 
 
 def _json_length(text: str) -> int:
-    return len(json.dumps(text, ensure_ascii=False)) - 2
+    return len(_json(text)) - 2
 
 
 def _cut(text: str, limit: int) -> str:

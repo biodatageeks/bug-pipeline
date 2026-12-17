@@ -5,11 +5,12 @@ It is read and written through the GitHub API, so no checkout is needed.
 
 import base64
 import json
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from bugpipe.github import GhError, Runner, api, run_gh
-from bugpipe.limits import Entry
+from bugpipe.github import PIPELINE_REPO, GhError, Runner, api, run_gh
+from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry
 
 BRANCH = "state"
 FILE = "triage.json"
@@ -28,7 +29,7 @@ class StateConflict(StateError):
 
 
 class State:
-    def __init__(self, repo: str = "biodatageeks/bug-pipeline", runner: Runner = run_gh) -> None:
+    def __init__(self, repo: str = PIPELINE_REPO, runner: Runner = run_gh) -> None:
         self._base = f"repos/{repo}"
         self._runner = runner
         self._loaded = False
@@ -58,8 +59,7 @@ class State:
         """
         if not self._loaded:
             raise StateError("load the entries before saving them")
-        oldest = (now or datetime.now(UTC)) - KEEP
-        text = _format([e for e in entries if e.status == "waiting" or e.at >= oldest])
+        text = _format(_without_old(entries, (now or datetime.now(UTC)) - KEEP))
         # GitHub answers 409 when the SHA is outdated, and 422 when the file or
         # the branch should not exist yet but does.
         conflicts = (409,) if self._sha else (409, 422)
@@ -103,6 +103,25 @@ class State:
         )
         self._api("POST", "git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": commit["sha"]})
         return tree["tree"][0]["sha"]
+
+
+def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
+    """The entries without those before `oldest` that nobody needs any more.
+
+    The newest runs of each issue stay: they show that it was triaged, or that
+    it was given up after some failures in a row.
+    """
+    times = defaultdict(list)
+    for e in entries:
+        if e.status != "waiting":
+            times[e.repo, e.number].append(e.at)
+    return [
+        e
+        for e in entries
+        if e.status == "waiting"
+        or e.at >= oldest
+        or e.at in sorted(times[e.repo, e.number])[-FAILURES_TO_GIVE_UP:]
+    ]
 
 
 def _format(entries: list[Entry]) -> str:

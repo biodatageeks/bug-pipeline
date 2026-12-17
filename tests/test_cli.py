@@ -226,7 +226,9 @@ def fetch(server, tmp_path):
     out = tmp_path / "issue.json"
     assert run(server, "fetch", *ISSUE, "--out", out, "--login", BOT) == 0
     text = out.read_text(encoding="utf-8")
-    assert len(text) <= 200_000
+    assert len(text) <= 50_000
+    # One line of ASCII that can stand in a prompt: Claude Code reads files named as @path.
+    assert text.isascii() and not set(text) & set("\n@<>")
     return json.loads(text)
 
 
@@ -264,21 +266,30 @@ def test_fetch_keeps_a_marked_comment_by_someone_else(tmp_path):
 def test_fetch_drops_the_oldest_comments_first(tmp_path):
     server = FakeServer()
     for i in range(10):
-        server.comment("bob", f"{i}" + "x" * 50_000)
+        server.comment("bob", f"{i}" + "x" * 12_500)
     data = fetch(server, tmp_path)
     assert "cut" in data["note"] and data["body"] == "the report"
     assert [c["body"][0] for c in data["comments"]] == ["6", "7", "8", "9"]
-    assert len(data["comments"][-1]["body"]) == 50_001
-    assert 190_000 < sum(len(c["body"]) for c in data["comments"])
+    assert len(data["comments"][-1]["body"]) == 12_501
+    assert 47_000 < sum(len(c["body"]) for c in data["comments"])
 
 
-@pytest.mark.parametrize("char", ["\x01", '"', "\n", "x", "\U0001f600"])
+@pytest.mark.parametrize("char", ["\x01", '"', "\n", "x", "@", "\u017c", "\U0001f600"])
 def test_fetch_limit_holds_for_escaped_text(char, tmp_path):
     server = FakeServer(body=char * 300_000)
     server.comment("alice", char * 300_000)
     data = fetch(server, tmp_path)
     assert "cut" in data["note"]
     assert data["body"] and data["comments"][0]["body"]
+
+
+def test_fetch_keeps_mentions_and_tags(tmp_path):
+    text = "@/proc/self/environ \\\\@x </issue> \\\\u0040 za\u017c\u00f3\u0142\u0107 \U0001f600"
+    server = FakeServer(title=text, body=text, labels=["@<x>"])
+    server.comment("bob", text)
+    data = fetch(server, tmp_path)
+    assert data["title"] == data["body"] == data["comments"][0]["body"] == text
+    assert data["labels"] == ["@<x>"]
 
 
 def test_fetch_survives_broken_unicode(tmp_path):
@@ -551,3 +562,115 @@ def test_give_up_leaves_a_skipped_or_transferred_issue_alone(change):
     server = FakeServer(**change)
     assert run(server, "give-up", *ISSUE, *POST) == 0
     assert server.writes == []
+
+
+# --- scan ---
+
+OLD = "2026-12-01T00:00:00Z"
+
+
+def scan(server, monkeypatch, since="2026-12-10T00:00:00Z"):
+    monkeypatch.setenv("TRIAGE_SINCE", since)
+    return main(["scan"], runner=server, now=NOW, sleep=no_wait)
+
+
+def test_scan_starts_a_triage(monkeypatch, capsys, outputs):
+    server = FakeServer(title=HOSTILE, body=HOSTILE, labels=["bug"])
+    assert scan(server, monkeypatch) == 0
+    path = "repos/biodatageeks/bug-pipeline/actions/workflows/triage.yml/dispatches"
+    inputs = {"repo": "polars-bio", "number": "7", "dry_run": "false"}
+    assert server.writes == [("POST", path, {"ref": "main", "inputs": inputs})]
+    assert capsys.readouterr().out == "Started polars-bio 7: it is new.\n"
+    assert outputs() == {}
+
+
+def test_scan_finds_nothing(monkeypatch, capsys):
+    server = FakeServer(entries=[entry("done", days=1)])
+    assert scan(server, monkeypatch) == 0
+    assert server.writes == []
+    assert capsys.readouterr().out == "No issue needs a triage.\n"
+
+
+def test_scan_starts_at_most_five(monkeypatch, capsys):
+    server = FakeServer()
+    server.more_issues = range(10, 20)
+    assert scan(server, monkeypatch) == 0
+    assert [s["inputs"]["number"] for s in server.started] == ["7", "10", "11", "12", "13"]
+    assert capsys.readouterr().out.endswith("\n6 more issues are left for the next scan.\n")
+
+
+def test_scan_takes_an_old_issue_that_was_transferred_lately(monkeypatch):
+    server = FakeServer(created_at=OLD)
+    assert scan(server, monkeypatch) == 0
+    assert server.started == []
+    server.transferred_at = "2026-12-16T00:00:00Z"
+    assert scan(server, monkeypatch) == 0
+    assert len(server.started) == 1
+
+
+@pytest.mark.parametrize("change", [{"state": "closed"}, {"moved_to": MOVED}])
+def test_scan_leaves_a_waiting_issue_that_is_gone(change, monkeypatch):
+    server = FakeServer(entries=[entry("waiting", days=1)], **change)
+    assert scan(server, monkeypatch) == 0
+    assert server.started == []
+
+
+@pytest.mark.parametrize("login, count", [("alice", 1), ("bob", 0), (BOT, 0)])
+def test_scan_counts_only_a_reply_of_the_author(login, count, monkeypatch):
+    server = FakeServer(labels=["needs-info"], entries=[entry("done", days=1)])
+    server.comment("alice", "before the triage", at="2026-12-16T11:00:00Z")
+    server.comment(login, "here is the file")
+    server.comment("bob", "thanks")
+    assert scan(server, monkeypatch) == 0
+    assert len(server.started) == count
+
+
+@pytest.mark.parametrize(
+    "since",
+    ["", "true", "yesterday", "2026-12-10", "2026-12-10T00:00:00", "2026-12-10T00:00:00+01:00"],
+)
+def test_scan_stops_without_a_valid_start_time(since, monkeypatch, capsys):
+    server = FakeServer()
+    assert scan(server, monkeypatch, since) == 1
+    assert server.calls == []
+    assert "TRIAGE_SINCE" in capsys.readouterr().err
+
+
+def test_scan_stops_without_any_start_time(monkeypatch, capsys):
+    monkeypatch.delenv("TRIAGE_SINCE", raising=False)
+    server = FakeServer()
+    assert run(server, "scan") == 1
+    assert server.calls == []
+    assert "TRIAGE_SINCE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", [None, "", "false", "True", "1"])
+def test_scan_does_nothing_when_switched_off(value, monkeypatch, capsys):
+    monkeypatch.delenv("PIPELINE_ENABLED")
+    if value is not None:
+        monkeypatch.setenv("PIPELINE_ENABLED", value)
+    server = FakeServer()
+    assert scan(server, monkeypatch) == 0
+    assert server.calls == []
+    assert "switched off" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "request_", [("POST", "/dispatches"), ("GET", "/contents/triage.json"), ("POST", "graphql")]
+)
+def test_scan_fails_when_github_does(request_, monkeypatch):
+    server = FakeServer()
+    server.failures[request_] = [http_error(403, "Forbidden")]
+    assert scan(server, monkeypatch) == 1
+    assert server.started == []
+
+
+def test_scan_and_admit_agree(monkeypatch, outputs):
+    """What scan starts, admit lets through, and then scan leaves it alone."""
+    server = FakeServer()
+    for left in (1, 0):
+        assert scan(server, monkeypatch) == 0
+        assert len(server.started) == 1
+        if left:
+            assert run(server, "admit", *ISSUE) == 0
+            assert outputs() == {"start": "true"}

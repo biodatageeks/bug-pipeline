@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from bugpipe.config import load_config
-from bugpipe.limits import Entry, may_start
+from bugpipe.limits import Entry, failures_in_a_row, may_start
 
 CONFIG = load_config(Path("config/pipeline.toml"))
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
@@ -72,3 +72,14 @@ def test_times_without_a_zone_are_refused():
         entry(at=naive)
     with pytest.raises(ValueError, match="time zone"):
         may_start([], "alice", naive, CONFIG)
+
+
+def test_failures_in_a_row():
+    def count(*statuses):
+        day = [entry(status=status, hour=hour) for hour, status in enumerate(statuses)]
+        return failures_in_a_row(reversed(day))
+
+    assert count() == 0
+    assert count("started", "started") == 2
+    assert count("started", "done", "started", "waiting") == 1
+    assert count("started", "done") == 0

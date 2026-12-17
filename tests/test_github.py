@@ -1,12 +1,22 @@
 import json
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from bugpipe.config import load_config
-from bugpipe.github import Comment, GhError, GitHub, Issue, WrongLogin, run_gh
-from fake_gh import FakeGh, failure, http_error, pages
+from bugpipe.github import (
+    Comment,
+    GhError,
+    GitHub,
+    Issue,
+    OpenIssue,
+    WrongLogin,
+    run_gh,
+    start_triage,
+)
+from fake_gh import NO_CONTENT, FakeGh, failure, http_error, issue_node, pages
 
 CONFIG = load_config(Path("config/pipeline.toml"))
 FORMATS = "repos/biodatageeks/datafusion-bio-formats"
@@ -252,6 +262,68 @@ def test_open_fix_prs():
 def test_no_fix_prs():
     hub, _ = github({("POST", "graphql"): pages(linked())})
     assert hub.open_fix_prs("formats", 299) == []
+
+
+def issue_page(*nodes):
+    return {"data": {"repository": {"issues": {"nodes": list(nodes)}}}}
+
+
+def test_open_issues():
+    created, moved = "2026-12-01T10:00:00Z", "2026-12-16T11:30:00Z"
+    hub, gh = github(
+        {
+            ("POST", "graphql"): pages(
+                issue_page(issue_node(1, "alice", created, ["bug"]), issue_node(2, None, created)),
+                issue_page(issue_node(3, "bob", created, transferred=moved)),
+                issue_page(issue_node(4, "renovate", created, kind="Bot")),
+            )
+        }
+    )
+    first = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    assert hub.open_issues("formats") == [
+        OpenIssue("formats", 1, "alice", first, frozenset({"bug"})),
+        OpenIssue("formats", 2, "ghost", first, frozenset()),
+        OpenIssue("formats", 3, "bob", datetime(2026, 12, 16, 11, 30, tzinfo=UTC), frozenset()),
+        # The REST API, which the state gets its names from, adds [bot].
+        OpenIssue("formats", 4, "renovate[bot]", first, frozenset()),
+    ]
+    args = gh.calls[0][2]
+    assert "owner=biodatageeks" in args and "name=datafusion-bio-formats" in args
+
+
+def test_last_reply():
+    def at(id, login, time):
+        return comment_json(id, login, "text") | {"created_at": f"2026-12-{time}:00:00Z"}
+
+    answers = {
+        ("GET", COMMENTS): pages([at(1, "alice", "16T10"), at(2, "alice", "17T09")], [at(3, "bob", "17T10")])
+    }
+    hub, _ = github(answers, login=None)
+    assert hub.last_reply("formats", 299, "alice") == datetime(2026, 12, 17, 9, tzinfo=UTC)
+    assert hub.last_reply("formats", 299, "carol") is None
+
+
+DISPATCH = "repos/biodatageeks/bug-pipeline/actions/workflows/triage.yml/dispatches"
+
+
+def test_start_triage():
+    # GitHub answers without any text.
+    gh = FakeGh({("POST", DISPATCH): NO_CONTENT})
+    start_triage(gh, "formats", 299)
+    inputs = {"repo": "formats", "number": "299", "dry_run": "false"}
+    assert gh.writes == [("POST", DISPATCH, {"ref": "main", "inputs": inputs})]
+
+
+def test_start_triage_that_is_refused():
+    gh = FakeGh({("POST", DISPATCH): http_error(403, "Resource not accessible by integration")})
+    with pytest.raises(GhError, match="HTTP 403"):
+        start_triage(gh, "formats", 299)
+
+
+def test_an_empty_answer_to_a_read_is_still_an_error():
+    hub, _ = github({("GET", ISSUE): NO_CONTENT})
+    with pytest.raises(GhError, match="299"):
+        hub.issue("formats", 299)
 
 
 def test_fix_prs_of_something_that_is_not_an_issue():

@@ -206,22 +206,33 @@ def test_other_errors_while_saving_are_not_conflicts():
         s.save_entries([STARTED], now=NOW)
 
 
-def test_old_entries_are_dropped_except_waiting_ones():
-    def aged(number, status, **age):
-        return Entry("formats", number, "bob", NOW - timedelta(**age), status)
-
+def kept(*ages):
+    """Which of the entries, given as (number, status, age in days), are still there after a save."""
     s, gh = state({LOAD: file_json("[]"), PUT: {"content": {"sha": "d"}}})
     s.load_entries()
-    s.save_entries(
-        [
-            aged(1, "done", days=30),
-            aged(2, "done", days=30, seconds=1),
-            aged(3, "started", days=31),
-            aged(4, "waiting", days=400),
-        ],
-        now=NOW,
-    )
-    assert [e["number"] for e in saved(gh.writes[0][2])] == [1, 4]
+    entries = [Entry("formats", n, "bob", NOW - timedelta(days=d), status) for n, status, d in ages]
+    s.save_entries(entries, now=NOW)
+    ats = [datetime.fromisoformat(e["at"]) for e in saved(gh.writes[0][2])]
+    return [(NOW - at).days for at in ats]
+
+
+def test_old_entries_are_dropped_except_waiting_ones():
+    new = [(1, "done", day) for day in (30, 3, 2, 1)]
+    assert kept(*new, (1, "done", 31), (1, "started", 32), (1, "waiting", 400)) == [30, 3, 2, 1, 400]
+
+
+def test_the_newest_entry_of_an_issue_is_never_dropped():
+    # Without it, the issue would look as if it was never triaged.
+    assert kept((1, "done", 400), (2, "done", 300), (2, "waiting", 200)) == [400, 300, 200]
+
+
+def test_three_old_failures_in_a_row_are_not_forgotten():
+    # With fewer, an issue that was given up would be tried again.
+    assert kept((1, "started", 103), (1, "done", 104), (1, "started", 101), (1, "started", 102)) == [
+        103,
+        101,
+        102,
+    ]
 
 
 def test_another_repo():

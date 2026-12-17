@@ -9,10 +9,13 @@ import re
 import subprocess
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
 from bugpipe.config import Config
+
+PIPELINE_REPO = "biodatageeks/bug-pipeline"
 
 # The labels the pipeline sets and removes. `pipeline:skip` is set by people only.
 TRIAGE_LABELS = frozenset(
@@ -53,6 +56,28 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 """
 
 
+# GraphQL, because one request also tells when an issue was transferred.
+# Unlike the REST API, this list has no pull requests.
+_OPEN_ISSUES = """
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, after: $endCursor, states: OPEN) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        createdAt
+        author { __typename login }
+        labels(first: 100) { nodes { name } }
+        timelineItems(last: 1, itemTypes: TRANSFERRED_EVENT) {
+          nodes { ... on TransferredEvent { createdAt } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 class GhError(Exception):
     """A call to `gh` failed. The message never contains the request or the answer."""
 
@@ -79,6 +104,17 @@ class Issue:
 
 
 @dataclass(frozen=True)
+class OpenIssue:
+    """An issue in the list of open issues of a repository."""
+
+    repo: str  # short name, such as "formats"
+    number: int
+    author: str
+    arrived: datetime  # when it was created, or transferred to this repository
+    labels: frozenset[str]
+
+
+@dataclass(frozen=True)
 class Comment:
     id: int
     author: str
@@ -92,15 +128,20 @@ def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedPro
     )
 
 
-def _run(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> Any:
+def _call(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> str:
     result = runner(args, stdin)
     if result.returncode != 0:
         status = re.search(r"\(HTTP (\d{3})\)", result.stderr)
         raise GhError(result.returncode, path, int(status[1]) if status else None)
+    return result.stdout
+
+
+def _run(runner: Runner, path: str, args: list[str], stdin: str | None = None) -> Any:
+    answer = _call(runner, path, args, stdin)
     try:
-        return json.loads(result.stdout)
+        return json.loads(answer)
     except ValueError:
-        raise GhError(result.returncode, path) from None
+        raise GhError(0, path) from None
 
 
 def api(runner: Runner, method: str, path: str, payload: Any = None) -> Any:
@@ -111,9 +152,35 @@ def api(runner: Runner, method: str, path: str, payload: Any = None) -> Any:
     return _run(runner, path, [*args, "--input", "-"], json.dumps(payload))
 
 
+def start_triage(runner: Runner, repo: str, number: int) -> None:
+    """Start the triage workflow for one issue. `repo` is a short name."""
+    path = f"repos/{PIPELINE_REPO}/actions/workflows/triage.yml/dispatches"
+    # The inputs of a workflow are strings.
+    inputs = {"repo": repo, "number": str(number), "dry_run": "false"}
+    payload = json.dumps({"ref": "main", "inputs": inputs})
+    # GitHub may answer with an empty text, which is not JSON.
+    _call(runner, path, ["api", "--method", "POST", path, "--input", "-"], payload)
+
+
 def _login(user: dict[str, Any] | None) -> str:
     # GitHub shows content of deleted accounts as written by "ghost".
     return user["login"] if user else "ghost"
+
+
+def _open_issue(repo: str, node: dict[str, Any]) -> OpenIssue:
+    author = _login(node["author"])
+    if node["author"] and node["author"]["__typename"] == "Bot":
+        author += "[bot]"  # as in the REST API
+    # A transferred issue keeps the time when it was created in the old repository.
+    transfers = node["timelineItems"]["nodes"]
+    arrived = transfers[0]["createdAt"] if transfers else node["createdAt"]
+    return OpenIssue(
+        repo=repo,
+        number=node["number"],
+        author=author,
+        arrived=datetime.fromisoformat(arrived),
+        labels=frozenset(label["name"] for label in node["labels"]["nodes"]),
+    )
 
 
 class GitHub:
@@ -150,14 +217,34 @@ class GitHub:
             is_moved=not same_repo or data["number"] != n,
         )
 
-    def comments(self, repo: str, n: int) -> list[Comment]:
+    def open_issues(self, repo: str) -> list[OpenIssue]:
+        owner, name = self._full_name(repo).split("/")
+        args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={_OPEN_ISSUES}"]
+        args += ["-f", f"owner={owner}", "-f", f"name={name}"]
+        return [
+            _open_issue(repo, node)
+            for page in _run(self._runner, "graphql", args)
+            for node in page["data"]["repository"]["issues"]["nodes"]
+        ]
+
+    def _comments(self, repo: str, n: int) -> list[dict[str, Any]]:
         path = f"repos/{self._full_name(repo)}/issues/{n:d}/comments?per_page=100"
         args = ["api", "--method", "GET", path, "--paginate", "--slurp"]
+        return [c for page in _run(self._runner, path, args) for c in page]
+
+    def comments(self, repo: str, n: int) -> list[Comment]:
         return [
-            Comment(c["id"], _login(c["user"]), c["body"] or "")
-            for page in _run(self._runner, path, args)
-            for c in page
+            Comment(c["id"], _login(c["user"]), c["body"] or "") for c in self._comments(repo, n)
         ]
+
+    def last_reply(self, repo: str, n: int, login: str) -> datetime | None:
+        """When this account wrote its newest comment on the issue."""
+        times = [
+            datetime.fromisoformat(c["created_at"])
+            for c in self._comments(repo, n)
+            if _login(c["user"]) == login
+        ]
+        return max(times, default=None)
 
     def open_fix_prs(self, repo: str, n: int) -> list[int]:
         """Open pull requests by people, in the same repository, that would close the issue."""

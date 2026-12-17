@@ -17,6 +17,10 @@ def failure(code, stderr, stdout=""):
     return subprocess.CompletedProcess(["gh"], code, stdout, stderr)
 
 
+# What GitHub answers when there is nothing to say (HTTP 204).
+NO_CONTENT = subprocess.CompletedProcess(["gh"], 0, "", "")
+
+
 class FakeGh:
     """Answers `gh api` calls from a table of (method, path) and records every call.
 
@@ -69,6 +73,17 @@ def pages(*items):
     return Pages(items)
 
 
+def issue_node(number, login, created, labels=(), transferred=None, kind="User"):
+    """An issue in the GraphQL list of open issues."""
+    return {
+        "number": number,
+        "createdAt": created,
+        "author": {"__typename": kind, "login": login} if login else None,
+        "labels": {"nodes": [{"name": name} for name in sorted(labels)]},
+        "timelineItems": {"nodes": [{"createdAt": transferred}] if transferred else []},
+    }
+
+
 class FakeServer(FakeGh):
     """A small GitHub with one issue, its comments and the `state` branch.
 
@@ -93,16 +108,21 @@ class FakeServer(FakeGh):
             "state": "open",
             "user": {"login": "alice"},
             "body": "the report",
+            "created_at": "2026-12-16T00:00:00Z",
         } | issue
         self.labels = set(labels)
         self.comments = []
         self.fix_prs = fix_prs
+        self.transferred_at = None
+        self.more_issues = []  # numbers, each by another reporter, only in the list of issues
+        self.started = []  # inputs of the workflow runs
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
         self.failures = defaultdict(list)
 
-    def comment(self, login, body):
-        self.comments.append({"id": len(self.comments) + 1, "user": {"login": login}, "body": body})
+    def comment(self, login, body, at="2026-12-17T11:00:00Z"):
+        n = len(self.comments) + 1
+        self.comments.append({"id": n, "user": {"login": login}, "body": body, "created_at": at})
 
     @property
     def entries(self):
@@ -116,6 +136,8 @@ class FakeServer(FakeGh):
         for (failing, part), answers in self.failures.items():
             if answers and failing == method and part in path:
                 return answers.pop(0)
+        if path == "graphql" and any("TRANSFERRED_EVENT" in a for a in self.calls[-1][2]):
+            return self._open_issues()
         if path == "graphql":
             nodes = [
                 {
@@ -132,7 +154,23 @@ class FakeServer(FakeGh):
             return self._state(method, path, payload)
         return self._issue(method, path, payload)
 
+    def _open_issues(self):
+        def page(*nodes):
+            return {"data": {"repository": {"issues": {"nodes": nodes}}}}
+
+        if "name=polars-bio" not in self.calls[-1][2]:
+            return pages(page())
+        more = [issue_node(n, f"u{n}", self.issue["created_at"]) for n in self.more_issues]
+        if self.issue["state"] != "open" or self.issue["number"] != 7:
+            return pages(page(*more))
+        login, created = self.issue["user"]["login"], self.issue["created_at"]
+        node = issue_node(7, login, created, self.labels, self.transferred_at)
+        return pages(page(node), page(*more))
+
     def _state(self, method, path, payload):
+        if method == "POST" and path.endswith("/actions/workflows/triage.yml/dispatches"):
+            self.started.append(payload)
+            return NO_CONTENT
         if method == "GET" and "/contents/triage.json?ref=state" in path:
             if self.state is None:
                 return http_error(404, "Not Found")

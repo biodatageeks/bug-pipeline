@@ -1,10 +1,13 @@
-"""How many triage runs may start in a day."""
+"""How many triage runs may start in a day, and how often one issue is tried."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
 from bugpipe.config import Config
+
+FAILURES_TO_GIVE_UP = 3
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,18 @@ class Entry:
 def _require_zone(at: datetime) -> None:
     if at.utcoffset() is None:
         raise ValueError("a time needs a time zone")
+
+
+def failures_in_a_row(entries: Iterable[Entry]) -> int:
+    """How many runs failed since the last one that worked. The entries are those of one issue.
+
+    A failed run stays "started".
+    """
+    failures = 0
+    for e in sorted(entries, key=lambda e: e.at):
+        if e.status != "waiting":
+            failures = failures + 1 if e.status == "started" else 0
+    return failures
 
 
 def may_start(entries: list[Entry], reporter: str, now: datetime, config: Config) -> bool:
