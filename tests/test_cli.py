@@ -1613,6 +1613,34 @@ def test_an_issue_that_was_given_up_properly_is_not_in_the_alert(monkeypatch):
     assert scan(server, monkeypatch) == 0 and len(server.alerts) == 1
 
 
+def test_a_label_that_was_there_before_giving_up_and_is_gone_is_not_in_the_alert(days):
+    d = days()
+    d.triage("fixed")
+    d.server.labels = {"needs-human"}
+    d.server.labelled = [("needs-human", d.now.isoformat())]
+    d.passes(hours=1)
+    d.server.comment("alice", "I still see it", at=d.now.isoformat())
+    for _ in range(3):
+        d.triage("failed")
+        d.passes(hours=11)
+    assert d.given_up
+    # The label is there already, so GitHub has no event of this.
+    assert run(d.server, "give-up", *ISSUE, *POST, now=d.now) == 0
+    assert "did not work" in d.server.comments[-1]["body"]
+    assert d.server.labels == {"needs-human"}
+    assert not d.scan() and d.server.alerts == []
+    # A maintainer has taken over.
+    d.server.labels, d.server.unlabelled = set(), [("needs-human", d.now.isoformat())]
+    d.passes(hours=1)
+    assert not d.scan() and d.server.alerts == []
+
+
+def test_a_label_removed_before_the_last_failure_does_not_count(monkeypatch):
+    server = FakeServer(entries=GIVEN_UP)
+    server.unlabelled = [("needs-human", "2026-12-15T13:00:00Z"), ("bug", "2026-12-16T13:00:00Z")]
+    assert scan(server, monkeypatch) == 0 and len(server.alerts) == 1
+
+
 def test_one_alert_names_both_kinds(monkeypatch):
     server = FakeServer(entries=[*GIVEN_UP, entry("blocked", number=10, days=2)])
     server.more_issues = [10]

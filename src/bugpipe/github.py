@@ -116,8 +116,11 @@ _LABEL_TIMES = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      timelineItems(last: 100, itemTypes: LABELED_EVENT) {
-        nodes { ... on LabeledEvent { createdAt label { name } } }
+      timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) {
+        nodes {
+          ... on LabeledEvent { createdAt label { name } }
+          ... on UnlabeledEvent { createdAt label { name } }
+        }
       }
     }
   }
@@ -323,8 +326,11 @@ class GitHub:
         ]
         return max(times, default=None)
 
-    def was_labelled(self, repo: str, n: int, label: str, since: datetime) -> bool:
-        """Whether somebody added the label after this time, also if it is gone again."""
+    def had_label(self, repo: str, n: int, label: str, since: datetime) -> bool:
+        """Whether the label was added or removed after this time.
+
+        So it was there for a while, also if it is gone now or is older than that time.
+        """
         answer = self._graphql(_LABEL_TIMES, repo, n, paginate=False)
         return any(
             e["label"]["name"] == label and datetime.fromisoformat(e["createdAt"]) > since

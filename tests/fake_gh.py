@@ -132,6 +132,7 @@ class FakeServer(FakeGh):
         self.more_issues = []  # numbers, each by another reporter, without comments
         self.more_created = self.issue["created_at"]
         self.labelled = []  # (label, time) of every label that was ever added
+        self.unlabelled = []  # the same for every label that was removed
         self.started = []  # inputs of the workflow runs
         self.enabled = []
         self.alerts = []
@@ -167,8 +168,15 @@ class FakeServer(FakeGh):
         if "states: OPEN" in query:
             return self._open_issues()
         if "LABELED_EVENT" in query:
-            events = [{"createdAt": at, "label": {"name": name}} for name, at in self.labelled]
-            found = events if self._number() == 7 else []
+            # GitHub gives only the types that were asked for, and only fields of `... on` the type.
+            types = re.search(r"itemTypes: \[?([A-Z_, ]+)", query)[1].split(", ")
+            events = [("LABELED_EVENT", "LabeledEvent", *e) for e in self.labelled]
+            events += [("UNLABELED_EVENT", "UnlabeledEvent", *e) for e in self.unlabelled]
+            found = [
+                {"createdAt": at, "label": {"name": name}} if f"... on {kind} " in query else {}
+                for type, kind, name, at in events
+                if type in types and self._number() == 7
+            ]
             return {"data": {"repository": {"issue": {"timelineItems": {"nodes": found}}}}}
         if "TRANSFERRED_EVENT" in query:
             n = self._number()

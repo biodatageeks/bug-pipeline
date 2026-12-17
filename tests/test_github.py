@@ -324,7 +324,7 @@ def test_last_reply():
     assert hub.last_reply(reported_by("carol")) is None
 
 
-def test_was_labelled():
+def test_had_label():
     events = [
         {"createdAt": "2026-12-16T10:00:00Z", "label": {"name": "needs-human"}},
         {"createdAt": "2026-12-17T10:00:00Z", "label": {"name": "bug"}},
@@ -333,9 +333,10 @@ def test_was_labelled():
     hub, gh = github({("POST", "graphql"): answer}, login=None)
 
     def since(day):
-        return hub.was_labelled("formats", 299, "needs-human", datetime(2026, 12, day, tzinfo=UTC))
+        return hub.had_label("formats", 299, "needs-human", datetime(2026, 12, day, tzinfo=UTC))
 
     assert since(16) and not since(17)
+    assert "itemTypes: [LABELED_EVENT, UNLABELED_EVENT]" in " ".join(gh.calls[0][2])
     assert "name=datafusion-bio-formats" in gh.calls[0][2] and "number=299" in gh.calls[0][2]
 
 

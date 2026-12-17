@@ -234,7 +234,7 @@ def _report_stuck(
     given_up = [
         s
         for s in dropped(issues, entries, env.now)
-        if not hub.was_labelled(s.repo, s.number, "needs-human", s.since)
+        if not hub.had_label(s.repo, s.number, "needs-human", s.since)
     ]
     if not waiting and not given_up:
         return
