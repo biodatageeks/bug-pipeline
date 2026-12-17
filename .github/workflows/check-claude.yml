@@ -74,6 +74,11 @@ jobs:
           settings: |
             {"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false,
               "autoAllowBashIfSandboxed": true,
+              "credentials": {
+                "files": [{"path": "~/.claude/.credentials.json", "mode": "deny"}],
+                "envVars": [{"name": "GITHUB_TOKEN", "mode": "deny"}, {"name": "GH_TOKEN", "mode": "deny"},
+                  {"name": "OVERRIDE_GITHUB_TOKEN", "mode": "deny"}, {"name": "DEFAULT_WORKFLOW_TOKEN", "mode": "deny"},
+                  {"name": "INPUT_GITHUB_TOKEN", "mode": "deny"}, {"name": "ALL_INPUTS", "mode": "deny"}]},
               "network": {"strictAllowlist": true, "allowedDomains": ["crates.io", "static.crates.io",
                 "index.crates.io", "pypi.org", "files.pythonhosted.org", "github.com"]}}}
           claude_args: |
