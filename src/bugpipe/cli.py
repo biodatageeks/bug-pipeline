@@ -36,16 +36,21 @@ from bugpipe.github import (
     open_alert,
     run_gh,
     start_triage,
+    start_wheels,
+    wheel_builds,
 )
 from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
 from bugpipe.publish import give_up, publish, skip_reason
 from bugpipe.scan import (
     ASKING_LABELS,
+    WHEELS_AGE,
     check,
     check_running,
+    check_wheels,
     dropped,
     due,
     entries_of,
+    newest_wheels,
     stuck,
     undecided,
 )
@@ -69,6 +74,7 @@ CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 SAVE_ATTEMPTS = 5
 RETRY_SECONDS = (0.5, 3.0)  # a random wait, so that two runs do not collide again
 STARTS_PER_SCAN = 5
+COMMIT_LENGTH = 12  # of each commit in the title of a build; wheels.yml checks it
 
 # Characters in the file that `fetch` writes, and in the issue text within it.
 FETCH_LIMIT = 50_000
@@ -220,7 +226,7 @@ def _true_or_false(value: bool) -> str:
 
 
 def _scan(args: argparse.Namespace, env: Env) -> None:
-    """start a triage for the issues that need one"""
+    """start a triage for the issues that need one, and a build of the wheels if needed"""
     if not _switched_on():
         print("Nothing started: the pipeline is switched off.")
         return
@@ -244,8 +250,27 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
         print("No issue needs a triage.")
     elif len(found) > STARTS_PER_SCAN:
         print(f"{len(found) - STARTS_PER_SCAN} more issues are left for the next scan.")
+    _build_wheels(hub, env)
     _report_stuck(hub, issues, entries, env)
-    _keep_schedules_alive(env)
+    _keep_schedule_alive(env)
+
+
+def _build_wheels(hub: GitHub, env: Env) -> None:
+    """Start wheels.yml if the newest commits have no wheels. A failed request stops nothing."""
+    try:
+        commits = " ".join(hub.newest_commit(repo)[:COMMIT_LENGTH] for repo in ISSUE_REPOS)
+        builds = wheel_builds(env.runner, env.now - WHEELS_AGE)
+        title = f"wheels {commits}"  # the `run-name` of wheels.yml
+        last = newest_wheels(builds)
+        names = artifact_names(env.runner, last.id) if last and last.title == title else set()
+        needed, reason = check_wheels(title, builds, "wheel-upstream" in names, env.now)
+        if needed:
+            start_wheels(env.runner, commits)
+    except GhError as e:
+        # GitHub shows this line on the page of the run. The error holds no text of others.
+        print(f"::warning::{alert.NOT_CHECKED}: {e}")
+        return
+    print(f"{'Building wheels' if needed else 'Wheels not built'}: {reason}.")
 
 
 def _report_stuck(
@@ -267,14 +292,13 @@ def _report_stuck(
         )
 
 
-def _keep_schedules_alive(env: Env) -> None:
-    """GitHub disables the timers of a repository after 60 days without activity.
+def _keep_schedule_alive(env: Env) -> None:
+    """GitHub disables the timer of scan.yml after 60 days without activity.
 
     One scan a day falls into these ten minutes, or none if GitHub is late.
     """
     if env.now.hour == 3 and 30 <= env.now.minute < 40:
-        for file in ("scan.yml", "wheels.yml"):
-            enable_workflow(env.runner, file)
+        enable_workflow(env.runner, "scan.yml")
 
 
 def _triage_since() -> datetime:

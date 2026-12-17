@@ -1,16 +1,24 @@
 name: wheels
+# scan.yml finds the runs for the newest commits by this name.
+run-name: wheels ${{ inputs.commits }}
 
 # Wheels of polars-bio for the reproduction scripts to run against:
 #   wheel-master    polars-bio master as it is
 #   wheel-upstream  polars-bio master re-pinned to the newest commits of
 #                   datafusion-bio-formats and datafusion-bio-functions
 # Each artifact holds the wheel and commits.json (polars_bio, formats, functions).
+#
+# There is no timer. scan.yml starts this when the newest wheels are not of the newest
+# commits of the three repos, or are 5 days old. If a run failed or has no wheel-upstream,
+# it waits for 6 hours before it builds the same commits again.
 
 on:
-  schedule:
-    # Not at the full hour, when GitHub is busy and delays or skips timers.
-    - cron: "17 */6 * * *"
   workflow_dispatch:
+    inputs:
+      commits:
+        description: Leave this empty. scan.yml writes here which commits are the newest
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -30,7 +38,24 @@ env:
   FUNCTIONS_URL: https://github.com/biodatageeks/datafusion-bio-functions.git
 
 jobs:
+  # The input is only for the name of the run. The other jobs build what is newest then.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the commits in the name of this run
+        env:
+          COMMITS: ${{ inputs.commits }}
+        run: |
+          commits='^([0-9a-f]{12} [0-9a-f]{12} [0-9a-f]{12})?$'
+          if ! [[ $COMMITS =~ $commits ]]; then
+            echo "The input must be empty, or the first 12 characters of three commits."
+            exit 1
+          fi
+
   master:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -91,8 +116,10 @@ jobs:
           retention-days: 7
 
   # A change in the upstream repos (an API that moved, a crate that was renamed)
-  # shows up here as a red job; that must not fail the workflow.
+  # shows up here as a red job; that must not fail the workflow. scan.yml sees that
+  # the artifact is missing.
   upstream:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     continue-on-error: true

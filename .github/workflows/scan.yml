@@ -2,7 +2,11 @@ name: scan
 
 # Starts triage.yml for every issue in the three repos that needs a triage, and
 # opens an issue here if triages have been waiting for Claude or a wheel for a day,
-# or if one was given up and nobody was told.
+# or if one was given up and nobody was told. It also starts wheels.yml when the
+# wheels must be built (see there).
+#
+# Home Assistant on the maintainer's Raspberry Pi starts this every 10 minutes
+# (docs/setup.md). The timer below is the fallback: GitHub is often many hours late.
 
 on:
   schedule:
@@ -28,7 +32,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: write # starts triage.yml, and enables the timers once a day
+      actions: write # starts triage.yml and wheels.yml, and enables the timer once a day
       issues: write # opens an issue in this repository when triage is stuck
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +45,7 @@ jobs:
       # On its own, because it builds the package and no token may be around then.
       - name: Install bugpipe
         run: uv sync --locked --no-dev --project bug-pipeline
-      - name: Start a triage for each issue that needs one
+      - name: Start a triage for each issue that needs one, and a build of the wheels if needed
         env:
           GH_TOKEN: ${{ github.token }}
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}

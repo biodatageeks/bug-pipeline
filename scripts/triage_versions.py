@@ -74,6 +74,8 @@ def polars_bio(out: Path) -> dict:
     here = os.environ["GITHUB_REPOSITORY"]
     newest = run(
         *("gh", "run", "list", "--repo", here, "--workflow", "wheels.yml", "--branch", "main"),
+        # A pull request can bring its own wheels.yml, also from a branch of a fork called main.
+        *("--event", "workflow_dispatch"),  # only with write access
         *("--status", "success", "--limit", "1", "--json", "databaseId", "--jq", ".[].databaseId"),
     )
     names = []

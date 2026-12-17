@@ -22,6 +22,15 @@ def failure(code, stderr, stdout=""):
 # What GitHub answers when there is nothing to say (HTTP 204).
 NO_CONTENT = subprocess.CompletedProcess(["gh"], 0, "", "")
 
+# The newest commit of each repository.
+HEADS = {
+    "polars-bio": "a1" * 20,
+    "datafusion-bio-formats": "b2" * 20,
+    "datafusion-bio-functions": "c3" * 20,
+}
+# How a run of wheels.yml for them is called.
+WHEELS = "wheels a1a1a1a1a1a1 b2b2b2b2b2b2 c3c3c3c3c3c3"
+
 
 class FakeGh:
     """Answers `gh api` calls from a table of (method, path) and records every call.
@@ -109,7 +118,8 @@ class FakeServer(FakeGh):
     a number, reading the issue gives that other issue, as GitHub does after a
     transfer. `poster` is the account that posts. `alerts` are the issues of
     bug-pipeline itself, and `enabled` the workflows that were enabled. `runs` are
-    the runs of triage.yml, see `triage_run`.
+    the runs of triage.yml, see `triage_run`, and `builds` those of wheels.yml, see
+    `build`. At first there is one that worked, for the newest commits, which are `heads`.
     """
 
     LOGIN = "bug-pipeline[bot]"
@@ -142,6 +152,9 @@ class FakeServer(FakeGh):
         self.enabled = []
         self.alerts = []
         self.runs = []
+        self.heads = dict(HEADS)
+        self.builds = []
+        self.build(WHEELS)
         self.state = None if entries is None else json.dumps(entries)
         self.version = 1
         self.failures = defaultdict(list)
@@ -168,13 +181,27 @@ class FakeServer(FakeGh):
         )
         return id
 
-    def _triage_runs(self, query):
+    def build(
+        self, title, conclusion="success", at="2026-12-17T05:00:00Z", ended=None,
+        event="workflow_dispatch", branch="main", status="completed",
+        artifacts=("wheel-master", "wheel-upstream"), expired=(),
+    ):
+        """A run of wheels.yml."""
+        self.builds.append(
+            {"id": len(self.builds) + 500, "artifacts": artifacts, "expired": expired,
+             "display_title": title, "created_at": at, "run_started_at": at, "updated_at": ended or at,
+             "event": event, "head_branch": branch, "status": status,
+             "conclusion": conclusion if status == "completed" else None}
+        )
+
+    def _listed(self, runs, query):
         """GitHub gives the newest first, here one on each page."""
         found = [
-            {"id": r["id"], "display_title": r["display_title"]}
-            for r in sorted(self.runs, key=lambda r: r["created_at"], reverse=True)
+            {k: v for k, v in r.items() if k not in ("artifacts", "expired")}
+            for r in sorted(runs, key=lambda r: r["created_at"], reverse=True)
             if query.get("event", [r["event"]]) == [r["event"]]
             and query.get("status", [r["status"]]) == [r["status"]]
+            and ("branch" not in query or query["branch"] == [r["head_branch"]])
             and r["created_at"][:10] >= query["created"][0].removeprefix(">=")
         ]
         return pages({"workflow_runs": []}, *[{"workflow_runs": [r]} for r in found])
@@ -242,6 +269,10 @@ class FakeServer(FakeGh):
             ]
             refs = {"closedByPullRequestsReferences": {"nodes": nodes}}
             return pages({"data": {"repository": {"issue": refs}}})
+        if method == "GET" and (head := re.fullmatch(r"repos/biodatageeks/([^/]+)/commits/(\w+)", path)):
+            # HEAD is the default branch.
+            assert head[2] == ("master" if head[1] == "polars-bio" else "HEAD")
+            return {"sha": self.heads[head[1]], "commit": {"message": "::error::a stranger's text"}}
         if path.startswith("repos/biodatageeks/bug-pipeline/"):
             return self._state(method, path, payload)
         return self._issue(method, path, payload)
@@ -276,13 +307,20 @@ class FakeServer(FakeGh):
         if method == "POST" and path.endswith("/actions/workflows/triage.yml/dispatches"):
             self.started.append(payload)
             return NO_CONTENT
+        if method == "POST" and path.endswith("/actions/workflows/wheels.yml/dispatches"):
+            assert set(payload) == {"ref", "inputs"} and payload["ref"] == "main"
+            assert set(payload["inputs"]) == {"commits"}
+            self.build(f"wheels {payload['inputs']['commits']}", status="queued")
+            return NO_CONTENT
         if method == "PUT" and (name := re.search(r"/actions/workflows/([^/]+)/enable$", path)):
             self.enabled.append(name[1])
             return NO_CONTENT
         if method == "GET" and "/actions/workflows/triage.yml/runs?" in path:
-            return self._triage_runs(parse_qs(urlsplit(path).query))
+            return self._listed(self.runs, parse_qs(urlsplit(path).query))
+        if method == "GET" and "/actions/workflows/wheels.yml/runs?" in path:
+            return self._listed(self.builds, parse_qs(urlsplit(path).query))
         if method == "GET" and (run := re.search(r"/actions/runs/([0-9]+)/artifacts\?", path)):
-            (found,) = [r for r in self.runs if str(r["id"]) == run[1]]
+            (found,) = [r for r in self.runs + self.builds if str(r["id"]) == run[1]]
             return {
                 "artifacts": [
                     {"name": name, "expired": name in found["expired"]} for name in found["artifacts"]

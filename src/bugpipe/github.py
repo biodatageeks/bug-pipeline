@@ -168,6 +168,18 @@ class OpenIssue:
 
 
 @dataclass(frozen=True)
+class Build:
+    """A run of wheels.yml."""
+
+    id: int  # of the run
+    title: str  # says which commits it is for
+    running: bool  # or waiting
+    worked: bool
+    started: datetime
+    ended: datetime  # means nothing while it is running
+
+
+@dataclass(frozen=True)
 class Comment:
     id: int
     author: str
@@ -207,9 +219,17 @@ def api(runner: Runner, method: str, path: str, payload: Any = None) -> Any:
 
 def start_triage(runner: Runner, repo: str, number: int) -> None:
     """Start the triage workflow for one issue. `repo` is a short name."""
-    path = f"repos/{PIPELINE_REPO}/actions/workflows/triage.yml/dispatches"
     # The inputs of a workflow are strings.
-    inputs = {"repo": repo, "number": str(number), "dry_run": "false"}
+    _start(runner, "triage.yml", {"repo": repo, "number": str(number), "dry_run": "false"})
+
+
+def start_wheels(runner: Runner, commits: str) -> None:
+    """Start a build of the wheels. The commits become a part of its title."""
+    _start(runner, "wheels.yml", {"commits": commits})
+
+
+def _start(runner: Runner, file: str, inputs: dict[str, str]) -> None:
+    path = f"repos/{PIPELINE_REPO}/actions/workflows/{file}/dispatches"
     payload = json.dumps({"ref": "main", "inputs": inputs})
     # GitHub may answer with an empty text, which is not JSON.
     _call(runner, path, ["api", "--method", "POST", path, "--input", "-"], payload)
@@ -222,17 +242,41 @@ def enable_workflow(runner: Runner, file: str) -> None:
 
 
 def finished_triages(runner: Runner, title: str, since: datetime) -> list[int]:
-    """The ids of the finished runs of triage.yml with this title, the newest first.
+    """The ids of the finished runs of triage.yml with this title, the newest first."""
+    runs = _runs(runner, "triage.yml", "status=completed", since)
+    return [r["id"] for r in runs if r["display_title"] == title]
+
+
+def wheel_builds(runner: Runner, since: datetime) -> list[Build]:
+    """The runs of wheels.yml on main since that day, the newest first.
+
+    Triage takes no wheels of other branches.
+    """
+    return [
+        Build(
+            id=r["id"],
+            title=r["display_title"],
+            running=r["status"] != "completed",
+            worked=r["conclusion"] == "success",
+            started=datetime.fromisoformat(r["run_started_at"]),
+            ended=datetime.fromisoformat(r["updated_at"]),
+        )
+        for r in _runs(runner, "wheels.yml", "branch=main", since)
+    ]
+
+
+def _runs(runner: Runner, file: str, only: str, since: datetime) -> list[dict[str, Any]]:
+    """The runs of a workflow since that day, the newest first.
 
     Only those that somebody with write access started: a pull request can bring its own
-    triage.yml, and so a run with any title and any artifacts.
+    copy of the workflow, and so a run with any title and any artifacts.
     """
     path = (
-        f"repos/{PIPELINE_REPO}/actions/workflows/triage.yml/runs"
-        f"?event=workflow_dispatch&status=completed&created=%3E%3D{since:%Y-%m-%d}&per_page=100"
+        f"repos/{PIPELINE_REPO}/actions/workflows/{file}/runs"
+        f"?event=workflow_dispatch&{only}&created=%3E%3D{since:%Y-%m-%d}&per_page=100"
     )
     pages = _run(runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
-    return [r["id"] for page in pages for r in page["workflow_runs"] if r["display_title"] == title]
+    return [r for page in pages for r in page["workflow_runs"]]
 
 
 def artifact_names(runner: Runner, run: int) -> set[str]:
@@ -306,6 +350,11 @@ class GitHub:
             return self._repos[repo]
         except KeyError:
             raise ValueError(f"unknown repo {repo!r}") from None
+
+    def newest_commit(self, repo: str) -> str:
+        """The commit that wheels.yml builds: master of polars-bio, else the default branch."""
+        branch = "master" if repo == "polars-bio" else "HEAD"
+        return api(self._runner, "GET", f"repos/{self._full_name(repo)}/commits/{branch}")["sha"]
 
     def issue(self, repo: str, n: int) -> Issue:
         path = f"repos/{self._full_name(repo)}"

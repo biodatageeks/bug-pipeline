@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from fake_gh import WHEELS
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 WORKFLOWS = {
@@ -413,10 +415,49 @@ def test_scan():
 
 def test_the_timers_avoid_the_busy_minutes():
     """GitHub delays or skips timers, above all those at a full hour."""
-    for name, hours in (("scan.yml", "*"), ("wheels.yml", "*/6")):
-        ((minutes, found, *days),) = [t["cron"].split() for t in triggers(name)["schedule"]]
-        assert found == hours and days == ["*", "*", "*"]
-        assert all(m.isdigit() and int(m) % 2 and 5 < int(m) < 58 for m in minutes.split(","))
+    timers = [t for name in WORKFLOWS for t in (triggers(name).get("schedule") or [])]
+    ((minutes, *rest),) = [t["cron"].split() for t in timers]  # that of scan.yml
+    assert rest == ["*", "*", "*", "*"]
+    assert all(m.isdigit() and int(m) % 2 and 5 < int(m) < 58 for m in minutes.split(","))
+
+
+# --- wheels.yml ---
+
+
+def test_wheels_are_built_by_the_scan_or_by_hand():
+    assert set(triggers("wheels.yml")) == {"workflow_dispatch"}
+    ((name, commits),) = triggers("wheels.yml")["workflow_dispatch"]["inputs"].items()
+    assert name == "commits" and commits["default"] == "" and not commits.get("required")
+    # The scan finds a run by this name.
+    assert WORKFLOWS["wheels.yml"]["run-name"] == "wheels ${{ inputs.commits }}"
+    # It is used for nothing else, apart from the check.
+    jobs = dict(WORKFLOWS["wheels.yml"]["jobs"])
+    assert jobs.pop("check")["permissions"] == {}
+    assert "inputs" not in json.dumps(jobs)
+    assert {job["needs"] for job in jobs.values()} == {"check"}
+
+
+@pytest.mark.parametrize(
+    "commits, good",
+    [
+        ("", True),
+        (WHEELS.removeprefix("wheels "), True),
+        ("a1a1a1a1a1a1", False),
+        ("a1a1a1a1a1a1 b2b2b2b2b2b2 c3c3c3c3c3cg", False),
+        ("a1a1a1a1a1a1 b2b2b2b2b2b2 c3c3c3c3c3c3\n::error::x", False),
+        ("$(touch x) b2b2b2b2b2b2 c3c3c3c3c3c3", False),
+    ],
+)
+def test_the_commits_of_a_build_are_checked(commits, good, tmp_path):
+    (step,) = WORKFLOWS["wheels.yml"]["jobs"]["check"]["steps"]
+    assert step["env"] == {"COMMITS": "${{ inputs.commits }}"}
+    done = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=tmp_path, env={"PATH": os.environ["PATH"], "COMMITS": commits},
+        capture_output=True, text=True,
+    )
+    assert (done.returncode == 0) == good
+    assert "error" not in done.stdout + done.stderr and list(tmp_path.glob("x")) == []
 
 
 # --- prompts ---
@@ -1109,6 +1150,7 @@ def lookups(bench, functions):
         shutil.copytree(bench / "datafusion-bio-functions.git", bench / f"{name}.git")
     subprocess.run(["git", "-C", bench / "polars-bio.git", "tag", "0.38.0"], check=True)
     commits = json.dumps({"polars_bio": "b" * 40, "formats": "v1.17.1", "functions": "c" * 40})
+    foreign = commits.replace("b" * 40, "e" * 40)
     fake(bench / "bin", "curl", """echo '{"info": {"version": "0.38.0"}}'""")
     fake(
         bench / "bin",
@@ -1116,7 +1158,11 @@ def lookups(bench, functions):
         f"""
 case "$*" in
   *releases/latest*) echo v0.27.2 ;;
-  "run list"*) echo "$WHEEL_RUN" ;;
+  "run list"*"--branch main "*"--event workflow_dispatch "*) echo "$WHEEL_RUN" ;;
+  # The newest one is of a pull request, from a branch of a fork that is called main.
+  "run list"*) echo 66 ;;
+  *runs/66/artifacts*) echo wheel-master ;;
+  "run download 66 "*) touch "${{!#}}/p.whl"; echo '{foreign}' >"${{!#}}/commits.json" ;;
   *runs/77/artifacts*) echo wheel-master ;;
   "run download 77 "*"--name wheel-master "*) touch "${{!#}}/p.whl"; echo '{commits}' >"${{!#}}/commits.json" ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
@@ -1196,6 +1242,15 @@ def test_a_release_whose_source_cannot_be_read(bench, lookups):
     assert triage_versions(bench, "polars-bio")["release"] == {"polars-bio": "0.38.0"}
     shutil.rmtree(bench / "out")
     assert triage_versions(bench, "functions")["release"] == {"functions": "v0.27.2"}
+
+
+@pytest.mark.parametrize("wheel_run, code", [("77", 0), ("", 1)])
+def test_no_wheels_from_a_pull_request(wheel_run, code, bench, lookups):
+    """Anybody can open one that brings its own wheels.yml and is built from a branch main."""
+    done = run_triage_versions(bench, "polars-bio", wheel_run)
+    assert done.returncode == code
+    assert "e" * 40 not in done.stdout
+    assert ("b" * 40 in done.stdout) == (code == 0)
 
 
 @pytest.mark.parametrize("problem", ["no run", "no artifact", "no file"])

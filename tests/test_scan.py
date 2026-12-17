@@ -3,9 +3,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from bugpipe.config import Config
-from bugpipe.github import OpenIssue
+from bugpipe.github import Build, OpenIssue
 from bugpipe.limits import Entry
-from bugpipe.scan import check, check_running, due, dropped, stuck, undecided
+from bugpipe.scan import check, check_running, check_wheels, due, dropped, stuck, undecided
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 SINCE = NOW - timedelta(days=10)
@@ -290,3 +290,50 @@ def test_replies_are_needed_only_when_they_decide():
     assert not needed(asked, done, entry("started", hours=1))
     assert not needed(asked, *[entry("started", days=n) for n in (1, 2, 3)])
     assert not needed(asked, done, *[entry("done", number=n, hours=1) for n in (1, 2, 3)])
+
+
+# --- the wheels ---
+
+
+def build(title="wheels x", running=False, worked=True, started=ago(hours=8), ended=ago(hours=7)):
+    return Build(1, title, running, worked, started, ended)
+
+
+@pytest.mark.parametrize(
+    "builds, needed",
+    [
+        ([], True),
+        ([build()], False),
+        ([build("wheels y")], True),
+        ([build("wheels")], True),
+        ([build("wheels y", running=True, worked=False)], False),
+        ([build(started=ago(days=5) + SECOND)], False),
+        ([build(started=ago(days=5))], True),
+        ([build(worked=False, ended=ago(hours=6) + SECOND)], False),
+        ([build(worked=False, ended=ago(hours=6))], True),
+        ([build("wheels y", worked=False)], True),
+        # The newest come first. One that worked counts also after one that failed.
+        ([build(worked=False), build()], False),
+        ([build(worked=False, ended=ago(hours=1)), build(started=ago(days=6))], False),
+        # Triage takes the newest one that worked.
+        ([build("wheels y"), build()], True),
+        ([build("wheels y", worked=False), build()], False),
+        ([build(), build("wheels y")], False),
+    ],
+)
+def test_check_wheels(builds, needed):
+    assert check_wheels("wheels x", builds, True, NOW).due == needed
+
+
+@pytest.mark.parametrize(
+    "builds, needed",
+    [
+        ([build()], True),
+        ([build(ended=ago(hours=6))], True),
+        ([build(ended=ago(hours=6) + SECOND)], False),
+        ([build(worked=False, ended=ago(hours=1)), build()], False),
+        ([build("wheels y", running=True), build()], False),
+    ],
+)
+def test_check_wheels_without_the_one_for_upstream(builds, needed):
+    assert check_wheels("wheels x", builds, False, NOW).due == needed

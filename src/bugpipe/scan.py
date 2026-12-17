@@ -1,17 +1,21 @@
-"""Which issues need a triage now."""
+"""Which issues need a triage now, and whether the wheels must be built."""
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import NamedTuple
 
 from bugpipe.config import Config
-from bugpipe.github import OpenIssue
+from bugpipe.github import Build, OpenIssue
 from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
 
 # A run that started longer ago than this will not finish any more.
 RUN_TIME = timedelta(hours=6)
 # An issue that waits longer than this for Claude or a wheel needs a person.
 STUCK_TIME = timedelta(hours=24)
+# Wheels are built again at this age. GitHub keeps them for 7 days.
+WHEELS_AGE = timedelta(days=5)
+# After a build that did not work, the same commits are left alone for this time.
+WHEELS_PAUSE = timedelta(hours=6)
 
 REPLIED = "the reporter replied"
 # With one of these labels, the last triage may have asked the reporter for a reply.
@@ -165,3 +169,32 @@ def check(
     if asked and reply and reply > last.at:
         return Answer(True, REPLIED)
     return Answer(False, "the issue was triaged already")
+
+
+def newest_wheels(builds: list[Build]) -> Build | None:
+    """The build whose wheels a triage takes. `builds` has the newest first."""
+    return next((b for b in builds if b.worked), None)
+
+
+def check_wheels(title: str, builds: list[Build], upstream: bool, now: datetime) -> Answer:
+    """Whether to build the wheels, and why or why not.
+
+    `title` is that of a build for the newest commits. `builds` are those of the last
+    WHEELS_AGE, the newest first. `upstream`: the newest one that worked has a wheel for
+    upstream. A build works also without it, and then bugs that are fixed there look open.
+    """
+    if any(b.running for b in builds):
+        return Answer(False, "a build is waiting or running")
+    last = newest_wheels(builds)
+    current = last if last and last.title == title and now - last.started < WHEELS_AGE else None
+    if current and upstream:
+        return Answer(False, "the newest wheels are of the newest commits")
+    # Also one that was cancelled: GitHub does that to a build that takes too long.
+    failed = [b for b in builds if b.title == title and not b.worked]
+    if any(now - b.ended < WHEELS_PAUSE for b in failed):
+        return Answer(False, "a build of the newest commits did not work less than 6 hours ago")
+    if current and now - current.ended < WHEELS_PAUSE:
+        return Answer(False, "less than 6 hours ago there was a build without a wheel for upstream")
+    if current:
+        return Answer(True, "there is no wheel for upstream")
+    return Answer(True, "there are none, or the newest are old or of other commits")

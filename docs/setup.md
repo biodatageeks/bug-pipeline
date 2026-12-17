@@ -43,7 +43,15 @@ The secrets exist in this repository only, never in the three source repositorie
   `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`.
 - `master` of `datafusion-bio-formats` is protected: one approval, no force push, no deletion. Admins can bypass it.
   Its release workflow pushes the version change to `master` with the workflow's own token, and that push is now refused.
-- No workflow of the pipeline is stored there. Issues are found by the timer in this repository.
+- No workflow of the pipeline is stored there. Issues and new commits are found by `scan.yml` in this repository.
+
+## What starts the scans
+
+Home Assistant on the maintainer's Raspberry Pi starts `scan.yml` every 10 minutes through `workflow_dispatch`, because
+GitHub's timers are many hours late for this organization. Its fine-grained token has only Actions: read and write, and
+only on this repository. GitHub's own timer in `scan.yml` is the fallback.
+
+`wheels.yml` has no timer. The scan starts it when it is needed, so nothing is built while the pipeline is switched off.
 
 ## Codex
 
@@ -56,7 +64,6 @@ the App, see [check-results.md](check-results.md). Triage does not use Codex.
 gh variable set PIPELINE_ENABLED -R biodatageeks/bug-pipeline --body false
 ```
 
-To keep the pipeline away from one issue, give that issue the label `pipeline:skip`.
+Then a scan does nothing, also one that Home Assistant starts, and no wheels are built.
 
-While the pipeline is switched on, `scan.yml` enables its own timer and the one of `wheels.yml` once a day. So it does not
-help for long to disable one of them in the settings.
+To keep the pipeline away from one issue, give that issue the label `pipeline:skip`.

@@ -6,11 +6,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from bugpipe import cli
+from bugpipe.alert import NOT_CHECKED
 from bugpipe.cli import main
 from bugpipe.comment import MARKER, REPLACED
 from bugpipe.config import load_config
 from bugpipe.verdict import ISSUE_REPOS, ReadResult
-from fake_gh import FakeServer, http_error
+from fake_gh import WHEELS, FakeServer, http_error
 from test_workflows import INIT, REFUSAL, claude_answer
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
@@ -1449,6 +1450,7 @@ def test_give_up_leaves_a_skipped_or_transferred_issue_alone(change):
 # --- scan ---
 
 OLD = "2026-12-01T00:00:00Z"
+NO_BUILD = "Wheels not built: the newest wheels are of the newest commits.\n"
 
 
 def scan(server, monkeypatch, since="2026-12-10T00:00:00Z", now=NOW):
@@ -1462,7 +1464,7 @@ def test_scan_starts_a_triage(monkeypatch, capsys, outputs):
     path = "repos/biodatageeks/bug-pipeline/actions/workflows/triage.yml/dispatches"
     inputs = {"repo": "polars-bio", "number": "7", "dry_run": "false"}
     assert server.writes == [("POST", path, {"ref": "main", "inputs": inputs})]
-    assert capsys.readouterr().out == "Started polars-bio 7: it is new.\n"
+    assert capsys.readouterr().out == "Started polars-bio 7: it is new.\n" + NO_BUILD
     assert outputs() == {}
 
 
@@ -1470,7 +1472,7 @@ def test_scan_finds_nothing(monkeypatch, capsys):
     server = FakeServer(entries=[entry("done", days=1)])
     assert scan(server, monkeypatch) == 0
     assert server.writes == []
-    assert capsys.readouterr().out == "No issue needs a triage.\n"
+    assert capsys.readouterr().out == "No issue needs a triage.\n" + NO_BUILD
 
 
 def test_scan_starts_at_most_five(monkeypatch, capsys):
@@ -1478,7 +1480,7 @@ def test_scan_starts_at_most_five(monkeypatch, capsys):
     server.more_issues = range(10, 20)
     assert scan(server, monkeypatch) == 0
     assert [s["inputs"]["number"] for s in server.started] == ["7", "10", "11", "12", "13"]
-    assert capsys.readouterr().out.endswith("\n6 more issues are left for the next scan.\n")
+    assert "\n6 more issues are left for the next scan.\n" in capsys.readouterr().out
 
 
 def test_scan_takes_an_old_issue_that_was_transferred_lately(monkeypatch):
@@ -1576,7 +1578,7 @@ def test_scan_goes_on_when_the_comments_of_an_issue_cannot_be_read(monkeypatch, 
     assert scan(server, monkeypatch) == 0
     assert capsys.readouterr().out == (
         "Left out polars-bio 7: its comments could not be read.\n"
-        "Started polars-bio 10: it is new.\n"
+        "Started polars-bio 10: it is new.\n" + NO_BUILD
     )
 
 
@@ -1922,5 +1924,174 @@ def test_scan_keeps_the_schedules_alive_once_a_day(monkeypatch):
     server = FakeServer(entries=[entry("done")])
     for minute in range(7, 24 * 60, 10):  # the minutes of the timer
         assert scan(server, monkeypatch, now=datetime(2026, 12, 18, tzinfo=UTC) + timedelta(minutes=minute)) == 0
-    assert server.enabled == ["scan.yml", "wheels.yml"]
+    assert server.enabled == ["scan.yml"]
     assert server.entries == [entry("done")]
+
+
+# --- scan builds the wheels ---
+
+
+def build(**run):
+    """A server with one run of wheels.yml."""
+    server = FakeServer(entries=[entry("done")])
+    server.builds.clear()
+    server.build(**{"title": WHEELS, "at": "2026-12-17T11:00:00Z"} | run)
+    return server
+
+
+def builds_started(server, monkeypatch, now=NOW):
+    before = len(server.builds)
+    assert scan(server, monkeypatch, now=now) == 0
+    return [b["display_title"] for b in server.builds[before:]]
+
+
+def test_scan_builds_the_first_wheels(monkeypatch, capsys):
+    server = FakeServer(entries=[entry("done")])
+    server.builds.clear()
+    assert builds_started(server, monkeypatch) == [WHEELS]
+    assert server.writes == [
+        (
+            "POST",
+            "repos/biodatageeks/bug-pipeline/actions/workflows/wheels.yml/dispatches",
+            {"ref": "main", "inputs": {"commits": WHEELS.removeprefix("wheels ")}},
+        )
+    ]
+    assert capsys.readouterr().out == (
+        "No issue needs a triage.\n"
+        "Building wheels: there are none, or the newest are old or of other commits.\n"
+    )
+    assert builds_started(server, monkeypatch) == []  # it is waiting
+
+
+@pytest.mark.parametrize("repo", ["polars-bio", "datafusion-bio-formats", "datafusion-bio-functions"])
+def test_scan_builds_wheels_when_one_repo_changed(repo, monkeypatch):
+    server = build()
+    assert builds_started(server, monkeypatch) == []
+    server.heads[repo] = "d4" * 20
+    (title,) = builds_started(server, monkeypatch)
+    assert title != WHEELS and "d4d4d4d4d4d4" in title
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"title": "wheels"},  # started by hand
+        {"title": "wheels a1a1a1a1a1a1 b2b2b2b2b2b2 d4d4d4d4d4d4", "conclusion": "failure"},
+        {"branch": "other"},  # triage does not take its wheels
+        {"event": "pull_request"},  # anybody can choose the title, and call a branch main
+        {"event": "pull_request", "status": "in_progress"},
+        {"event": "pull_request", "conclusion": "failure"},
+        {"at": "2026-12-12T11:59:00Z"},
+        {"conclusion": "failure", "at": "2026-12-17T04:00:00Z", "ended": "2026-12-17T05:59:00Z"},
+    ],
+)
+def test_scan_builds_wheels_also_with_a_run_that_does_not_count(run, monkeypatch):
+    assert builds_started(build(**run), monkeypatch) == [WHEELS]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"title": "wheels", "status": "in_progress"},  # started by hand
+        {"title": "wheels d4d4d4d4d4d4 b2b2b2b2b2b2 c3c3c3c3c3c3", "status": "queued"},
+        {"at": "2026-12-12T12:01:00Z"},
+        {"conclusion": "failure", "at": "2026-12-17T04:10:00Z", "ended": "2026-12-17T06:01:00Z"},
+        {"conclusion": "cancelled"},
+    ],
+)
+def test_scan_builds_no_wheels(run, monkeypatch):
+    server = build(**run)
+    for n in range(3):  # newer runs, so that this one is on a later page
+        server.build(f"wheels {n}", "cancelled", at="2026-12-17T11:30:00Z")
+    assert builds_started(server, monkeypatch) == []
+
+
+def test_a_pull_request_that_claims_the_newest_commits_stops_no_build(monkeypatch):
+    server = build(title="wheels d4d4d4d4d4d4 b2b2b2b2b2b2 c3c3c3c3c3c3", at="2026-12-17T05:00:00Z")
+    server.build(WHEELS, at="2026-12-17T11:00:00Z", event="pull_request")
+    assert builds_started(server, monkeypatch) == [WHEELS]
+
+
+@pytest.mark.parametrize(
+    "run, count",
+    [
+        ({}, 0),
+        ({"artifacts": ["wheel-master"]}, 1),
+        ({"expired": ["wheel-upstream"]}, 1),
+        ({"artifacts": ["wheel-master"], "ended": "2026-12-17T06:01:00Z"}, 0),
+    ],
+)
+def test_wheels_without_the_one_for_upstream_are_built_again(run, count, monkeypatch):
+    server = build(**{"at": "2026-12-17T05:00:00Z", "ended": "2026-12-17T05:30:00Z"} | run)
+    assert builds_started(server, monkeypatch) == [WHEELS] * count
+
+
+def test_wheels_of_a_branch_that_was_set_back_are_built_again(monkeypatch):
+    """Triage takes the newest ones, which are those of the commits that are gone."""
+    server = build(at="2026-12-17T05:00:00Z")
+    server.build("wheels d4d4d4d4d4d4 b2b2b2b2b2b2 c3c3c3c3c3c3", at="2026-12-17T11:00:00Z")
+    assert builds_started(server, monkeypatch) == [WHEELS]
+
+
+@pytest.mark.parametrize(
+    "broken", [{"conclusion": "failure"}, {"conclusion": "success", "artifacts": ["wheel-master"]}]
+)
+def test_a_broken_build_is_tried_four_times_a_day(broken, monkeypatch):
+    server = build(title="wheels")
+    count = 0
+    for minute in range(0, 24 * 60, 10):
+        now = NOW + timedelta(minutes=minute)
+        if builds_started(server, monkeypatch, now=now):
+            count += 1
+            times = dict.fromkeys(("created_at", "run_started_at", "updated_at"), now.isoformat())
+            server.builds[-1] |= {"status": "completed"} | broken | times
+    assert count == 4
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        ("GET", "/polars-bio/commits/"),
+        ("GET", "/datafusion-bio-formats/commits/"),
+        ("GET", "/datafusion-bio-functions/commits/"),
+        ("GET", "/wheels.yml/runs"),
+        ("POST", "/wheels.yml/dispatches"),
+    ],
+)
+def test_scan_goes_on_when_it_cannot_build_wheels(request_, monkeypatch, capsys):
+    server = FakeServer(entries=[entry("blocked", days=2)])
+    server.builds.clear()
+    server.failures[request_] = [http_error(502, "::error::Bad Gateway")]
+    assert scan(server, monkeypatch, now=NOW.replace(hour=3, minute=37) + timedelta(days=1)) == 0
+    assert len(server.started) == 1 and server.builds == []
+    assert len(server.alerts) == 1 and server.enabled == ["scan.yml"]
+    assert_one_warning(capsys.readouterr().out)
+    assert builds_started(server, monkeypatch) == [WHEELS]
+
+
+def assert_one_warning(text):
+    (line,) = [x for x in text.splitlines() if "heels" in x]
+    start = f"::warning::{NOT_CHECKED}: gh api failed with exit code 1 (HTTP 502): "
+    assert line.startswith(start)
+    assert re.fullmatch(r"repos/biodatageeks/[\w/.?&=%-]+", line.removeprefix(start))
+
+
+def test_scan_goes_on_when_it_cannot_see_the_artifacts(monkeypatch, capsys):
+    server = build(at="2026-12-17T05:00:00Z", artifacts=["wheel-master"])
+    server.failures["GET", "/artifacts"] = [http_error(502, "::error::Bad Gateway")]
+    assert builds_started(server, monkeypatch) == []
+    assert_one_warning(capsys.readouterr().out)
+    assert builds_started(server, monkeypatch) == [WHEELS]
+
+
+def test_triages_start_before_the_wheels(monkeypatch):
+    server = FakeServer()
+    server.builds.clear()
+    assert scan(server, monkeypatch) == 0
+    assert [path.split("/")[-2] for _, path, _ in server.writes] == ["triage.yml", "wheels.yml"]
+
+
+def test_the_alert_says_where_to_look_when_there_are_no_wheels(monkeypatch):
+    server = FakeServer(entries=[entry("blocked", days=2)])
+    assert scan(server, monkeypatch) == 0
+    assert f"`{NOT_CHECKED}`" in server.alerts[0]["body"]

@@ -6,7 +6,11 @@ Status: under construction. Triage is not live: nothing runs on issues unless a 
 
 ## How it works
 
-`scan.yml` looks for new issues every 10 minutes, or later when GitHub is busy, and starts `triage.yml` for each. Locked issues and issues with the label `pipeline:skip` are left alone. A triage has these jobs:
+`scan.yml` looks for new issues and starts `triage.yml` for each. Locked issues and issues with the label `pipeline:skip` are left alone. Home Assistant on the maintainer's Raspberry Pi starts a scan every 10 minutes. GitHub's timer is the fallback, because it is often many hours late.
+
+The scan also starts `wheels.yml`, which builds the wheels of `polars-bio`, when the newest wheels are not of the newest commits of the three repositories, or are 5 days old. If a build failed, or gave no wheel for upstream, the same commits are built again after 6 hours.
+
+A triage has these jobs:
 
 1. `admit` checks the stop switch and the daily limits and records the start on the branch `state`.
 2. `read`: Claude reads the report and the source of the three repos, and writes a script that exits with 42 if the bug is there. If the last script for this report did not work, Claude gets it too, with its output on master and the reason of `judge`.
@@ -39,12 +43,12 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 ## Going live
 
 1. Check that the secrets in [docs/setup.md](docs/setup.md) are there, and write down when Claude's login expires.
-2. Enable the timers and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the whole run is finished, not only its job `master`: a triage takes the wheels of the newest run that has ended. Without a wheel, every report about `polars-bio` waits.
+2. Enable the workflows and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the whole run is finished, not only its job `master`: a triage takes the wheels of the newest run that has ended. Without a wheel, every report about `polars-bio` waits. The next scan builds the wheels once more, because it does not know the commits of a build that was started by hand.
 3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty record of runs; without it every triage stops with an error.
 4. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
 5. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.
 
-GitHub disables the timers of a repository after 60 days without activity. While the pipeline is switched on, `scan.yml` prevents that. After a long time off, start again at step 2, but leave out `init-state`.
+GitHub disables the timer of `scan.yml` after 60 days without activity. While the pipeline is switched on, `scan.yml` prevents that. After a long time off, start again at step 2, but leave out `init-state`.
 
 ## Layout
 
