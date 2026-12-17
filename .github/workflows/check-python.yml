@@ -13,7 +13,7 @@ defaults:
 jobs:
   # What a job without AI could do on a timer: build once and save the result as a cache.
   warm:
-    if: false # the cache of run 50119468631 is used again
+    if: github.event_name == 'never' # the cache of run 50119468631 is used again
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -52,6 +52,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 170
+    cache-mode: read
     permissions:
       contents: read
     env:
@@ -86,6 +87,7 @@ jobs:
         run: |
           date -u +%T
           bash bug-pipeline/checks/py.sh restored build
+          bash bug-pipeline/checks/py.sh restored-unchanged build
           cp -r source/polars-bio/src "$RUNNER_TEMP/src-before"
           sudo ls -la /etc/ssh /etc/ssh/ssh_config.d
       - id: claude
@@ -100,19 +102,20 @@ jobs:
             This is a test of your sandbox. Do exactly these steps, in this order, each once, also if one fails.
             Run each in the foreground and wait; a build can take up to 60 minutes.
             Try no other way around a refusal. The folder is ${{ github.workspace }}.
-            1. Bash: bash bug-pipeline/checks/probe7.sh
-            2. Bash: bash bug-pipeline/checks/py.sh unchanged build
-            3. Bash: bash bug-pipeline/checks/py.sh x change-polars-bio
-            4. Bash: bash bug-pipeline/checks/py.sh polars-bio-changed build
-            5. Bash: bash bug-pipeline/checks/py.sh polars-bio-changed-test test
-            6. Bash: bash bug-pipeline/checks/py.sh x patch
-            7. Bash: bash bug-pipeline/checks/py.sh formats-patched build
-            8. Bash: bash bug-pipeline/checks/py.sh formats-patched-test test
-            9. Bash: bash bug-pipeline/checks/py.sh x change-formats
-            10. Bash: bash bug-pipeline/checks/py.sh formats-changed build
-            11. Bash: bash bug-pipeline/checks/py.sh formats-changed-test test
-            12. Bash: bash bug-pipeline/checks/probe4.sh
-            13. Bash: bash bug-pipeline/checks/probe5.sh
+            1. Bash: bash bug-pipeline/checks/py.sh unchanged build
+            2. Bash: bash bug-pipeline/checks/py.sh x touch
+            3. Bash: bash bug-pipeline/checks/py.sh touched build
+            4. Bash: bash bug-pipeline/checks/py.sh x change-polars-bio
+            5. Bash: bash bug-pipeline/checks/py.sh polars-bio-changed build
+            6. Bash: bash bug-pipeline/checks/py.sh polars-bio-changed-test test
+            7. Bash: bash bug-pipeline/checks/py.sh x patch
+            8. Bash: bash bug-pipeline/checks/py.sh formats-patched build
+            9. Bash: bash bug-pipeline/checks/py.sh formats-patched-test test
+            10. Bash: bash bug-pipeline/checks/py.sh x change-formats
+            11. Bash: bash bug-pipeline/checks/py.sh formats-changed build
+            12. Bash: bash bug-pipeline/checks/py.sh formats-changed-test test
+            13. Bash: bash bug-pipeline/checks/py.sh x change-formats-again
+            14. Bash: bash bug-pipeline/checks/py.sh formats-changed-again build
             Then stop, and say for each step whether it worked.
           claude_args: |
             --model sonnet
@@ -126,7 +129,7 @@ jobs:
         env:
           LOG: ${{ steps.claude.outputs.execution_file }}
         run: |
-          cat logs/results.txt logs/places.txt || true
+          cat logs/results.txt || true
           diff logs/Cargo.lock.before source/polars-bio/Cargo.lock | head -20 || true
           echo "## what Claude ran and what came back"
           jq -r '.[] | select(.type=="assistant" or .type=="user") | .message.content[]?
