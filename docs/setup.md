@@ -40,7 +40,8 @@ The secrets exist in this repository only, never in the three source repositorie
 
 ## Codex
 
-Codex refuses a review that the App asks for, see [check-results.md](check-results.md). Triage does not use Codex.
+Code review is switched on for this repository in the Codex settings. Codex reviews when the maintainer asks, but refuses
+the App, see [check-results.md](check-results.md). Triage does not use Codex.
 
 ## Stop everything
 

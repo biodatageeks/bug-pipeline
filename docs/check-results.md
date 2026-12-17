@@ -4,8 +4,8 @@ Done on 2026-12-17 in this repository. All times are UTC.
 
 | Check | Result |
 | --- | --- |
-| 1. Codex reviews a PR of the App | Not passed: no review after 15 minutes, and Codex refuses the App's `@codex review`. A comment by the maintainer is still to be tried. |
-| 2. Codex's result can be read | Not done: it needs a review from check 1. |
+| 1. Codex reviews a PR of the App | Passed, with a condition: a person with a connected Codex account must ask for the review. Codex refuses the App, and did not start by itself. |
+| 2. Codex's result can be read | Passed |
 | 3. Merge queue | Passed |
 | 4. Claude's login | Passed, with two conditions: `allowed_bots` and `--tools=` |
 | 5. Isolation of Claude's commands | Passed: no, no, no, yes. Two settings must be added. |
@@ -24,24 +24,31 @@ function `last(xs)` that returns `xs[len(xs)]`, which always fails.
 | --- | --- |
 | Automatic review | None by 07:03:33 |
 | The App comments `@codex review` (07:03:50) | Refused after 3 seconds: "To use Codex here, create a Codex account and connect to github". No review by 07:19:08. |
-| The maintainer comments `@codex review` | Not tried yet |
+| The maintainer comments `@codex review` (08:17:55) | Review after 51 seconds, with the planted bug as its only finding (P1) |
 
 Codex is installed and answers in this repository. The refusal asks for a Codex account, which the App does not have.
 Why there was no automatic review is not known: the Codex settings could not be read from here.
 
-**For the later plans.** Plan 2 cannot count on the App to start a review. The PR stays open so that the maintainer
-can comment. If Codex reviews then, a review needs a comment from a person with a connected account, or the automatic
-review must be turned on in the Codex settings and tested again. If not, plan 2 uses `openai/codex-action` with an API key, and the maintainer
-decides on the cost first.
+**For the later plans.** Plan 2 cannot count on the App to start a review. The request has to come from the maintainer's
+account, by hand or with a token of theirs that can only comment on PRs. No API key for `openai/codex-action` is needed.
+Not tested: whether Codex accepts a comment made with such a token, and whether a new commit needs a new request.
 
 ## 2. Codex's result can be read
 
 **Question.** Does Codex's summary comment say in a readable form whether findings are open, and for which commit?
 
-**Result.** Not done, because there was no review. There are no fixtures `codex_findings.md` and `codex_clean.md`.
+**Result.** Yes. Codex keeps one summary comment per PR and changes it in place. Its second line is a hidden
+`codex-review-state:v1` comment with JSON: under `code_review` the full `commit_sha`, `status`, `has_any_findings` and
+`has_unresolved_findings`. The findings are review comments on lines, each marked `codex-code-review-finding:v1`.
 
-**For the later plans.** The `codex-review-state:v1` format is still an assumption. Do not write code that reads it
-before both comments have been saved from a real PR.
+| Saved comment | From | `has_unresolved_findings` |
+| --- | --- | --- |
+| `tests/fixtures/codex_findings.md` | [PR #1](https://github.com/biodatageeks/bug-pipeline/pull/1) | `true` |
+| `tests/fixtures/codex_clean.md` | [datafusion-bio-formats PR #296](https://github.com/biodatageeks/datafusion-bio-formats/pull/296) | `false` |
+
+**For the later plans.** Trust the comment only if its author is `chatgpt-codex-connector[bot]`, the `status` is
+`completed`, and the `commit_sha` is the newest commit of the PR. The format is not documented, so a comment that does not
+fit it must count as "not reviewed". Not seen yet: how the comment looks while a review is running.
 
 ## 3. Merge queue
 
