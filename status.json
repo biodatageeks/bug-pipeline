@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-18T05:50:26+00:00",
+  "updated": "2026-12-18T06:00:34+00:00",
   "enabled": true,
   "today": {
     "used": 9,
@@ -15,8 +15,8 @@
       "waiting": 0
     },
     "formats": {
-      "triaged": 4,
-      "confirmed": 4,
+      "triaged": 6,
+      "confirmed": 6,
       "needs_info": 0,
       "fixing": 0,
       "waiting": 0
@@ -30,9 +30,9 @@
     }
   },
   "sizes": {
-    "S": 4,
+    "S": 5,
     "M": 2,
-    "L": 3,
+    "L": 4,
     "XL": 0
   },
   "waiting": [],
