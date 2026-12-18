@@ -370,6 +370,8 @@ jobs:
       contents: read
     outputs:
       result: ${{ steps.publish.outputs.result }}
+      kind: ${{ steps.publish.outputs.kind }} # what the report was
+      outcome: ${{ steps.publish.outputs.outcome }} # what the triage found
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -455,9 +457,13 @@ jobs:
             ${{ needs.publish.result == 'success' && needs.publish.outputs.result ||
             (needs.read.outputs.waiting || needs.prepare.outputs.waiting ||
             needs.judge.outputs.waiting) == 'true' && 'waiting' || 'failed' }}
+          # Empty unless publish worked and wrote a comment.
+          KIND: ${{ needs.publish.result == 'success' && needs.publish.outputs.kind || '' }}
+          OUTCOME: ${{ needs.publish.result == 'success' && needs.publish.outputs.outcome || '' }}
         run: |
           uv run --no-sync --project bug-pipeline bugpipe finish \
-            --repo "$REPO" --number "$NUMBER" --result "$RESULT"
+            --repo "$REPO" --number "$NUMBER" --result "$RESULT" \
+            ${KIND:+--kind "$KIND"} ${OUTCOME:+--outcome "$OUTCOME"}
 
   # After the third failure in a row: hand the issue to a maintainer.
   give-up:

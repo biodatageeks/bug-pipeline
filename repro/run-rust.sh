@@ -35,6 +35,12 @@
 #                                  together [2400]
 #   REPRO_TIMEOUT_SECONDS          time limit for all repeats together [1200]
 #   REPRO_MEMORY                   memory limit of a container [12g]
+#   REPRO_KIND                     "feature" if the script is for a feature
+#                                  request. Then a program that does not compile
+#                                  only because an item it calls is missing
+#                                  (rustc errors E0425, E0412, E0422, E0405,
+#                                  E0432, E0433, E0599, E0560, E0609, E0061) gets the status present
+#                                  [bug]
 #
 # Must work with bash 3.2 and without GNU timeout (macOS).
 
@@ -82,6 +88,17 @@ cargo rustc --frozen --release --target "$target" \
 ln -f "$CARGO_TARGET_DIR/$target/release/examples/$example" \
   "$CARGO_TARGET_DIR/$example"
 '
+
+# only_missing_items <build output>: succeeds if every compiler error is about an
+# item that does not exist, and there is at least one. Cargo's closing lines
+# ("could not compile", "aborting due to") are no errors of their own.
+only_missing_items() {
+  local errors
+  errors=$(grep -E '^error(\[E[0-9]+\])?:' "$1" |
+    grep -vE '^error: (could not compile|aborting due to)') || return 1
+  [ -n "$errors" ] || return 1
+  ! grep -qvE '^error\[E(0425|0412|0422|0405|0432|0433|0599|0560|0609|0061)\]:' <<<"$errors"
+}
 
 # add_example <name> <content>: add an example to the copy of the crate
 add_example() {
@@ -158,11 +175,20 @@ so only its default features are used
   features=()
   build crate-default "$EMPTY_PROGRAM"
 fi
+compiled=
 if [ -z "$problem" ]; then
+  compiled=yes
   build compile "$PROGRAM" --mount "type=bind,src=$work/script.rs,\
 dst=/repro/source/datafusion/$crate/examples/$PROGRAM.rs,readonly"
 fi
 if [ -n "$problem" ]; then
+  if [ -n "$compiled" ] && [ "${REPRO_KIND:-}" = feature ] &&
+    [ "$exit_code" != timeout ] && only_missing_items "$work/output"; then
+    # For a feature request, the item it asks for is not there: that is the answer.
+    finish present "$work/output" "$SELF: the program does not compile, because \
+an item that it calls does not exist
+"
+  fi
   fail "$work/output" "$problem"
 fi
 

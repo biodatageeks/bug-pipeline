@@ -1012,3 +1012,57 @@ exec "{shutil.which("docker")}" "$@"
     assert read_status(tmp_path / "out") == "error"
     assert list(temporary.iterdir()) == []
     time.sleep(2)  # Docker may finish creating a container late
+
+
+# A feature request: an item that does not exist is the answer, not an error
+
+CARGO_END = "error: could not compile `bio-function-tiny` (example \"x\") due to 2 previous errors\n"
+MISSING = (
+    "error[E0425]: cannot find function `new_thing` in crate `bio_function_tiny`\n"
+    " --> x.rs:1:1\n"
+    "error[E0599]: no method named `go` found for struct `Foo`\n"
+    + CARGO_END
+)
+
+
+def failing_compile(stub_docker, tmp_path, text, steps=("compile",)):
+    (tmp_path / "build-output").write_text(text)
+    condition = " || ".join(f'[ "$step" = {step} ]' for step in steps)
+    return stub_docker(
+        f"""
+if {condition}; then
+  cat "{tmp_path}/build-output"
+  exit 101
+fi
+"""
+    )
+
+
+@pytest.mark.parametrize(
+    "kind, text, status",
+    [
+        ("feature", MISSING, "present"),
+        ("feature", "error[E0432]: unresolved import `x`\n" + CARGO_END, "present"),
+        ("feature", "error[E0412]: cannot find type `T` in this scope\nerror[E0422]: cannot find struct `O`\nerror[E0405]: cannot find trait `Tr`\n" + CARGO_END, "present"),
+        ("feature", MISSING + "error[E0308]: mismatched types\n", "error"),
+        ("feature", "error: expected one of `;`\n" + CARGO_END, "error"),
+        ("feature", "error[E0599]: x\nerror[E0382]: borrow\n" + CARGO_END, "error"),
+        ("feature", "warning: unused\n" + CARGO_END, "error"),
+        ("", MISSING, "error"),
+        ("bug", MISSING, "error"),
+    ],
+)
+def test_a_missing_item_in_a_feature_script(run, stub_docker, tmp_path, kind, text, status):
+    path = failing_compile(stub_docker, tmp_path, text)
+    result = run("", PATH=path, REPRO_KIND=kind)
+    assert result.status == status
+    assert text in result.output
+    if status == "present":
+        assert result.output.endswith("an item that it calls does not exist\n")
+    else:
+        assert result.output.endswith(step_line("compile", "failed with exit code 101"))
+
+
+def test_a_failed_crate_is_no_missing_item(run, stub_docker, tmp_path):
+    path = failing_compile(stub_docker, tmp_path, MISSING, ("crate", "crate-default"))
+    assert run("", PATH=path, REPRO_KIND="feature").status == "error"

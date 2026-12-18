@@ -1,11 +1,15 @@
 import json
+from typing import get_args
 
 import pytest
+
+from bugpipe.github import TRIAGE_LABELS
 
 from bugpipe.verdict import (
     InvalidAnswer,
     ReadResult,
     Run,
+    Outcome,
     Verdict,
     labels_for,
     parse_judge,
@@ -668,3 +672,158 @@ def test_the_other_outcomes_do_not_depend_on_the_repo(repo):
     assert labels_for(v) == {"confirmed", "fixed-on-master"}
     with pytest.raises(InvalidAnswer):
         parse_judge(judge(outcome="not_reproduced", size=None, repos=[]), RUNS, repo)
+
+
+# --- feature requests ---
+
+
+def runs_of(release="absent", master="absent", upstream="unavailable"):
+    return [Run("release", release, ""), Run("master", master, ""), Run("upstream", upstream, "")]
+
+
+def test_read_accepts_a_feature_with_a_script():
+    r = parse_read(read(kind="feature"), PB)
+    assert r.kind == "feature" and r.script == "print(1)"
+    with pytest.raises(InvalidAnswer, match="empty"):
+        parse_read(read(kind="feature", script="  "), PB)
+
+
+@pytest.mark.parametrize("repo,crate", [("formats", "bio-format-bam"), ("functions", "bio-function-x")])
+def test_a_feature_in_formats_or_functions_needs_a_crate(repo, crate):
+    assert parse_read(read(kind="feature", crate=crate), repo).crate == crate
+    with pytest.raises(InvalidAnswer):
+        parse_read(read(kind="feature"), repo)
+
+
+@pytest.mark.parametrize("release", ["absent", "present"])
+def test_feature_exists_needs_the_feature_working_on_master(release):
+    v = parse_judge(
+        judge(outcome="feature_exists", size=None, repos=[]), runs_of(release=release), PB, kind="feature"
+    )
+    assert v.outcome == "feature_exists"
+
+
+@pytest.mark.parametrize("master", ["present", "error", "unavailable"])
+def test_feature_exists_is_refused_unless_master_ran_clean(master):
+    with pytest.raises(InvalidAnswer):
+        parse_judge(
+            judge(outcome="feature_exists", size=None, repos=[]),
+            runs_of(master=master),
+            PB,
+            kind="feature",
+        )
+
+
+@pytest.mark.parametrize("upstream", ["present", "unavailable"])
+def test_feature_new_needs_master_present_and_a_size_and_repos(upstream):
+    answer = judge(outcome="feature_new", size="M", repos=["formats", "polars-bio"])
+    runs = runs_of(master="present", upstream=upstream)
+    v = parse_judge(answer, runs, PB, kind="feature")
+    assert v.outcome == "feature_new" and v.size == "M" and v.repos == ("formats", "polars-bio")
+
+
+@pytest.mark.parametrize(
+    "master,upstream,size,repos",
+    [
+        ("error", "unavailable", "M", ["formats"]),
+        ("absent", "unavailable", "M", ["formats"]),
+        ("unavailable", "unavailable", "M", ["formats"]),
+        ("present", "absent", "M", ["formats"]),
+        ("present", "present", None, ["formats"]),
+        ("present", "present", "M", []),
+    ],
+)
+def test_feature_new_is_refused_otherwise(master, upstream, size, repos):
+    with pytest.raises(InvalidAnswer):
+        parse_judge(
+            judge(outcome="feature_new", size=size, repos=repos),
+            runs_of(master=master, upstream=upstream),
+            PB,
+            kind="feature",
+        )
+
+
+@pytest.mark.parametrize("outcome", ["feature_exists", "feature_new"])
+def test_feature_outcomes_only_for_feature_requests(outcome):
+    runs = runs_of(master="present" if outcome == "feature_new" else "absent")
+    answer = judge(outcome=outcome, size="M", repos=["formats"])
+    with pytest.raises(InvalidAnswer, match="feature"):
+        parse_judge(answer, runs, PB, kind="bug")
+    with pytest.raises(InvalidAnswer, match="feature"):
+        parse_judge(answer, runs, PB)
+
+
+@pytest.mark.parametrize("outcome", ["not_reproduced", "fixed_on_master", "fixed_in_release"])
+def test_feature_request_cannot_be_not_reproduced_or_fixed(outcome):
+    for runs in (
+        runs_of("present", "absent"),
+        runs_of("absent", "absent"),
+        runs_of("present", "present"),
+    ):
+        with pytest.raises(InvalidAnswer, match="feature"):
+            parse_judge(judge(outcome=outcome, summary="x"), runs, PB, kind="feature")
+
+
+def test_feature_request_can_be_reproduced_as_a_bug():
+    v = parse_judge(
+        judge(size="S", repos=["polars-bio"]), runs_of(master="present"), PB, kind="feature"
+    )
+    assert v.outcome == "reproduced"
+    assert labels_for(v) == {"confirmed", "size:S", "repo:polars-bio"}
+
+
+PROBE = "x\nrun-rust.sh: the program does not compile, because an item that it calls does not exist\n"
+
+
+def test_a_compile_probe_cannot_be_reproduced_but_a_crash_can():
+    runs = [Run("release", "absent", ""), Run("master", "present", PROBE), Run("upstream", "unavailable", "")]
+    with pytest.raises(InvalidAnswer, match="script_invalid"):
+        parse_judge(judge(size="S", repos=["formats"]), runs, PB, kind="feature")
+    v = parse_judge(judge(outcome="feature_new", size="L", repos=["formats"]), runs, PB, kind="feature")
+    assert v.outcome == "feature_new"
+    runs[1] = Run("master", "present", "panicked at x\n")
+    assert parse_judge(judge(size="S", repos=["formats"]), runs, PB, kind="feature").outcome == "reproduced"
+    # a bug is not touched by the line
+    runs[1] = Run("master", "present", PROBE)
+    assert parse_judge(judge(size="S", repos=["formats"]), runs, PB).outcome == "reproduced"
+
+
+def test_labels_of_feature_outcomes():
+    exists = parse_judge(
+        judge(outcome="feature_exists", size=None, repos=[]), runs_of(), PB, kind="feature"
+    )
+    assert labels_for(exists) == {"needs-human"}
+    new = parse_judge(
+        judge(outcome="feature_new", size="L", repos=["formats", "polars-bio"]),
+        runs_of(master="present"),
+        PB,
+        kind="feature",
+    )
+    assert labels_for(new) == {"enhancement", "size:L", "repo:formats", "repo:polars-bio"}
+
+
+def test_feature_new_keeps_the_fix_points():
+    v = parse_judge(
+        judge(
+            outcome="feature_new",
+            size="M",
+            repos=["formats"],
+            cause=["no reader"],
+            fix=["add the reader"],
+            related=[7, 7, 9],
+        ),
+        runs_of(master="present"),
+        PB,
+        kind="feature",
+    )
+    assert (v.cause, v.fix, v.related) == (("no reader",), ("add the reader",), (7, 9))
+
+
+@pytest.mark.parametrize("outcome", sorted(set(get_args(Outcome)) - {"script_invalid"}))
+def test_labels_stay_within_the_triage_labels(outcome):
+    v = Verdict(outcome, "M", ("polars-bio", "formats", "functions"), "x", (), None)
+    try:
+        labels = labels_for(v)
+    except ValueError:
+        return  # an outcome that is never published
+    assert labels <= TRIAGE_LABELS

@@ -31,7 +31,7 @@ ISSUE_REPOS = ("polars-bio", "formats", "functions")
 _CRATE_PREFIX = {"formats": "bio-format-", "functions": "bio-function-"}
 _CRATE_NAME = re.compile(r"[a-z0-9-]{1,60}")
 
-Kind = Literal["bug", "not_a_bug", "too_thin", "needs_private_or_large_data"]
+Kind = Literal["bug", "feature", "not_a_bug", "too_thin", "needs_private_or_large_data"]
 Target = Literal["release", "master", "upstream"]
 Status = Literal["present", "absent", "error", "unavailable"]
 Outcome = Literal[
@@ -45,6 +45,8 @@ Outcome = Literal[
     "needs_private_or_large_data",
     "other_os",
     "not_a_bug",
+    "feature_exists",  # a feature request that already works on master
+    "feature_new",  # a feature request for something that is missing
     "script_invalid",  # never published: the triage failed and is tried again
 ]
 
@@ -85,6 +87,9 @@ class Verdict:
 
 
 _BUG_OUTCOMES = ("reproduced", "fixed_on_master", "fixed_in_release", "fixed_upstream")
+_FEATURE_OUTCOMES = ("feature_exists", "feature_new")
+# Not possible for a feature request: its script exits 42 when the feature is missing.
+_NOT_FOR_FEATURES = ("not_reproduced", "fixed_on_master", "fixed_in_release")
 _MAINTAINER_OUTCOMES = frozenset(
     {"fixed_in_release", "intended", "duplicate", "needs_private_or_large_data", "other_os"}
 )
@@ -144,7 +149,7 @@ def _check_issue_repo(issue_repo: str) -> None:
 
 def _check_crate(kind: str, crate: str | None, issue_repo: str) -> None:
     prefix = _CRATE_PREFIX.get(issue_repo)
-    if kind != "bug" or prefix is None:
+    if kind not in ("bug", "feature") or prefix is None:
         if crate is not None:
             raise InvalidAnswer("crate must be null here")
         return
@@ -164,8 +169,8 @@ def parse_read(raw: str, issue_repo: IssueRepo) -> ReadResult:
     _refuse_secrets("script", data["script"])
     for item in data["missing"]:
         _refuse_secrets("missing", item)
-    if data["kind"] == "bug" and not data["script"].strip():
-        raise InvalidAnswer("script is empty for a bug report")
+    if data["kind"] in ("bug", "feature") and not data["script"].strip():
+        raise InvalidAnswer(f"script is empty for a {data['kind']} report")
     if data["kind"] == "too_thin" and not data["missing"]:
         raise InvalidAnswer("missing is empty for a too_thin report")
     if data["kind"] == "needs_private_or_large_data":
@@ -185,7 +190,15 @@ def parse_read(raw: str, issue_repo: IssueRepo) -> ReadResult:
     )
 
 
-def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
+# The line that repro/run-rust.sh prints when a feature script fails to compile on a missing item.
+COMPILE_PROBE_LINE = "the program does not compile, because an item that it calls does not exist"
+
+
+def _compile_probe(runs: list[Run]) -> bool:
+    return any(r.target == "master" and r.output.rstrip().endswith(COMPILE_PROBE_LINE) for r in runs)
+
+
+def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo, kind: Kind = "bug") -> Verdict:
     _check_issue_repo(issue_repo)
     targets = [r.target for r in runs]
     if len(set(targets)) != len(targets):
@@ -208,9 +221,31 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
     size = data["size"]
     repos = tuple(data["repos"])
 
-    if outcome == "reproduced":
+    if outcome in _FEATURE_OUTCOMES and kind != "feature":
+        raise InvalidAnswer("this outcome is only for a feature request")
+    if outcome in _NOT_FOR_FEATURES and kind == "feature":
+        raise InvalidAnswer("this outcome is not possible for a feature request")
+
+    if outcome == "feature_exists":
+        if master != "absent":
+            raise InvalidAnswer("feature_exists needs the script to end 0 on master")
+    elif outcome == "feature_new":
+        # A script that crashed proves nothing about a missing feature.
+        if master != "present":
+            raise InvalidAnswer("feature_new needs the script to end 42 on master")
+        if upstream == "absent":
+            raise InvalidAnswer("feature_new contradicts the run on upstream, which has the feature")
+        if size is None or not repos:
+            raise InvalidAnswer("feature_new needs a size and at least one repo")
+    elif outcome == "reproduced":
         if master != "present":
             raise InvalidAnswer("reproduced needs the bug present on master")
+        if kind == "feature" and _compile_probe(runs):
+            # An item that does not compile is missing by construction: that is case 3.
+            raise InvalidAnswer(
+                "reproduced is not possible when the script did not compile because an item is "
+                "missing: if the item exists under another name, choose script_invalid"
+            )
         if upstream == "absent":
             raise InvalidAnswer("reproduced contradicts the run on upstream, which has the fix")
         if size is None or not repos:
@@ -253,7 +288,7 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo) -> Verdict:
         missing=tuple(data["missing"]),
         duplicate_of=data["duplicate_of"],
     )
-    if outcome not in _BUG_OUTCOMES:
+    if outcome not in _BUG_OUTCOMES and outcome != "feature_new":
         return verdict  # without the other parts, which is no reason to refuse the answer
     return replace(
         verdict,
@@ -279,6 +314,10 @@ def labels_for(v: Verdict) -> frozenset[str]:
         return frozenset(
             {"confirmed", f"size:{v.size}", *(f"repo:{r}" for r in v.repos)}
         )
+    if v.outcome == "feature_new":
+        return frozenset({"enhancement", f"size:{v.size}", *(f"repo:{r}" for r in v.repos)})
+    if v.outcome == "feature_exists":
+        return frozenset({"needs-human"})
     if v.outcome == "fixed_on_master":
         return frozenset({"confirmed", "fixed-on-master"})
     if v.outcome == "not_reproduced":

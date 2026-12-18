@@ -71,6 +71,8 @@ from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
     InvalidAnswer,
+    Kind,
+    Outcome,
     ReadResult,
     Run,
     Status,
@@ -191,6 +193,12 @@ def _parser() -> argparse.ArgumentParser:
     # waiting: Claude gave no answer, or there is no wheel.
     results = ("done", "fixed", "skipped", "waiting", "failed")
     p.add_argument("--result", choices=results, required=True)
+    # What `publish` found, given only when it worked.
+    p.add_argument("--kind", choices=get_args(Kind))
+    p.add_argument("--outcome", choices=get_args(Outcome))
+
+    p = add("backfill-kinds", _backfill_kinds, repo=False, number=False)
+    p.add_argument("--limit", type=int, default=5, help="how many entries to fill at most")
 
     p = add("give-up", _give_up)
     p.add_argument("--run-url", required=True)
@@ -510,6 +518,8 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
         if not runs or runs[-1].status in ("done", "fixed"):
             raise CommandError("the issue has no started entry")
         ended = replace(runs[-1], status=status)
+        if status in ("done", "fixed"):
+            ended = replace(ended, kind=args.kind, outcome=args.outcome)
         failures = failures_in_a_row([*runs[:-1], ended])
         giving_up = status == "failed" and failures >= FAILURES_TO_GIVE_UP
         again = status in ("failed", "blocked") and not giving_up
@@ -520,6 +530,80 @@ def _finish(args: argparse.Namespace, env: Env) -> None:
 
     _update(env, change)
     _output(give_up=_true_or_false(giving_up))
+
+
+def _backfill_kinds(args: argparse.Namespace, env: Env) -> None:
+    """give the entries of triages from before the kind was recorded their kind and outcome"""
+    found: dict[Entry, tuple[Kind, Outcome]] = {}
+    oldest = env.now - ARTIFACTS_KEPT  # the artifacts of an older triage are gone
+    todo = [
+        e for e in State(runner=env.runner).load_entries()
+        if e.status in ("done", "fixed") and e.kind is None and e.at >= oldest
+    ]
+    for e in sorted(todo, key=lambda e: e.at, reverse=True):
+        if len(found) >= args.limit:
+            break
+        try:
+            verdict = _old_verdict(env, e)
+        except (GhError, InvalidAnswer) as error:
+            print(f"Left out {e.repo} {e.number}: {error}")
+            continue
+        if verdict:
+            found[e] = verdict
+    if not found:
+        print("No entry could be filled.")
+        return
+
+    def change(entries: list[Entry]) -> list[Entry]:
+        return [
+            replace(e, kind=found[e][0], outcome=found[e][1]) if e in found and e.kind is None else e
+            for e in entries
+        ]
+
+    _update(env, change)
+    print(f"Filled {len(found)} entries.")
+
+
+def _old_verdict(env: Env, e: Entry) -> tuple[Kind, Outcome] | None:
+    """The kind of the report and the outcome of the newest triage of the issue that has them."""
+    title = f"triage {e.repo} {e.number}"
+    for run in finished_triages(env.runner, title, env.now - ARTIFACTS_KEPT)[:RUNS_TO_TRY]:
+        names = artifact_names(env.runner, run)
+        if "read" not in names:
+            continue
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            download_artifact(env.runner, run, "read", folder / "read")
+            raw = _read_answer(folder / "read" / "read.json")
+            if "judge" in names:
+                # Only the outcome: triages from before 17 December 15:00 UTC lack other fields.
+                download_artifact(env.runner, run, "judge", folder / "judge")
+                kind, outcome = _json_field(raw, "kind"), _json_field(
+                    _read_answer(folder / "judge" / "judge.json"), "outcome"
+                )
+            else:
+                # Only the kind: older reads lack fields that the schema asks for today.
+                kind = _json_field(raw, "kind")
+                outcome = _WITHOUT_RUN.get(kind) if isinstance(kind, str) else None
+        if kind in get_args(Kind) and outcome in get_args(Outcome) and outcome != "script_invalid":
+            return kind, outcome  # type: ignore[return-value]
+    return None
+
+
+# The outcome of a report that never reaches a run, as `verdict_without_run` gives it.
+_WITHOUT_RUN = {
+    "too_thin": "not_reproduced",
+    "not_a_bug": "not_a_bug",
+    "needs_private_or_large_data": "needs_private_or_large_data",
+}
+
+
+def _json_field(raw: str, name: str) -> Any:
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise InvalidAnswer("an artifact is not JSON") from None
+    return data.get(name) if isinstance(data, dict) else None
 
 
 # --- Claude's input and answer ---
@@ -604,7 +688,9 @@ def _read_attempt(runner: Runner, run: int, repo: str, judged: bool) -> Attempt 
         reason = None
         if judged:
             download_artifact(runner, run, "script-invalid", folder / "judge")
-            reason = parse_judge(_read_answer(folder / "judge" / "judge.json"), [], repo).summary
+            reason = parse_judge(
+                _read_answer(folder / "judge" / "judge.json"), [], repo, read.kind
+            ).summary
     return Attempt(read.script, read.crate, master.status, master.output, reason)
 
 
@@ -687,7 +773,7 @@ def _read_answer(file: Path) -> str:
 def _check_read(args: argparse.Namespace, env: Env) -> None:
     """check Claude's reading of the issue and write the script for the next job"""
     read = parse_read(_read_answer(args.answer), args.repo)
-    has_script = read.kind == "bug"
+    has_script = read.kind in ("bug", "feature")
     _output(
         run=_true_or_false(has_script),
         repeat=str(read.repeat),
@@ -730,7 +816,7 @@ def _result(args: argparse.Namespace) -> Result:
         if not args.versions:
             raise CommandError("a judge answer needs the versions that were tested")
         runs = [_read_run(args.runs, target) for target in get_args(Target)]
-        verdict = parse_judge(_read_answer(args.judge), runs, args.repo)
+        verdict = parse_judge(_read_answer(args.judge), runs, args.repo, read.kind)
         return Result(verdict, runs, read, load(args.versions, args.repo))
     verdict = verdict_without_run(read)
     if verdict is None:
@@ -787,6 +873,9 @@ def _publish(args: argparse.Namespace, env: Env) -> None:
         _append("GITHUB_STEP_SUMMARY", f"{found}\n\n{text}")
     else:
         _output(result=record_of(verdict, text))
+        if text is not None:  # otherwise nothing was published, and the issue is triaged again
+            _output_text("kind", result.read.kind, r"[a-z_]{1,40}")
+            _output_text("outcome", verdict.outcome, r"[a-z_]{1,40}")
         print("Comment written." if text else "No comment written.")
 
 
@@ -1094,6 +1183,9 @@ def _fix_inputs(
     _write_json(out / "case" / "findings.json", findings)
 
 
+_FEATURE_BUG_OUTCOMES = ("reproduced", "fixed_upstream")
+
+
 def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
     """The verdict and script of the newest triage that has both. Returns the judged repos."""
     for run in finished_triages(env.runner, f"triage {repo} {number}", env.now - ARTIFACTS_KEPT)[:RUNS_TO_TRY]:
@@ -1104,12 +1196,17 @@ def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
             download_artifact(env.runner, run, "read", folder / "read")
             download_artifact(env.runner, run, "judge", folder / "judge")
             try:
-                judge = rounds.judge_file(_read_answer(folder / "judge" / "judge.json"))
+                judge_raw = _read_answer(folder / "judge" / "judge.json")
+                judge = rounds.judge_file(judge_raw)
                 read = parse_read(_read_answer(folder / "read" / "read.json"), repo)
             except InvalidAnswer as e:
                 print(f"Triage run {run} is skipped: its answer has an older format ({e}).")
                 continue
-        if read.kind != "bug" or not read.script:
+        # A feature judged reproduced or fixed_upstream is a bug now: its script ends 42 when
+        # the feature is missing or broken, as a bug script does. fix.yml has no read.json,
+        # so the proof reads the script as for a bug.
+        feature_bug = read.kind == "feature" and json.loads(judge_raw)["outcome"] in _FEATURE_BUG_OUTCOMES
+        if (read.kind != "bug" and not feature_bug) or not read.script:
             continue
         _write_json(out / "case" / "judge.json", judge)
         name = "script.py" if repo == "polars-bio" else "script.rs"

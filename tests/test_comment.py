@@ -747,3 +747,55 @@ def test_worst_case_with_versions_stays_under_the_limit():
     url = URL + "0" * 12
     body = render(v, runs, ReadResult("bug", "a" * 20_000, 50, (), None), url, PB, versions=versions)
     assert len(body) < 22_000
+
+
+# --- feature requests ---
+
+FEATURE = ReadResult("feature", "import polars_bio as pb\npb.new_thing()", 1, (), None)
+
+
+def test_feature_exists_comment_shows_the_snippet_and_versions():
+    runs = [Run("release", "absent", "ok"), Run("master", "absent", "ok")]
+    body = render(verdict(outcome="feature_exists", size=None, repos=(), summary="see `pb.new_thing`"), runs, FEATURE, URL, PB)
+    assert "already works in the versions tested" in body
+    assert "```python\nimport polars_bio as pb\npb.new_thing()\n```" in body
+    assert "| latest release | works |" in body and "bug" not in body.split("<details>")[0].lower().replace("bug-pipeline", "")
+    assert "next release" not in body
+
+    runs = [Run("release", "present", "no"), Run("master", "absent", "ok")]
+    body = render(verdict(outcome="feature_exists", size=None, repos=(), summary="x"), runs, FEATURE, URL, PB)
+    assert "already on the current master" in body and "next release of polars-bio" in body
+
+    hostile = verdict(outcome="feature_exists", size=None, repos=(), summary="ping @mwiewior <img src=x> ``` end")
+    body = render(hostile, runs, FEATURE, URL, PB)
+    assert "@mwiewior" not in body and "<img" not in body
+
+
+@pytest.mark.parametrize("release", ["error", "unavailable"])
+def test_feature_exists_does_not_claim_the_release_when_it_did_not_run_clean(release):
+    runs = [Run("release", release, "boom"), Run("master", "absent", "ok")]
+    body = render(verdict(outcome="feature_exists", size=None, repos=(), summary="x"), runs, FEATURE, URL, PB)
+    opening = body.split("<details>")[0]
+    assert "versions tested" not in opening and "already works on the current master branch" in opening
+    assert ("failed on the latest release" if release == "error" else "release was not tested") in opening
+
+
+def test_feature_table_uses_feature_words_and_a_bug_table_does_not():
+    runs = [Run("release", "present", ""), Run("master", "absent", "")]
+    v = verdict(outcome="feature_new", summary="x")
+    assert "| latest release | missing or not working |" in render(v, runs, FEATURE, URL, PB)
+    assert "| latest release | bug present |" in render(verdict(), runs, READ, URL, PB)
+
+
+def test_feature_new_comment_names_repos_size_and_that_it_is_an_estimate():
+    v = verdict(
+        outcome="feature_new", size="L", repos=("formats", "polars-bio"),
+        summary="a new public option", cause=("not shown",), fix=("add `x` to the reader", "expose it"),
+    )  # fmt: skip
+    body = render(v, [Run("master", "present", "missing")], FEATURE, URL, PB)
+    first = body.split("\n\n")[1]
+    assert "datafusion-bio-formats and polars-bio" in first and "size L" in first
+    assert "The size is estimated from the request and the code" in first
+    assert "**What would change**\n- add `x` to the reader\n- expose it" in body
+    assert "Likely cause" not in body and "not shown" not in body
+    assert "a new public option" in body

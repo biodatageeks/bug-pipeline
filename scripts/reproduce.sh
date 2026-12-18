@@ -21,6 +21,9 @@ set -euo pipefail
 export GIT_LFS_SKIP_SMUDGE=1
 
 target=$1 prepared=$2 read=$3 out=$4
+# For a feature request, run-rust.sh counts a missing item as the feature being missing.
+REPRO_KIND=$(jq -r '.kind // ""' "$read/read.json" 2>/dev/null || true)
+export REPRO_KIND
 pipeline=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 # version <repo>: its tag or commit for this target, empty if there is none

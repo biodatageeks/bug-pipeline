@@ -266,3 +266,50 @@ def test_another_repo():
     path = "repos/me/test/contents/triage.json?ref=state"
     s, _ = state({("GET", path): file_json("[]")}, repo="me/test")
     assert s.load_entries() == []
+
+
+# --- the kind and the outcome ---
+
+# What the file had before the kind was recorded.
+OLD = [
+    {"repo": "polars-bio", "number": 7, "reporter": "alice", "at": "2026-12-17T12:00:30.123456+00:00", "status": "done"},
+    {"repo": "formats", "number": 8, "reporter": "bob", "at": "2026-12-17T11:00:30.123456+00:00", "status": "waiting"},
+]  # fmt: skip
+
+
+def test_old_entries_without_kind_load_and_save_unchanged():
+    s, gh = state({LOAD: file_json(json.dumps(OLD)), PUT: {"content": {"sha": "def"}}})
+    entries = s.load_entries()
+    assert [(e.kind, e.outcome) for e in entries] == [(None, None)] * 2
+    s.save_entries(entries, now=NOW)
+    assert gh.writes[0][2]["content"] == base64.b64encode((json.dumps(OLD, indent=2) + "\n").encode()).decode()
+
+
+def test_kind_and_outcome_round_trip():
+    done = replace(STARTED, status="done", kind="feature", outcome="feature_new")
+    s, gh = state({LOAD: file_json("[]"), PUT: {"content": {"sha": "def"}}})
+    s.load_entries()
+    s.save_entries([done, STARTED], now=NOW)
+    items = saved(gh.writes[0][2])
+    assert items[0]["kind"] == "feature" and items[0]["outcome"] == "feature_new"
+    assert "kind" not in items[1] and "outcome" not in items[1]
+    again, _ = state({LOAD: file_json(json.dumps(items))})
+    assert again.load_entries() == [done, STARTED]
+
+
+def test_an_unknown_but_well_formed_value_is_kept_unchanged():
+    items = [OLD[0] | {"kind": "wish", "outcome": "maybe_later"}]
+    s, gh = state({LOAD: file_json(json.dumps(items)), PUT: {"content": {"sha": "def"}}})
+    s.save_entries(s.load_entries(), now=NOW)
+    assert gh.writes[0][2]["content"] == base64.b64encode((json.dumps(items, indent=2) + "\n").encode()).decode()
+
+
+@pytest.mark.parametrize(
+    "value", [3, None, ["bug"], "Bug", "a" * 41, "", "x\ny", "not a word", "bug;"]
+)
+@pytest.mark.parametrize("field", ["kind", "outcome"])
+def test_a_malformed_value_is_dropped_with_a_warning(field, value, capsys):
+    s, _ = state({LOAD: file_json(json.dumps([OLD[0] | {field: value}, OLD[1]]))})
+    first, second = s.load_entries()
+    assert getattr(first, field) is None and second == s.load_entries()[1]
+    assert f"Dropped the {field} of polars-bio#7" in capsys.readouterr().err

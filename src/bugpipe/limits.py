@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from bugpipe.config import Config
+from bugpipe.verdict import Kind, Outcome
 
 FAILURES_TO_GIVE_UP = 3
 
@@ -29,6 +30,8 @@ class Entry:
     reporter: str
     at: datetime
     status: Status
+    kind: Kind | None = None  # what the report was, once its triage is published
+    outcome: Outcome | None = None  # what the triage found
 
     def __post_init__(self) -> None:
         require_zone(self.at)

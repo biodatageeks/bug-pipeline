@@ -177,7 +177,7 @@ def test_what_each_job_waits_for():
         "needs.judge.outputs.waiting) == 'true' && 'waiting' || 'failed' }}"
     )
     outputs = {name: triage()[name]["outputs"] for name in ("read", "prepare", "judge", "publish")}
-    assert outputs["publish"] == {"result": "${{ steps.publish.outputs.result }}"}
+    assert outputs["publish"]["result"] == "${{ steps.publish.outputs.result }}"
     assert outputs["prepare"] == {"waiting": "${{ steps.versions.outputs.waiting }}"}
     for name in ("read", "judge"):
         assert outputs[name]["waiting"] == "${{ steps.answer.outputs.waiting }}"
@@ -404,7 +404,9 @@ def test_scan():
     assert set(triggers("scan.yml")) == {"schedule", "workflow_dispatch"}
     assert triggers("scan.yml")["schedule"] == [{"cron": "7,17,27,37,47,57 * * * *"}]
     assert WORKFLOWS["scan.yml"]["concurrency"] == {"group": "scan", "cancel-in-progress": False}
-    assert set(WORKFLOWS["scan.yml"]["jobs"]) == {"scan", "sets", "sets-steps", "sets-record", "status"}
+    assert set(WORKFLOWS["scan.yml"]["jobs"]) == {
+        "scan", "sets", "sets-steps", "sets-record", "backfill", "status",
+    }  # fmt: skip
     job = WORKFLOWS["scan.yml"]["jobs"]["scan"]
     assert "needs" not in job
     assert job["if"] == "vars.PIPELINE_ENABLED == 'true'"
@@ -434,6 +436,30 @@ def test_the_status_cannot_disturb_the_scan():
         "GH_TOKEN": "${{ github.token }}",
         "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
     }
+
+
+def test_the_backfill_cannot_disturb_the_scan():
+    job = WORKFLOWS["scan.yml"]["jobs"]["backfill"]
+    assert job["needs"] == "scan" and job["if"] == "!cancelled() && vars.PIPELINE_ENABLED == 'true'"
+    assert job["continue-on-error"] is True
+    assert job["timeout-minutes"] <= 5  # the next scan waits for it
+    assert job["permissions"] == {"contents": "write", "actions": "read"}
+    step = job["steps"][-1]
+    assert step["run"].endswith("bugpipe backfill-kinds --limit 5")
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+
+
+def test_finish_gets_kind_and_outcome_from_publish():
+    outputs = triage()["publish"]["outputs"]
+    assert outputs["kind"] == "${{ steps.publish.outputs.kind }}"
+    assert outputs["outcome"] == "${{ steps.publish.outputs.outcome }}"
+    (finish,) = [s for s in triage()["finish"]["steps"] if s.get("id") == "finish"]
+    # Only after a publish that worked: otherwise the outputs are empty anyway.
+    for name in ("kind", "outcome"):
+        assert finish["env"][name.upper()] == (
+            f"${{{{ needs.publish.result == 'success' && needs.publish.outputs.{name} || '' }}}}"
+        )
+    assert '${KIND:+--kind "$KIND"} ${OUTCOME:+--outcome "$OUTCOME"}' in finish["run"]
 
 
 def test_the_timers_avoid_the_busy_minutes():
@@ -500,6 +526,8 @@ OUTCOMES = """\
 | A person already has an open fix PR | `confirmed` | comment with a link to that PR, no automatic fix |
 | Not reproduced | `needs-info` | asks for what is missing |
 | Intended behaviour, duplicate, needs private or very large data, other OS only | `needs-human` | comment with the reasoning |
+| Feature request: it already works | `needs-human` | comment that shows it working |
+| Feature request: it is missing | `enhancement`, `size:*`, `repo:*` | a maintainer decides |
 | Not a bug report | none | left alone |
 | The script did not test the report | none | nothing is published, the triage starts again with a new script |"""
 
@@ -602,7 +630,8 @@ def test_the_read_prompt_explains_the_source_and_rust():
                  "release profile", "all features", "dev-dependencies"):
         assert part in text, part
     assert "You have no tools" not in text
-    assert "new support" in text  # polars-bio 533: a request that describes a crash
+    # polars-bio 533: new support that is asked for with a crash is a feature, not a bug
+    assert "A request for new support, such as another file format, platform or kind of processor, is a `feature` even if it describes a crash" in text
 
 
 def test_the_read_prompt_explains_the_last_attempt():
@@ -1453,6 +1482,49 @@ def test_the_readme_tells_how_to_go_live():
     assert "the whole run is finished" in steps
     # Claude's login expires, and nobody but this file knows when.
     assert re.search(r"CLAUDE_CODE_OAUTH_TOKEN`\) expires \| \S", (ROOT / "docs/setup.md").read_text())
+
+
+# --- the read prompt agrees with parse_read for a feature ---
+
+
+def _feature_read(**change):
+    base = dict(kind="feature", script="x", repeat=1, missing=[], crate=None, reason=None)
+    return json.dumps(base | change)
+
+
+@pytest.mark.parametrize(
+    "repo, change",
+    [
+        ("polars-bio", dict(script="")),
+        ("formats", dict(script="", crate="bio-format-bed")),
+        ("formats", dict(crate=None)),
+        ("functions", dict(crate=None)),
+    ],
+)
+def test_parse_read_refuses_a_feature_without_a_script_or_a_crate(repo, change):
+    from bugpipe.verdict import InvalidAnswer, parse_read
+
+    with pytest.raises(InvalidAnswer):
+        parse_read(_feature_read(**change), repo)
+
+
+def test_the_read_prompt_never_leaves_a_feature_without_script_or_crate():
+    """Every rule that empties `script` or `crate` for "not a bug" must also name `feature`."""
+    text = flat("read.md")
+    rules = re.findall(r"[^.]*(?:`script` is an empty text|: null)[^.]*\.", text)
+    assert rules
+    for rule in rules:
+        if "`kind` is not `bug`" in rule:
+            assert "`feature`" in rule, rule
+    assert "For a bug or a `feature` in `formats` or `functions`" in text
+    assert "A `feature` always has a script" in text
+
+
+def test_the_read_prompt_catches_any_exception_of_a_python_feature_call():
+    text = flat("read.md")
+    assert "in a `try`: any `Exception` there means it is missing or does not work" in text
+    assert "Setup stays outside it" in text
+    assert "`AttributeError`" not in text  # a missing format raises other types, too
 
 
 # --- the sets of fixes: fix.yml, review.yml and the jobs `sets` of scan.yml ---

@@ -249,3 +249,13 @@ def test_give_up():
     [comment] = gh._comments
     assert comment.body.startswith(MARKER) and URL in comment.body
     assert "did not work" in comment.body and "maintainer" in comment.body
+
+
+def test_feature_new_sets_enhancement_size_and_repo_labels():
+    gh = FakeGitHub(issue=issue(labels=frozenset()))
+    verdict = Verdict("feature_new", "M", ("formats",), "a new option", (), None, fix=("add it",))
+    read = ReadResult("feature", "fn main() {}", 1, (), "bio-format-bed")
+    text = publish(gh, "formats", 299, verdict, [Run("master", "present", "missing")], read, URL, dry_run=False)
+    assert gh.labels == {"enhancement", "size:M", "repo:formats"}
+    assert gh.writes == WRITES
+    assert text.count(MARKER) == 1 and "What would change" in text

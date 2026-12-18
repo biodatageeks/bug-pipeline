@@ -8,6 +8,9 @@ name: scan
 # The job `sets` then takes the next step of each set of fixes: it starts fix.yml or
 # review.yml, or the jobs after it mark PRs as ready, hand a set over or close it.
 #
+# The job `backfill` gives old entries of triage.json their kind and outcome, from the
+# artifacts of their triage. It cannot disturb the scan either.
+#
 # The job `status` then writes status.json on the branch `state`, for a dashboard.
 #
 # Home Assistant on the maintainer's Raspberry Pi starts this every 10 minutes
@@ -178,6 +181,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --no-sync --project bug-pipeline bugpipe sets-record --plan steps/plan.json --done done/done.json
+
+  # Old entries of the record have no kind. On its own, so that a GitHub hiccup cannot disturb
+  # the scan, which cannot write to the branch.
+  backfill:
+    needs: scan
+    # Also when the scan failed, but not when the pipeline is switched off: it writes.
+    if: "!cancelled() && vars.PIPELINE_ENABLED == 'true'"
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # the branch `state`
+      actions: read # the artifacts of the triages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - name: Give old entries their kind and outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-sync --project bug-pipeline bugpipe backfill-kinds --limit 5
 
   # On its own, so that it cannot disturb the scan, which cannot write to the branch.
   status:

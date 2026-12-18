@@ -84,7 +84,7 @@ def test_an_outcome_that_nobody_knows_has_no_labels_and_no_comment():
 
 
 def test_a_report_without_a_run_gets_a_known_outcome():
-    for kind in KINDS - {"bug"}:
+    for kind in KINDS - {"bug", "feature"}:
         v = verdict_without_run(ReadResult(kind, "", 1, ("x",), None, "why"))
         assert v.outcome in OUTCOMES - NEVER_PUBLISHED
 

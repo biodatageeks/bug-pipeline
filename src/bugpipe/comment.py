@@ -55,6 +55,13 @@ _REPO_TARGETS = {
 }
 # The language of the script, as the info string of its fence.
 _LANGUAGES = {"polars-bio": "python", "formats": "rust", "functions": "rust"}
+# For a feature request, the script ends 42 if the feature is missing or does not work.
+_FEATURE_STATUSES = {
+    "present": "missing or not working",
+    "absent": "works",
+    "error": "script failed",
+    "unavailable": "not available",
+}
 _STATUSES = {
     "present": "bug present",
     "absent": "bug not present",
@@ -186,8 +193,43 @@ def _artifacts(run_url: str) -> str:
     return f"the [artifacts of the run]({run_url}), kept for 30 days"
 
 
-def _opening(v: Verdict, issue_repo: str, fix_open: bool, versions: Versions | None) -> str:
+def _opening(
+    v: Verdict,
+    issue_repo: str,
+    fix_open: bool,
+    versions: Versions | None,
+    runs: Sequence[Run] = (),
+) -> str:
     o = v.outcome
+    if o == "feature_exists":
+        status = {r.target: r.status for r in runs}
+        # For a feature script, "present" means that the feature is missing.
+        if status.get("release") == "present" and status.get("master") == "absent":
+            return (
+                "Thanks for the request. This is already on the current master branch, "
+                f"so it comes with the next release of {REPOS[issue_repo]}. "
+                "The script below shows it working. A maintainer will take a look."
+            )
+        # Say only what ran: the release may have failed or not been tried.
+        release = status.get("release")
+        where = "in the versions tested below" if release == "absent" else "on the current master branch"
+        note = {
+            "error": " The script failed on the latest release.",
+            "unavailable": " The latest release was not tested.",
+        }.get(release or "", "")
+        return (
+            f"Thanks for the request. This already works {where}.{note} "
+            "The script below shows how. If it is not what you meant, reply in a comment "
+            "and say what is different. A maintainer will take a look."
+        )
+    if o == "feature_new":
+        size = f"size {v.size} " if v.size else ""
+        where = f" in {_repo_words(v.repos)}" if v.repos else ""
+        return (
+            "Thanks for the request. This does not exist yet, and it looks like a "
+            f"{size}change{where}. The size is estimated from the request and the code, "
+            "so it may be off. A maintainer will decide what happens next."
+        )
     if o == "reproduced":
         size = f"size {v.size} " if v.size and not fix_open else ""
         where = f" in {_repo_words(v.repos)}" if v.repos else ""
@@ -258,14 +300,17 @@ def _opening(v: Verdict, issue_repo: str, fix_open: bool, versions: Versions | N
     raise ValueError(f"unknown outcome {o!r}")
 
 
-def _table(runs: list[Run], issue_repo: str, versions: Versions | None) -> str:
+def _table(
+    runs: list[Run], issue_repo: str, versions: Versions | None, feature: bool = False
+) -> str:
+    words = _FEATURE_STATUSES if feature else _STATUSES
     rows = ["| Version tested | Result |", "| --- | --- |"]
     for r in runs:
         if issue_repo == "formats" and r.target == "upstream":
             continue  # nothing is upstream of formats
         try:
             name = _target(r.target, issue_repo) + _tested(r.target, issue_repo, versions)
-            rows.append(f"| {name} | {_STATUSES[r.status]} |")
+            rows.append(f"| {name} | {words[r.status]} |")
         except KeyError:
             raise ValueError(f"unknown run {r.target!r} / {r.status!r}") from None
     return "\n".join(rows)
@@ -296,7 +341,12 @@ def _explanation(v: Verdict, run_url: str) -> list[str]:
         sections.append(label + summary)
     left = EXPLANATION_BUDGET - len(summary)
     fix = "Possible fix" if v.outcome == "reproduced" else "How it was fixed"
-    for label, items in (("Likely cause", v.cause), (fix, v.fix)):
+    parts = [("Likely cause", v.cause), (fix, v.fix)]
+    if v.outcome == "feature_new":
+        parts = [("What would change", v.fix)]
+    elif v.outcome == "feature_exists":
+        parts = []
+    for label, items in parts:
         lines, left, cut = points(items, left)
         shortened = shortened or cut
         if lines:
@@ -374,11 +424,11 @@ def render(
     if issue_repo not in ISSUE_REPOS:
         raise ValueError(f"issue_repo must be one of {ISSUE_REPOS}")
     start = f"{MARKER}\n<!-- bug-pipeline:last-reply {last_reply:d} -->"
-    sections = [start, _opening(v, issue_repo, bool(fix_prs), versions)]
+    sections = [start, _opening(v, issue_repo, bool(fix_prs), versions, runs)]
     if fix_prs:
         sections.append(_open_fixes(fix_prs))
     if runs:
-        sections.append(_table(runs, issue_repo, versions))
+        sections.append(_table(runs, issue_repo, versions, read.kind == "feature"))
     sections += _explanation(v, run_url)
     if v.missing:
         missing = _missing(v.missing, run_url)

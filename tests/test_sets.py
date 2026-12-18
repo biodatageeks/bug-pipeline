@@ -951,3 +951,7 @@ def test_a_person_lets_a_set_with_a_dispute_go_on():
     assert next_step(s, replace(seen, issue_labels=NEEDS_HUMAN), CONFIG, NOW)[0] == "wait"
     assert next_step(s, seen, CONFIG, NOW)[0] == "start_fix_round"  # mary removed the label
     assert next_step(s, facts(), CONFIG, NOW)[0] == "mark_ready"  # and resolved the thread
+
+
+def test_an_enhancement_with_a_size_is_not_fixed():
+    assert module.size_to_fix(issue(labels=("enhancement", "size:S")), CONFIG) is None

@@ -6,6 +6,8 @@ missing record is an error: taken for an empty one, it would make every issue ne
 
 import base64
 import json
+import re
+import sys
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -19,6 +21,8 @@ FILE = "triage.json"
 KEEP = timedelta(days=30)
 
 _FIELDS = {"repo": str, "number": int, "reporter": str, "at": str, "status": str}
+# Entries from before the kind was recorded have neither.
+_OPTIONAL = ("kind", "outcome")
 
 
 class StateError(Exception):
@@ -166,21 +170,35 @@ def _without_old(entries: list[Entry], oldest: datetime) -> list[Entry]:
 
 
 def _item(e: Entry) -> dict[str, Any]:
-    return {
+    item = {
         "repo": e.repo,
         "number": e.number,
         "reporter": e.reporter,
         "at": e.at.astimezone(UTC).isoformat(),
         "status": e.status,
     }
+    for field in _OPTIONAL:
+        if getattr(e, field) is not None:
+            item[field] = getattr(e, field)
+    return item
 
 
 def _entry(item: Any) -> Entry:
-    if not isinstance(item, dict) or item.keys() != _FIELDS.keys():
+    if not isinstance(item, dict) or not _FIELDS.keys() <= item.keys() <= {*_FIELDS, *_OPTIONAL}:
         raise ValueError("an entry has the wrong fields")
     for field, kind in _FIELDS.items():
         if type(item[field]) is not kind:
             raise ValueError(f"{field} has the wrong type")
     if item["status"] not in get_args(Status):
         raise ValueError("unknown status")
+    item = dict(item)
+    for field in _OPTIONAL:
+        # A value that this code does not know stays as it is: a newer run may have written it.
+        if field in item and not _opaque(item[field]):
+            print(f"Dropped the {field} of {item['repo']}#{item['number']}: not a short word.", file=sys.stderr)
+            del item[field]
     return Entry(**item | {"at": datetime.fromisoformat(item["at"])})
+
+
+def _opaque(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-z_]{1,40}", value) is not None

@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 from collections import Counter
@@ -11,7 +12,7 @@ from bugpipe.alert import NOT_CHECKED
 from bugpipe.cli import main
 from bugpipe.comment import MARKER, REPLACED
 from bugpipe.config import load_config
-from bugpipe.verdict import ISSUE_REPOS, ReadResult
+from bugpipe.verdict import ISSUE_REPOS, InvalidAnswer, ReadResult
 from fake_gh import NO_NETWORK, WHEELS, FakeServer, gateway_error, http_error
 from test_workflows import INIT, REFUSAL, claude_answer
 
@@ -788,7 +789,7 @@ def test_publish(files, capsys, outputs):
     server = FakeServer(labels=["bug", "needs-info"])
     server.comment("mallory", f"{MARKER}\n\nnot by us, so the labels stay")
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
-    assert outputs() == {"result": "done"}
+    assert outputs() == {"result": "done", "kind": "bug", "outcome": "reproduced"}
     assert server.labels == {"bug", "needs-info", "confirmed", "size:S", "repo:formats"}
     [_, comment] = server.comments
     assert comment["body"].startswith(MARKER) and "bad � byte" in comment["body"]
@@ -818,7 +819,7 @@ def test_publish_when_the_labels_are_set_but_the_answer_is_an_error(lost, files,
     server = FakeServer()
     server.lost["POST", "/issues/7/labels"] = [lost]
     assert run(server, "publish", *ISSUE, *files(**PRESENT)) == 0
-    assert outputs() == {"result": "done"}
+    assert outputs() == {"result": "done", "kind": "bug", "outcome": "reproduced"}
     assert server.labels == {"confirmed", "repo:formats", "size:S"} and len(server.comments) == 1
 
 
@@ -863,7 +864,7 @@ def test_publish_without_a_run(files):
 def test_not_a_bug_is_done_without_a_comment(files, outputs):
     server = FakeServer()
     assert run(server, "publish", *ISSUE, *files(answer(kind="not_a_bug"), judge=None)) == 0
-    assert server.comments == [] and outputs() == {"result": "done"}
+    assert server.comments == [] and outputs() == {"result": "done", "kind": "not_a_bug", "outcome": "not_a_bug"}
 
 
 def test_publish_the_reason_for_a_maintainer(files):
@@ -932,7 +933,7 @@ def test_publish_fixed_in_release(files, outputs):
     server = FakeServer()
     judge = JUDGE | dict(outcome="fixed_in_release", size=None, repos=[], summary="CHANGELOG.md names it")
     assert run(server, "publish", *ISSUE, *files(judge=judge, **ABSENT)) == 0
-    assert server.labels == {"needs-human"} and outputs() == {"result": "fixed"}
+    assert server.labels == {"needs-human"} and outputs() == {"result": "fixed", "kind": "bug", "outcome": "fixed_in_release"}
     assert "latest release of polars-bio, `0.38.0`" in server.comments[0]["body"]
 
 
@@ -1155,7 +1156,7 @@ def test_a_failure_to_shorten_does_not_stop_anything(talk, outputs, capsys):
     outputs()
     server.failures["PATCH", "/comments/1"] = [http_error(502, "Bad Gateway")] * 4
     assert talk(server) == 3
-    assert outputs() == {"result": "done"} and "confirmed" in server.labels
+    assert outputs() == {"result": "done", "kind": "bug", "outcome": "reproduced"} and "confirmed" in server.labels
     assert "could not be shortened" in capsys.readouterr().out
     assert is_result(bodies(server)[0]) and is_result(bodies(server)[2])
     # The next triage edits the newest one and makes up for it.
@@ -1385,6 +1386,27 @@ def test_finish_done_marks_the_newest(outputs):
     assert finish(server, "done") == 0
     assert outputs() == {"give_up": "false"}
     assert server.entries == [entry("done", hours=1), *before[1:]]
+
+
+def test_finish_records_kind_and_outcome(outputs):
+    server = FakeServer(entries=[entry(hours=1), entry(number=8)])
+    assert run(server, "finish", *ISSUE, "--result", "done", "--kind", "feature", "--outcome", "feature_new") == 0
+    assert server.entries == [
+        entry("done", hours=1) | {"kind": "feature", "outcome": "feature_new"},
+        entry(number=8),
+    ]
+
+
+def test_finish_without_kind_leaves_old_entries_as_they_are():
+    server = FakeServer(entries=[entry(hours=1)])
+    assert finish(server, "done") == 0
+    assert server.entries == [entry("done", hours=1)]
+
+
+@pytest.mark.parametrize("flags", [["--kind", "wish"], ["--outcome", "maybe"]])
+def test_finish_refuses_an_unknown_kind_or_outcome(flags):
+    with pytest.raises(SystemExit):
+        run(FakeServer(entries=[entry()]), "finish", *ISSUE, "--result", "done", *flags)
 
 
 @pytest.mark.parametrize("result, status", [("failed", "failed"), ("waiting", "blocked")])
@@ -2302,3 +2324,135 @@ def test_the_alert_says_where_to_look_when_there_are_no_wheels(monkeypatch):
     server = FakeServer(entries=[entry("blocked", days=2)])
     assert scan(server, monkeypatch) == 0
     assert f"`{NOT_CHECKED}`" in server.alerts[0]["body"]
+
+
+@pytest.mark.parametrize("repo, name", [("polars-bio", "script.py"), ("formats", "script.rs")])
+def test_check_read_runs_a_script_for_a_feature(repo, name, tmp_path, outputs):
+    crate = "bio-format-bed" if repo == "formats" else None
+    code, out = check_read(tmp_path, answer(kind="feature", crate=crate), repo=repo)
+    assert code == 0
+    assert outputs()["run"] == "true"
+    assert sorted(p.name for p in out.iterdir()) == ["read.json", name]
+
+
+def test_result_passes_the_kind_to_the_judge(tmp_path, capsys):
+    judge = dict(JUDGE, outcome="not_reproduced", size=None, repos=[])
+    (tmp_path / "read.json").write_text(answer(kind="feature"))
+    (tmp_path / "judge.json").write_text(json.dumps(judge))
+    (tmp_path / "versions.json").write_text("{}")
+    args = argparse.Namespace(
+        repo="polars-bio", read=tmp_path / "read.json", judge=tmp_path / "judge.json",
+        versions=tmp_path / "versions.json", runs=tmp_path / "runs",
+    )  # fmt: skip
+    with pytest.raises(InvalidAnswer, match="not possible for a feature"):
+        cli._result(args)
+
+
+
+# --- backfill-kinds ---
+
+OLD_JUDGE = dict(cause="a string", duplicate_of=None, missing=[], outcome="reproduced", repos=["formats"], size="S")
+
+
+def triaged(server, number, read=None, judge=OLD_JUDGE, **change):
+    files = {"read": {"read.json": (read or answer()).encode()}}
+    if judge:
+        files["judge"] = {"judge.json": json.dumps(judge).encode()}
+    return server.triage_run(f"triage polars-bio {number}", files | change.pop("extra", {}), **change)
+
+
+def test_backfill_fills_from_artifacts_and_skips_missing_ones(outputs):
+    done = [entry("done", number=n, hours=n) for n in (1, 2, 3, 4, 5)]
+    other = [entry("blocked", number=6), entry("failed", number=9), entry("started", number=10)]
+    new = entry("fixed", number=11) | {"kind": "bug", "outcome": "reproduced"}
+    server = FakeServer(entries=[*done, *other, new])
+    triaged(server, 1)  # an old judge, from before summary, fix and related
+    triaged(server, 2, read=answer(kind="feature"), judge=OLD_JUDGE | {"outcome": "feature_new"})
+    triaged(server, 3, read=answer(kind="too_thin", script="", missing=["x"]), judge=None)
+    triaged(server, 5, read=answer(kind="not_a_bug", script=""), judge=None)
+    # Number 4 has no artifacts: its entry stays as it is.
+    server.triage_run("triage polars-bio 4", {})
+    assert run(server, "backfill-kinds", "--limit", 5) == 0
+    assert server.entries == [
+        done[0] | {"kind": "bug", "outcome": "reproduced"},
+        done[1] | {"kind": "feature", "outcome": "feature_new"},
+        done[2] | {"kind": "too_thin", "outcome": "not_reproduced"},
+        done[3],
+        done[4] | {"kind": "not_a_bug", "outcome": "not_a_bug"},
+        *other,
+        new,
+    ]
+
+
+def test_backfill_stops_at_the_limit():
+    server = FakeServer(entries=[entry("done", number=n, hours=n) for n in (1, 2, 3)])
+    for n in (1, 2, 3):
+        triaged(server, n)
+    assert run(server, "backfill-kinds", "--limit", 2) == 0
+    assert [e.get("kind") for e in server.entries] == ["bug", "bug", None]  # the newest first
+
+
+def test_backfill_does_not_stop_over_a_damaged_artifact(capsys):
+    server = FakeServer(entries=[entry("done", hours=1)])
+    triaged(server, 7, judge=OLD_JUDGE | {"outcome": "maybe"})
+    assert run(server, "backfill-kinds", "--limit", 5) == 0
+    assert server.entries == [entry("done", hours=1)]
+
+
+def test_backfill_leaves_entries_whose_artifacts_are_too_old():
+    old = entry("done", days=40)
+    server = FakeServer(entries=[old])
+    triaged(server, 7)
+    assert run(server, "backfill-kinds", "--limit", 5) == 0
+    assert server.entries == [old] and server.writes == []
+
+
+def test_backfill_without_a_judge_reads_only_the_kind():
+    server = FakeServer(entries=[entry("done", hours=1)])
+    old_read = json.loads(answer(kind="not_a_bug", script=""))
+    del old_read["reason"]  # reads before 17 December 08:06 UTC lack it
+    triaged(server, 7, read=json.dumps(old_read), judge=None)
+    assert run(server, "backfill-kinds", "--limit", 5) == 0
+    assert server.entries == [entry("done", hours=1) | {"kind": "not_a_bug", "outcome": "not_a_bug"}]
+
+
+# --- fix-admit takes the triage of a feature that is broken ---
+
+
+@pytest.mark.parametrize(
+    "kind, outcome, taken",
+    [
+        ("feature", "reproduced", True),
+        ("feature", "fixed_upstream", True),
+        ("feature", "feature_new", False),
+        ("feature", "feature_exists", False),
+        ("bug", "reproduced", True),
+        ("not_a_bug", "reproduced", False),
+    ],
+)
+def test_fix_admit_takes_a_feature_that_is_broken_like_a_bug(tmp_path, monkeypatch, kind, outcome, taken):
+    from bugpipe import cli
+    from bugpipe.cli import CommandError, Env
+
+    judge = dict(outcome=outcome, size="S", repos=["polars-bio"], summary="x", cause=[], fix=[],
+                 related=[], missing=[], duplicate_of=None)  # fmt: skip
+    read = dict(kind=kind, script="raise SystemExit(42)\n" if kind != "not_a_bug" else "", repeat=2,
+                missing=[], crate=None, reason=None)  # fmt: skip
+
+    def fetch(runner, run, name, folder):
+        folder.mkdir(parents=True)
+        (folder / f"{name}.json").write_text(json.dumps(judge if name == "judge" else read))
+
+    monkeypatch.setattr(cli, "finished_triages", lambda *a: [1])
+    monkeypatch.setattr(cli, "artifact_names", lambda *a: {"read", "judge"})
+    monkeypatch.setattr(cli, "download_artifact", fetch)
+    env = Env(runner=None, now=NOW, sleep=lambda s: None)  # type: ignore[arg-type]
+    out = tmp_path / "out"
+    if taken:
+        assert cli._triage_files(env, "polars-bio", 7, out) == ["polars-bio"]
+        assert (out / "read" / "script.py").read_text() == "raise SystemExit(42)\n"
+        # no read.json: the proof runs the script as for a bug
+        assert not (out / "read" / "read.json").exists()
+    else:
+        with pytest.raises(CommandError, match="no triage"):
+            cli._triage_files(env, "polars-bio", 7, out)

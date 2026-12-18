@@ -11,6 +11,8 @@
         "fixed_in_release",
         "fixed_upstream",
         "not_reproduced",
+        "feature_exists",
+        "feature_new",
         "intended",
         "duplicate",
         "needs_private_or_large_data",

@@ -26,7 +26,20 @@ CONFIG = replace(
         "functions": "biodatageeks/datafusion-bio-functions",
     },
 )
-NOTHING = {"triaged": 0, "confirmed": 0, "needs_info": 0, "fixing": 0, "waiting": 0}
+NOTHING = {
+    "triaged": 0,
+    "confirmed": 0,
+    "needs_info": 0,
+    "fixing": 0,
+    "waiting": 0,
+    "bugs": {"confirmed": 0, "needs_info": 0, "other": 0, "retrying": 0},
+    "features": {
+        "exists": 0,
+        "became_bug": 0,
+        "new": 0,
+        "sizes": {"S": 0, "M": 0, "L": 0, "XL": 0},
+    },
+}
 
 
 def issue(number, *labels, repo="polars-bio", title="It crashes"):
@@ -39,6 +52,10 @@ def entry(status, number=7, repo="polars-bio", **age):
 
 def status(issues=(), entries=(), alert_number=None, enabled=True):
     return build(list(issues), list(entries), alert_number, enabled, CONFIG, NOW)
+
+
+def verdict(number, kind, outcome, repo="polars-bio"):
+    return Entry(repo, number, "alice", NOW - timedelta(hours=1), "done", kind, outcome)
 
 
 # --- what it says ---
@@ -92,6 +109,132 @@ def test_labels_are_counted():
         "functions": NOTHING | {"confirmed": 1},
     }
     assert found["sizes"] == {"S": 2, "M": 0, "L": 0, "XL": 1}
+
+
+def test_bugs_and_features_are_counted_apart():
+    issues, entries = [], []
+    n = 0
+
+    def add(kind, outcome, *labels):
+        nonlocal n
+        n += 1
+        issues.append(issue(n, *labels))
+        entries.append(verdict(n, kind, outcome))
+
+    for outcome in ("reproduced", "fixed_upstream", "fixed_on_master", "reproduced"):
+        add("bug", outcome, "confirmed")
+    add("bug", "not_reproduced", "needs-info")
+    add("too_thin", "not_reproduced")
+    add("bug", "duplicate")
+    add("needs_private_or_large_data", "needs_private_or_large_data")
+    add("feature", "feature_exists", "enhancement")
+    add("feature", "reproduced", "confirmed")
+    add("feature", "fixed_upstream")
+    for size in ("S", "S", "M", "XL", "L"):
+        add("feature", "feature_new", "enhancement", f"size:{size}")
+    repo = status(issues, entries)["repos"]["polars-bio"]
+    assert repo["bugs"] == {"confirmed": 4, "needs_info": 2, "other": 2, "retrying": 0}
+    assert repo["features"] == {
+        "exists": 1,
+        "became_bug": 2,
+        "new": 5,
+        "sizes": {"S": 2, "M": 1, "L": 1, "XL": 1},
+    }
+
+
+def test_enhancement_sizes_stay_out_of_bug_sizes():
+    found = status(
+        [issue(1, "confirmed", "size:S"), issue(2, "enhancement", "size:S", "size:M")],
+        [verdict(1, "bug", "reproduced"), verdict(2, "feature", "feature_new")],
+    )
+    assert found["sizes"] == {"S": 1, "M": 0, "L": 0, "XL": 0}
+    assert found["repos"]["polars-bio"]["features"]["sizes"] == {"S": 1, "M": 1, "L": 0, "XL": 0}
+
+
+def test_feature_sizes_need_the_enhancement_label_and_a_new_feature():
+    found = status(
+        [issue(1, "size:S"), issue(2, "enhancement", "size:L"), issue(3, "enhancement", "size:M")],
+        [
+            verdict(1, "feature", "feature_new"),
+            verdict(2, "feature", "feature_exists"),
+            verdict(3, "feature", "feature_new"),
+        ],
+    )
+    assert found["repos"]["polars-bio"]["features"]["sizes"] == {"S": 0, "M": 1, "L": 0, "XL": 0}
+
+
+def test_unknown_kind_counts_only_as_triaged():
+    entries = [
+        verdict(1, "not_a_bug", "not_a_bug"),
+        verdict(2, "idea", "reproduced"),  # unknown, kept as it is
+        Entry("polars-bio", 3, "alice", NOW, "done"),  # an old entry without a kind
+        verdict(4, "bug", "something_new"),  # unknown outcome of a bug
+    ]
+    found = status([issue(n) for n in range(1, 5)], entries)["repos"]["polars-bio"]
+    assert found["triaged"] == 4
+    assert found["bugs"] == NOTHING["bugs"] | {"other": 1}
+    assert found["features"] == NOTHING["features"]
+
+
+def test_closed_issues_are_not_counted_in_bugs_and_features():
+    found = status([], [verdict(1, "bug", "reproduced"), verdict(2, "feature", "feature_new")])
+    assert found["repos"]["polars-bio"] == NOTHING | {"triaged": 2}
+
+
+def test_the_last_triage_of_an_issue_decides():
+    entries = [
+        replace(verdict(1, "bug", "not_reproduced"), at=NOW - timedelta(days=2)),
+        verdict(1, "feature", "feature_new"),
+    ]
+    found = status([issue(1)], entries)["repos"]["polars-bio"]
+    assert found["bugs"] == NOTHING["bugs"]
+    assert found["features"]["new"] == 1
+
+
+def test_retrying_counts_waiting_and_failed_issues():
+    day = datetime(2026, 12, 18, 7, 10, tzinfo=UTC)
+
+    def run(repo, number, status, hours, **kw):
+        return Entry(repo, number, "bob", day + timedelta(hours=hours), status, **kw)
+
+    entries = [
+        run("formats", 298, "failed", 0),
+        run("functions", 346, "failed", 0),
+        run("functions", 346, "done", 1, kind="bug", outcome="reproduced"),
+        run("polars-bio", 5, "waiting", 0),
+        run("polars-bio", 6, "failed", 0),
+        run("polars-bio", 6, "blocked", 1),
+        run("polars-bio", 7, "done", 0, kind="bug", outcome="reproduced"),
+        run("polars-bio", 7, "waiting", 1),
+        run("polars-bio", 8, "failed", 0),  # closed
+    ]
+    issues = [
+        issue(5, repo="polars-bio"),
+        issue(6),
+        issue(7),
+        issue(298, repo="formats"),
+        issue(346, repo="functions"),
+    ]
+    repos = status(issues, entries)["repos"]
+    assert repos["formats"]["bugs"]["retrying"] == 1
+    assert repos["functions"]["bugs"]["retrying"] == 0
+    assert repos["functions"]["bugs"]["confirmed"] == 1
+    assert repos["polars-bio"]["bugs"]["retrying"] == 3
+
+
+def test_old_fields_are_kept():
+    found = status(
+        [issue(1, "confirmed"), issue(2, "needs-info"), issue(3, "needs-human")],
+        [verdict(1, "bug", "reproduced")],
+    )
+    assert {k: found["repos"]["polars-bio"][k] for k in NOTHING if k not in ("bugs", "features")} == {
+        "triaged": 1,
+        "confirmed": 1,
+        "needs_info": 1,
+        "fixing": 0,
+        "waiting": 1,
+    }
+    assert found["version"] == 1
 
 
 def test_what_waits_for_a_person():

@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "required": ["kind", "script", "repeat", "missing", "crate", "reason"],
   "properties": {
-    "kind": {"type": "string", "enum": ["bug", "not_a_bug", "too_thin", "needs_private_or_large_data"]},
+    "kind": {"type": "string", "enum": ["bug", "feature", "not_a_bug", "too_thin", "needs_private_or_large_data"]},
     "script": {"type": "string", "maxLength": 20000},
     "repeat": {"type": "integer", "minimum": 1, "maximum": 50},
     "crate": {"type": ["string", "null"], "pattern": "^[a-z0-9-]{1,60}$"},

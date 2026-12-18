@@ -25,6 +25,9 @@ ITEMS = 20  # in each list
 TITLE_LENGTH = 80
 MARKS = 2  # combining marks in a row; more of them would cover the lines around the title
 SIZES = ("S", "M", "L", "XL")
+# Kinds that are bugs. Any other kind (not_a_bug, feature, one that is unknown) is no bug.
+_BUG_KINDS = ("bug", "too_thin", "needs_private_or_large_data")
+_CONFIRMED = ("reproduced", "fixed_upstream", "fixed_on_master")
 # These show nothing either, but Unicode counts them as letters, marks or symbols.
 _BLANK = {0x34F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}
 _BLANK.update(range(0x180B, 0x1810), range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0))
@@ -57,6 +60,19 @@ def build(
         name = PIPELINE_REPO.split("/")[1]
         waiting.insert(0, _waiting(name, PIPELINE_REPO, alert_number, alert.TITLE, "stuck"))
 
+    last = _last_triage(entries)
+    open_issues = {(i.repo, i.number): i for i in issues}
+
+    by_issue: dict[tuple[str, int], list[Entry]] = {}
+    for e in entries:
+        by_issue.setdefault((e.repo, e.number), []).append(e)
+
+    def retrying(repo: str) -> int:
+        return sum(k[0] == repo and k in open_issues and _is_retrying(v) for k, v in by_issue.items())
+
+    def verdicts(repo: str) -> list[tuple[Entry, OpenIssue]]:
+        return [(e, open_issues[k]) for k, e in last.items() if k[0] == repo and k in open_issues]
+
     def labelled(label: str, repo: str | None = None) -> int:
         return sum(label in i.labels and repo in (None, i.repo) for i in issues)
 
@@ -72,14 +88,79 @@ def build(
                 "needs_info": labelled("needs-info", repo),
                 "fixing": sum(f["repo"] == repo for f in fixes),
                 "waiting": sum(w["repo"] == repo for w in waiting),
+                "bugs": _bugs(verdicts(repo), retrying(repo)),
+                "features": _features(verdicts(repo)),
             }
             for repo in config.repos
         },
-        "sizes": {size: labelled(f"size:{size}") for size in SIZES},
+        "sizes": {
+            size: sum({"confirmed", f"size:{size}"} <= i.labels for i in issues)
+            for size in SIZES
+        },
         "waiting": waiting[:ITEMS],
         "fixes": fixes[:ITEMS],
         "fixes_limit": config.sets_fixing,
     }
+
+
+def _last_triage(entries: list[Entry]) -> dict[tuple[str, int], Entry]:
+    """The last `done` or `fixed` entry of each issue."""
+    last: dict[tuple[str, int], Entry] = {}
+    for e in sorted(entries, key=lambda e: e.at):
+        if e.status in ("done", "fixed"):
+            last[(e.repo, e.number)] = e
+    return last
+
+
+def _is_retrying(entries: list[Entry]) -> bool:
+    """The last entry is `waiting`, or a run failed and no triage worked after it."""
+    entries = sorted(entries, key=lambda e: e.at)
+    if not entries:
+        return False
+    if entries[-1].status == "waiting":
+        return True
+    for e in reversed(entries):
+        if e.status in ("done", "fixed"):
+            return False
+        if e.status == "failed":
+            return True
+    return False
+
+
+def _bugs(found: list[tuple[Entry, OpenIssue]], retrying: int) -> dict[str, int]:
+    bugs = {"confirmed": 0, "needs_info": 0, "other": 0, "retrying": retrying}
+    for e, _ in found:
+        if e.kind not in _BUG_KINDS:
+            continue  # a feature, not_a_bug, no kind or an unknown one
+        if e.outcome in _CONFIRMED:
+            bugs["confirmed"] += 1
+        elif e.outcome == "not_reproduced":
+            bugs["needs_info"] += 1
+        else:  # also no outcome, or an unknown one
+            bugs["other"] += 1
+    return bugs
+
+
+def _features(found: list[tuple[Entry, OpenIssue]]) -> dict[str, Any]:
+    features: dict[str, Any] = {
+        "exists": 0,
+        "became_bug": 0,
+        "new": 0,
+        "sizes": dict.fromkeys(SIZES, 0),
+    }
+    for e, i in found:
+        if e.kind != "feature":
+            continue
+        if e.outcome == "feature_exists":
+            features["exists"] += 1
+        elif e.outcome in ("reproduced", "fixed_upstream"):
+            features["became_bug"] += 1
+        elif e.outcome == "feature_new":
+            features["new"] += 1
+            if "enhancement" in i.labels:
+                for size in SIZES:
+                    features["sizes"][size] += f"size:{size}" in i.labels
+    return features
 
 
 def _waiting(repo: str, full_name: str, number: int, title: str, action: str) -> dict[str, Any]:

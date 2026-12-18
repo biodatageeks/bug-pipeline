@@ -28,6 +28,7 @@ TRIAGE_LABELS = frozenset(
         "needs-info",
         "fixed-on-master",
         "needs-human",
+        "enhancement",
         "size:S",
         "size:M",
         "size:L",
