@@ -1,0 +1,47 @@
+{
+ "source": "https://github.com/biodatageeks/polars-bio/pull/539",
+ "about": "A review without findings that Codex started by itself when the PR was opened.",
+ "head": {
+  "oid": "3e1b1bac1f0b70f44bfa64c4b369dd160e9c4754",
+  "committedDate": "2026-12-17T16:15:51Z"
+ },
+ "comments": [
+  {
+   "fullDatabaseId": "7812411235",
+   "createdAt": "2026-12-17T16:16:41Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3e1b1bac1f0b70f44bfa64c4b369dd160e9c4754\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-17T16:17:44.502655Z\">2026-12-17T16:17:44.502655Z</relative-time> | `3e1b1ba` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>\n\n</details>",
+   "lastEditedAt": "2026-12-17T16:17:45Z",
+   "editor": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "userContentEdits": {
+    "totalCount": 2,
+    "nodes": [
+     {
+      "editedAt": "2026-12-17T16:17:45Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3e1b1bac1f0b70f44bfa64c4b369dd160e9c4754\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-17T16:17:44.502655Z\">2026-12-17T16:17:44.502655Z</relative-time> | `3e1b1ba` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-17T16:16:41Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3e1b1bac1f0b70f44bfa64c4b369dd160e9c4754\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-12-17T16:16:38.884719Z\">2026-12-17T16:16:38.884719Z</relative-time> | `3e1b1ba` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "reviews": [],
+ "threads": []
+}

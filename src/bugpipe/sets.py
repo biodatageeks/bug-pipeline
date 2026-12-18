@@ -17,7 +17,7 @@ from typing import Any, Literal, get_args
 from bugpipe.config import Config
 from bugpipe.github import PIPELINE_REPO, STOP_LABELS, OpenIssue, Runner, run_gh
 from bugpipe.limits import FAILURES_TO_GIVE_UP, require_zone
-from bugpipe.reviews import Review
+from bugpipe.reviews import Finding, Review
 from bugpipe.scan import RUN_TIME, STUCK_TIME, Found, Stuck
 from bugpipe.state import Record
 from bugpipe.verdict import ISSUE_REPOS, IssueRepo
@@ -371,6 +371,8 @@ def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, s
             return _try(s, "start_review", "Claude's review of these commits is missing")
         if late := [repo for repo in s.prs if not _codex_reviewed(s, f, repo)]:
             return _codex(s, f, late, now)
+        if _only_disputed(s, f):
+            return "hand_over", "the fix disputes all open findings, and only a person can decide"
         if count := _open_findings(s, f):
             return _fix(s, config, f"{count} open finding{'s' if count > 1 else ''}", count)
     if waiting := [repo for repo in s.prs if ci.get(repo) != "passed"]:
@@ -436,7 +438,8 @@ def _codex(s: FixSet, f: Facts, late: list[str], now: datetime) -> tuple[Step, s
         return "request_codex", f"no answer from Codex in {where}, so it is asked once more"
     # The second request may be late too, if there was no scan for some time.
     if now - first >= CODEX_TIME and now - last >= CODEX_ASK_AGAIN:
-        return "hand_over", f"no answer from Codex for 3 hours in {where}"
+        whys = dict.fromkeys(f.codex[r].why for r in late if r in f.codex and f.codex[r].why)
+        return "hand_over", "; ".join([f"no answer from Codex for 3 hours in {where}", *whys])
     return "wait", f"Codex has not finished in {where}"
 
 
@@ -455,12 +458,26 @@ def _codex_reviewed(s: FixSet, f: Facts, repo: str) -> bool:
     return repo in f.codex and _reviewed(f.codex[repo], {repo: s.heads[repo]})
 
 
-def _open_findings(s: FixSet, f: Facts) -> int | None:
-    """How many findings must be fixed, or None if a review of the current commits is missing."""
+def _blocking(s: FixSet, f: Facts) -> list[Finding] | None:
+    """What must be fixed, or None if a review of the current commits is missing."""
     if not _reviewed(f.claude, s.heads) or not all(_codex_reviewed(s, f, r) for r in s.prs):
         return None
     reviews = [f.claude, *(f.codex[repo] for repo in s.prs)]
-    return sum(finding.severity != "note" for r in reviews for finding in r.findings)
+    return [finding for r in reviews for finding in r.findings if finding.severity != "note"]
+
+
+def _open_findings(s: FixSet, f: Facts) -> int | None:
+    found = _blocking(s, f)
+    return None if found is None else len(found)
+
+
+def _only_disputed(s: FixSet, f: Facts) -> bool:
+    """Whether another round can only repeat a dispute.
+
+    Not in the round after which a person let the set go on: then the findings are to be fixed.
+    """
+    found = _blocking(s, f)
+    return bool(found) and all(x.disputed for x in found) and s.round > s.resumed_round
 
 
 def stuck_sets(sets: list[FixSet], now: datetime) -> list[Stuck]:

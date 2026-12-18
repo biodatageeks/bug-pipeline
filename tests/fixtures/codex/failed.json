@@ -1,0 +1,206 @@
+{
+ "source": "https://github.com/biodatageeks/datafusion-bio-formats/pull/272, as it was at 2026-10-27T04:57:28Z",
+ "about": "The review of the last commit failed.",
+ "head": {
+  "oid": "bdc4d2c5de00fea7985d9b1b8b7ddb53fb9e06d0",
+  "committedDate": "2026-10-27T04:53:47Z"
+ },
+ "comments": [
+  {
+   "fullDatabaseId": "6433664806",
+   "createdAt": "2026-10-27T04:20:38Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6433668407",
+   "createdAt": "2026-10-27T04:20:56Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"bdc4d2c5de00fea7985d9b1b8b7ddb53fb9e06d0\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"failed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ⚠️ **Failed** <relative-time datetime=\"2026-10-27T04:57:27.011112Z\">2026-10-27T04:57:27.011112Z</relative-time><br/>We couldn’t complete this review. Comment `@codex review` to try again. | `bdc4d2c` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": "2026-10-27T04:57:28Z",
+   "editor": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "userContentEdits": {
+    "totalCount": 6,
+    "nodes": [
+     {
+      "editedAt": "2026-10-27T04:57:28Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"bdc4d2c5de00fea7985d9b1b8b7ddb53fb9e06d0\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"failed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ⚠️ **Failed** <relative-time datetime=\"2026-10-27T04:57:27.011112Z\">2026-10-27T04:57:27.011112Z</relative-time><br/>We couldn’t complete this review. Comment `@codex review` to try again. | `bdc4d2c` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-27T04:40:45Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"27e0dce7f49415db6820bd3c9e095ec475484982\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-27T04:40:44.980099Z\">2026-10-27T04:40:44.980099Z</relative-time> | `27e0dce` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-27T04:39:07Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"27e0dce7f49415db6820bd3c9e095ec475484982\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-27T04:39:05.048160Z\">2026-10-27T04:39:05.048160Z</relative-time> | `27e0dce` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-27T04:32:16Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"27e0dce7f49415db6820bd3c9e095ec475484982\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-27T04:32:15.187544Z\">2026-10-27T04:32:15.187544Z</relative-time> | `27e0dce` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-27T04:30:49Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"27e0dce7f49415db6820bd3c9e095ec475484982\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-27T04:30:47.294422Z\">2026-10-27T04:30:47.294422Z</relative-time> | `27e0dce` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-10-27T04:20:56Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"01ca54267ffd90fcaafaf2d4c67a35fde1bcd92e\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-10-27T04:20:53.052135Z\">2026-10-27T04:20:53.052135Z</relative-time> | `01ca542` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fullDatabaseId": "6433788175",
+   "createdAt": "2026-10-27T04:30:33Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6433808953",
+   "createdAt": "2026-10-27T04:32:14Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Can't wait for the next one!\n\n**Reviewed commit:** `27e0dce7f4`\n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6433890572",
+   "createdAt": "2026-10-27T04:38:49Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "6434120396",
+   "createdAt": "2026-10-27T04:57:18Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  }
+ ],
+ "reviews": [
+  {
+   "fullDatabaseId": "5662285181",
+   "createdAt": "2026-10-27T04:40:42Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `27e0dce7f4`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary> (shortened) </details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "27e0dce7f49415db6820bd3c9e095ec475484982"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  }
+ ],
+ "threads": [
+  {
+   "id": "thread-4385138059",
+   "isResolved": false,
+   "resolvedBy": null,
+   "path": "datafusion/bio-format-vcf/src/serializer.rs",
+   "line": 1201,
+   "originalLine": 1197,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4385138059",
+      "createdAt": "2026-10-27T04:40:42Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Exclude joined INFO text from decoded scalar matching**\n\nWhen an annotation replaces an existing INFO field with a scalar string marked `Number=.`, this comparison treats the new joined VCF text as a logical scalar value, despite `is_joined_info_text` explicitly assigning that shape verbatim serialization semantics. For example, source `CSQ=a%2Cb` represents one list element, but replacing its typed column with joined text `a,b` represents two elements. The decoded comparison returns true and restores `CSQ=a%2Cb`, silently discarding the annotation's changed list structure. Skip this raw-value reuse for joined-text columns, or compare them using their encoded/list semantics instead.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "27e0dce7f49415db6820bd3c9e095ec475484982"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

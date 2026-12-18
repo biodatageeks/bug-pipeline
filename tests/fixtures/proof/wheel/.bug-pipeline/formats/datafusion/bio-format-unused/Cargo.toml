@@ -1,0 +1,4 @@
+[package]
+name = "datafusion-bio-format-unused"
+version = "0.1.0"
+edition.workspace = true

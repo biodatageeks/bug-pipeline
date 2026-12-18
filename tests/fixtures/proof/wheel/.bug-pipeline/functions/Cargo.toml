@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["datafusion/bio-function-tiny", "datafusion/bio-function-unused"]
+
+[workspace.package]
+edition = "2024"

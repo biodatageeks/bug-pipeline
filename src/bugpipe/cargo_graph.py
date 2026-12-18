@@ -10,7 +10,8 @@ same target, lockfile already updated):
 
 Exit status 1, with the problems on stderr, when a datafusion-bio-format-* or
 datafusion-bio-function-* crate comes from more than one source, from a source
-other than its repo, or from another commit or tag than the one given.
+other than its repo, or from another commit or tag than the one given. If the folder
+of a source (an absolute path) is given instead, all its crates must come from there.
 """
 
 import argparse
@@ -44,7 +45,8 @@ def check_graph(tree: str, formats: str, functions: str) -> list[str]:
     """Problems found in the `cargo tree` output; an empty list means all is well."""
     wanted = {"formats": formats, "functions": functions}
     for key, value in wanted.items():
-        _check(key, value)
+        if not value.startswith("/"):
+            _check(key, value)
 
     # package name -> set of (version, source); repo key -> set of (kind, ref, sha)
     sources: dict[str, set[tuple[str, str | None]]] = {}
@@ -60,7 +62,12 @@ def check_graph(tree: str, formats: str, functions: str) -> list[str]:
             continue
         sources.setdefault(name, set()).add((m["version"], source))
         git = _GIT.match(source or "")
-        if git and git["url"] == URL.format(REPOS[key]):
+        if wanted[key].startswith("/"):
+            if (source or "").startswith(wanted[key] + "/"):
+                refs[key].add(("path", wanted[key], ""))
+            else:
+                problems.append(f"{name} comes from {source or 'a registry'}, not from {wanted[key]}")
+        elif git and git["url"] == URL.format(REPOS[key]):
             refs[key].add((git["kind"], git["ref"], git["sha"]))
         elif name.startswith(_CRATE_PREFIX[key]):
             problems.append(
@@ -81,7 +88,9 @@ def check_graph(tree: str, formats: str, functions: str) -> list[str]:
         if len(found_refs) > 1:
             problems.append(f"{key}: more than one pin in the graph: {sorted(found_refs)}")
         for kind, ref, sha in sorted(found_refs):
-            if re.fullmatch(r"[0-9a-f]{40}", value):
+            if kind == "path":
+                ok = ref == value
+            elif re.fullmatch(r"[0-9a-f]{40}", value):
                 # cargo tree prints only the first 8 hex digits of the commit
                 ok = value.startswith(sha)
             else:

@@ -48,7 +48,54 @@ Not tested: whether Codex accepts a comment made with such a token, and whether 
 
 **For the later plans.** Trust the comment only if its author is `chatgpt-codex-connector[bot]`, the `status` is
 `completed`, and the `commit_sha` is the newest commit of the PR. The format is not documented, so a comment that does not
-fit it must count as "not reviewed". Not seen yet: how the comment looks while a review is running.
+fit it must count as "not reviewed".
+
+**Added later on the same day**, from all 157 PRs of the three repositories and this one that have a summary. GitHub keeps
+every version of an edited comment, so this also shows what a summary looked like before. 704 versions have the hidden JSON.
+
+| Seen | Form | Meaning for the pipeline |
+| --- | --- | --- |
+| 363 times | `status` is `running`, both flags are `null` | Running. The first version is not edited yet |
+| 335 times | `completed` with a commit, both flags the same | Finished |
+| 4 times | `completed`, but `commit_sha` is `null` | Not reviewed |
+| 2 times | `failed` ("We couldn't complete this review") | Not reviewed |
+| 392 versions | Only the table, no hidden JSON (until the middle of October) | Not reviewed |
+
+- **The flags are not enough.** A review that found nothing new can still set them to `true`, because of findings of older
+  commits. How is not clear: with one that nobody had answered they were `true` 30 times and `false` 39 times. With only
+  answered ones they were `false` 56 of 57 times, whatever the answer was. In
+  [formats PR #264](https://github.com/biodatageeks/datafusion-bio-formats/pull/264) a person disputed a finding, and the
+  next review of the same commit set both flags to `false`. Codex never said that the finding was wrong.
+- The two flags were always the same in these PRs, but not in other projects: 20 finished reviews there had
+  `has_any_findings: true` and `has_unresolved_findings: false`. All of them had findings of older commits and none of the
+  reviewed one. `false` and `true` was never seen.
+- **Findings** are the first comments of review threads. Their `originalCommit` was always the reviewed commit (246 of 246).
+  Once, a finding was in the text of a review and not on a line
+  ([functions PR #272](https://github.com/biodatageeks/datafusion-bio-functions/pull/272)). In other projects, twice, it was in
+  a normal comment on the PR, with the same marker and a link to the code
+  ([example](https://github.com/bitwisecook/tcl-lsp/pull/3091)). No other place was found in these PRs and 160 PRs of other
+  projects: no check run, no commit status, nothing in the text of the PR, and nothing in the summary but the table.
+- **The security review** is another one, which can run next to each review ("you're opted in"). It adds a list of findings
+  to the summary and has threads of its own. The pipeline does not read it, so it must be off: with it, no review counts.
+- Codex reviews drafts when it is asked. On this day it also reviewed three new PRs by itself ("PR opened").
+- **The summary does not say who asked**, nor what for. Codex also reviews PRs of other projects when somebody asks who may
+  not write there, so a stranger can ask for a review of one harmless file. But each start is a version of the summary. Of
+  563 starts, 560 came after a request of their own and 3 were automatic. 3 requests gave no start of their own.
+- **A start comes soon after its request:** 16 seconds (median) and at most 69 in these PRs. In 109 PRs of other projects it was
+  at most 35 seconds for 572 of 575 starts, and 89 for one that came after an automatic review. The other two (6 and 8
+  minutes) were second tries: after a review has failed, Codex can start it again by itself. This was also seen here once,
+  after 84 seconds.
+- **If Codex refuses a request**, for example because of a usage limit, the summary goes to `failed` without a start, and a
+  comment without `codex-review-receipt:v1` says why.
+- **Two requests within seconds** give two starts, but often only one end. So if one of them is not ours, the pipeline cannot
+  tell whose review has ended, and this commit does not become green. A maintainer has to look at it.
+- The last column of the table says what started a review: "Manual request" or "PR opened" in these PRs, and also
+  "New commits" or "Draft marked ready" in those of other projects.
+- Nobody but Codex has edited a summary or a finding so far. GraphQL would show it (`lastEditedAt`, `editor`); REST does not
+  tell who edited a comment.
+
+`src/bugpipe/codex.py` has the rules that follow from this. A review counts only if the pipeline asked for it after the
+newest commit, and if every start by hand fits to a request of the pipeline. Examples are in `tests/fixtures/codex/`.
 
 ## 3. Merge queue
 

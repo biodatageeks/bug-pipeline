@@ -60,7 +60,7 @@ GitHub disables the timer of `scan.yml` after 60 days without activity. While th
 
 - `src/bugpipe/` - the Python package with the pipeline logic.
 - `tests/` - unit tests for the package.
-- `repro/` - runs a reproduction in locked-down containers, and the images for it: a Python script against polars-bio (`run.sh`), or a Rust program against a crate of the other two repositories (`run-rust.sh`).
+- `repro/` - runs a reproduction in locked-down containers, and the images for it: a Python script against polars-bio (`run.sh`), or a Rust program against a crate of the other two repositories (`run-rust.sh`). For a fix, it also runs one new test (`run-tests.sh`) and builds a wheel of polars-bio from changed sources (`build-wheel.sh`).
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
 - `evals/` - the trial on 15 issues (`triage.csv`): the last verdict of the pipeline next to the one the maintainer accepted. The maintainer looked at a table of verdicts from Claude and Codex and gave none of their own before. An empty cell means that the maintainer has not judged the last verdict.
@@ -76,7 +76,7 @@ uv run pytest -q
 uv run actionlint
 ```
 
-The tests that run real containers need Docker and a network connection. They build the images `bug-pipeline-repro` and `bug-pipeline-repro-rust`:
+The tests that run real containers need Docker and a network connection. They build the images `bug-pipeline-repro`, `bug-pipeline-repro-pytest`, `bug-pipeline-repro-rust` and `bug-pipeline-repro-wheel`:
 
 ```
 uv run pytest -m docker -q
