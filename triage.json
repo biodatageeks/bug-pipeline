@@ -39,21 +39,27 @@
     "number": 532,
     "reporter": "CalvinRusley",
     "at": "2026-12-17T15:00:31.068419+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "feature",
+    "outcome": "feature_new"
   },
   {
     "repo": "polars-bio",
     "number": 536,
     "reporter": "winternewt",
     "at": "2026-12-17T15:00:40.491768+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "formats",
     "number": 302,
     "reporter": "winternewt",
     "at": "2026-12-17T15:43:30.590691+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "formats",
@@ -67,14 +73,18 @@
     "number": 299,
     "reporter": "winternewt",
     "at": "2026-12-17T15:43:35.398793+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "functions",
     "number": 345,
     "reporter": "winternewt",
     "at": "2026-12-17T15:43:39.395343+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "functions",
