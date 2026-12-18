@@ -14,7 +14,7 @@ import pytest
 
 from bugpipe import loop, rounds
 from bugpipe.config import load_config
-from bugpipe.github import CheckRun, Comment, GitHub, Issue, LabelEvents, OpenIssue, PullState, WorkflowRun
+from bugpipe.github import CheckRun, Comment, GhError, GitHub, Issue, LabelEvents, OpenIssue, PullState, WorkflowRun
 from bugpipe.reviews import Finding, Review
 from bugpipe.sets import comment_key, new_set, run_ended, to_json
 from fake_gh import FakeGh, pages
@@ -121,7 +121,7 @@ def test_a_new_set_needs_labels_that_rest_says_are_the_maintainer_s():
 
 
 def check(name, status="completed", conclusion="success", started=NOW, app="github-actions"):
-    return CheckRun(name, app, status, conclusion, started)
+    return CheckRun(7, name, app, status, conclusion, started)
 
 
 def test_ci_takes_the_newest_run_of_each_check():
@@ -181,6 +181,7 @@ class World(loop.Reader):
     events: LabelEvents = field(default_factory=lambda: LabelEvents({"confirmed": APP, "size:S": "mary"}, {}, {}))
     prs: dict = field(default_factory=dict)  # repo -> Pr
     checks_of: dict = field(default_factory=dict)  # commit -> [CheckRun]
+    job_logs: dict = field(default_factory=dict)  # check run id -> text; others cannot be read
     workflow: dict = field(default_factory=lambda: {loop.FIX: [], loop.REVIEW: []})
     stored: dict = field(default_factory=dict)  # run id -> {artifact: {file: text}}
     codex_of: dict = field(default_factory=dict)  # commit -> what Codex found in its review of it
@@ -212,6 +213,11 @@ class World(loop.Reader):
 
     def checks(self, repo, commit):
         return self.checks_of.get(commit, [])
+
+    def job_log(self, repo, job_id):
+        if job_id not in self.job_logs:
+            raise GhError(1, f"GET jobs/{job_id}/logs", 404, "gone", 1)
+        return self.job_logs[job_id]
 
     def ready_at(self, repo, n):
         return self.prs[repo].ready_at
@@ -1114,3 +1120,87 @@ def test_the_evidence_after_a_review_shows_its_gates(tmp_path):
     # A record of other commits than were reviewed changes nothing.
     (gates / "heads.json").write_text(json.dumps(record | {"heads": {"functions": sha("f2")}}))
     assert rounds.review_evidence(s, gates, "u") is None
+
+
+# --- the log of a failed check in the finding ---
+
+SAMPLE_LOG = "\n".join([
+    "2026-12-18T18:39:40.0000000Z ##[group]Run cargo clippy",
+    "2026-12-18T18:39:41.0000000Z    Compiling a v0.1.0",
+    "2026-12-18T18:39:41.6316907Z \x1b[1m\x1b[91merror\x1b[0m\x1b[1m: equal expressions as operands to `/`\x1b[0m",
+    "2026-12-18T18:39:41.6358652Z ##[error]  \x1b[1m\x1b[94m--> \x1b[0mdatafusion/bio-function-pileup/tests/one_based_last_base_test.rs:60:17",
+    "2026-12-18T18:39:41.6360000Z    \x1b[1m\x1b[94m|\x1b[0m",
+    "2026-12-18T18:39:41.6361000Z \x1b[1m\x1b[94m60\x1b[0m \x1b[1m\x1b[94m|\x1b[0m         return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;",
+    "2026-12-18T18:40:04.9812029Z ##[error]Process completed with exit code 101.",
+])  # fmt: skip
+
+
+def red_world(logs):
+    w = World()
+    w.prs["functions"] = Pr(400, sha("f"), draft=False)
+    w.checks_of[sha("f")] = [CheckRun(55, "build-test", "github-actions", "completed", "failure", NOW)]
+    w.job_logs = logs
+    return w
+
+
+def ci_text(w):
+    s = new_set("functions", 345, "S", {"functions": sha("f")}, NOW)
+    s = replace(s, prs={"functions": 400}, heads={"functions": sha("f")}, status="reviewing")
+    (item,) = [x for x in rounds.round_findings(w, s, CONFIG, NOW, Path("/nonexistent")) if x["id"].startswith("ci-")]
+    return item["text"]
+
+
+def test_ci_finding_has_the_log(tmp_path):
+    text = ci_text(red_world({55: SAMPLE_LOG}))
+    assert text[:2] == ["CI failed on the last commit of the PR in these checks:", "build-test"]
+    assert text[2] == "Log of build-test:"
+    shown = "\n".join(text[3:])
+    assert "error: equal expressions as operands to `/`" in shown
+    assert "--> datafusion/bio-function-pileup/tests/one_based_last_base_test.rs:60:17" in shown
+    assert "return (((1 << 3) - 1) / 7" in shown
+    assert "\x1b" not in shown and "2026-12-18T" not in shown and "##[group]" not in shown
+
+
+def test_ci_finding_without_a_readable_log(capsys):
+    assert ci_text(red_world({})) == ["CI failed on the last commit of the PR in these checks:", "build-test"]
+    assert "Could not read the log of build-test in functions:" in capsys.readouterr().out
+
+
+def test_log_lines_caps_keep_the_end():
+    many = "\n".join(f"error: {i}" for i in range(200))
+    out = rounds.log_lines(many)
+    assert len(out) == 81 and out[0] == "… (cut)" and out[-1] == "error: 199" and out[1] == "error: 120"
+    wide = "\n".join(f"error: {i} " + "x" * 500 for i in range(30))
+    out = rounds.log_lines(wide)
+    assert out[0] == "… (cut)" and out[-1].startswith("error: 29 ") and sum(len(x) + 1 for x in out[1:]) <= 6000
+    plain = "\n".join(f"line {i}" for i in range(100))
+    assert rounds.log_lines(plain) == [f"line {i}" for i in range(60, 100)]
+
+
+def test_the_failing_step_survives_earlier_warnings():
+    log = "\n".join([f"warning: unused {i}" for i in range(100)] + ["error: the real one", "  --> a.rs:1:1"])
+    out = rounds.log_lines(log)
+    assert out[0] == "… (cut)" and out[-2:] == ["error: the real one", "  --> a.rs:1:1"]
+
+
+def test_only_error_matches_in_any_case():
+    assert rounds.log_lines("DeprecationWarning: old\nthe test failed\n" + "x\n" * 60) == ["x"] * 40
+    assert rounds.log_lines("x\n" * 50 + "Error: boom")[0] == "Error: boom"
+    assert rounds.log_lines("x\n" * 50 + "FAILED tests/a.py::t")[0] == "FAILED tests/a.py::t"
+
+
+def test_bom_and_runner_markers_are_dropped():
+    log = "\ufeff2026-12-18T18:39:40.0Z first\n##[start-action display=x]\nerror: e\n##[end-action id=1;outcome=success]"
+    assert rounds.log_lines(log) == ["error: e"]
+    assert rounds.log_lines("\ufeff2026-12-18T18:39:40.0Z first") == ["first"]
+
+
+def test_ci_finding_survives_an_undecodable_log(capsys):
+    class Bad(World):
+        def job_log(self, repo, job_id):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+    w = Bad()
+    w.prs["functions"] = Pr(400, sha("f"), draft=False)
+    w.checks_of[sha("f")] = [CheckRun(55, "build-test", "github-actions", "completed", "failure", NOW)]
+    assert ci_text(w) == ["CI failed on the last commit of the PR in these checks:", "build-test"]

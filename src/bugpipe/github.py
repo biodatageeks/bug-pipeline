@@ -5,6 +5,7 @@ shell is involved.
 """
 
 import json
+import os
 import random
 import re
 import subprocess
@@ -362,6 +363,7 @@ class PullState:
 
 @dataclass(frozen=True)
 class CheckRun:
+    id: int  # of a GitHub Actions job, the id of its check run
     name: str
     app: str  # the slug of the App that made it
     status: str  # queued, in_progress, completed, ...
@@ -383,6 +385,21 @@ def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedPro
     return subprocess.run(
         ["gh", *args], input=stdin or "", capture_output=True, encoding="utf-8"
     )
+
+
+def run_gh_as(token: str) -> Runner:
+    """A runner of `gh` that uses this token instead of the one of the environment.
+
+    For the logs of jobs, which may have a byte that is no UTF-8: it is replaced, it must not fail a round.
+    """
+
+    def run(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["gh", *args], input=stdin or "", capture_output=True, encoding="utf-8", errors="replace",
+            env={**os.environ, "GH_TOKEN": token},
+        )  # fmt: skip
+
+    return run
 
 
 def _call(
@@ -662,10 +679,14 @@ class GitHub:
     "<app-slug>[bot]". Only the methods about its own comments need it.
     """
 
-    def __init__(self, config: Config, login: str | None = None, runner: Runner = run_gh) -> None:
+    def __init__(
+        self, config: Config, login: str | None = None, runner: Runner = run_gh, log_runner: Runner | None = None
+    ) -> None:
         self._repos = config.repos
         self._login = login
         self._runner = runner
+        # Job logs need the permission Actions on the repo of the job: the runner of this token.
+        self._log_runner = log_runner or runner
 
     def _full_name(self, repo: str) -> str:
         try:
@@ -844,6 +865,7 @@ class GitHub:
         pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
         return [
             CheckRun(
+                id=c["id"],
                 name=c["name"],
                 app=(c.get("app") or {}).get("slug") or "",
                 status=c["status"],
@@ -853,6 +875,12 @@ class GitHub:
             for page in pages
             for c in page["check_runs"]
         ]
+
+    def job_log(self, repo: str, job_id: int) -> str:
+        """The log of a job of GitHub Actions as text. Raises GhError, also when the log expired."""
+        path = f"repos/{self._full_name(repo)}/actions/jobs/{job_id:d}/logs"
+        # Every log has colours, and `gh` refuses to print escape sequences without the flag.
+        return _call(self._log_runner, path, ["api", "--method", "GET", "--allow-escape-sequences", path])
 
     def commit_time(self, repo: str, commit: str) -> datetime:
         """When the commit was made, as its committer says."""

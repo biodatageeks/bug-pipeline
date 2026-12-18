@@ -102,6 +102,8 @@ When a finding was repaired, Codex's next review says "Didn't find any major iss
 and only then, the job `sets-steps` of `scan.yml` resolves Codex's threads of older commits, with the PR App's key, and
 records them in the set (`resolved`).
 
+The job `admit` of `fix.yml` also makes an App token with only `actions: read`, for the repos of the PRs. `fix-admit` reads with it the logs of failed CI jobs (`LOG_TOKEN`), as the token of the workflow has no access to them. The job runs no code of a fix and no AI.
+
 ## Fixes
 
 A set of fixes is one issue with one PR in each repo that the fix changes. The job `sets` of `scan.yml` decides its next

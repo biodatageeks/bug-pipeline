@@ -51,7 +51,7 @@ for repo in polars-bio formats functions; do
   git -C "$to" checkout --quiet --detach FETCH_HEAD
   mv "$to/.git" "$clean/$repo"
   cp -R "$clean/$repo" "$to/.git"
-  (cd "$to" && rustup toolchain install > /dev/null)
+  (cd "$to" && rustup toolchain install > /dev/null && rustup component add clippy rustfmt > /dev/null)
 done
 
 cat > "$work/source/.cargo/config.toml" << 'TOML'

@@ -1580,7 +1580,7 @@ def test_each_kind_is_where_it_belongs():
             "triage.yml:run", "fix.yml:build", "fix.yml:prove", "fix.yml:lock-1", "fix.yml:lock-2",
         },
         "PR App": {
-            "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
+            "fix.yml:admit", "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
             "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "review.yml:publish",
         },
         "Codex request": {"review.yml:codex"},
@@ -1597,8 +1597,22 @@ def test_code_of_a_fix_runs_without_any_secret_or_permission():
 
 def test_the_app_and_codex_jobs_have_no_permission_of_the_workflow():
     for name, job in ALL_JOBS.items():
+        # `fix.yml:admit` needs the workflow's token for the branch `state`; its App token can only
+        # read Actions, and the job runs no code of a fix and no AI.
+        if name == "fix.yml:admit":
+            continue
         if kinds(job) & {"Codex request"} or (kinds(job) & {"PR App"} and not name.startswith("triage")):
             assert job["permissions"] == {}, name
+
+
+def test_the_app_token_of_admit_only_reads_actions():
+    (step,) = [s for s in fix()["admit"]["steps"] if s.get("id") == "logs"]
+    given = {k for k in step["with"] if k.startswith("permission-")}
+    assert given == {"permission-actions"} and step["with"]["permission-actions"] == "read"
+    assert step["continue-on-error"] is True  # a failed token leaves LOG_TOKEN empty
+    (admit,) = [s for s in fix()["admit"]["steps"] if s.get("id") == "admit"]
+    assert admit["env"]["LOG_TOKEN"] == "${{ steps.logs.outputs.token }}"
+    assert admit["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
 def test_the_codex_token_is_in_one_job_that_checks_out_nothing():

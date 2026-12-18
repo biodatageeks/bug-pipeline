@@ -59,7 +59,8 @@ class FakeGh:
             method, path = "POST", "graphql"
         else:
             assert args[1] == "--method"
-            method, path = args[2], args[3]
+            method = args[2]
+            path = next(a for a in args[3:] if not a.startswith("--"))
         assert ("--input" in args) == (stdin is not None)
         self.calls.append((method, path, args, stdin))
         answer = self.answer(method, path, json.loads(stdin) if stdin else None)

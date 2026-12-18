@@ -6,6 +6,7 @@ artifacts, never to the step outputs or the log.
 """
 
 import json
+import re
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -16,6 +17,7 @@ from typing import Any
 from bugpipe import proof as proofs
 from bugpipe.cargo_graph import used_crates
 from bugpipe.config import Config
+from bugpipe.github import CheckRun, GhError
 from bugpipe.fix_answer import FixAnswer, check_set, parse_fix
 from bugpipe.evidence import evidence, load_proof
 from bugpipe.loop import (
@@ -128,6 +130,60 @@ def lines(text: str) -> list[str]:
     return text.split("\n")
 
 
+_LOG_TIME = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
+_LOG_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LOG_MATTERS = re.compile(r"(?i:error)|FAILED|panicked|warning:")  # only `error` in any case
+_LOG_AFTER = 8  # lines after a matching line: the source and the help of a compiler message
+_LOG_TAIL = 40  # lines when nothing matches
+LOG_MAX_LINES = 80
+LOG_MAX_CHARS = 6000
+
+
+def log_lines(raw: str) -> list[str]:
+    """The lines of the log of a failed job that tell why it failed.
+
+    Without time and colours. The lines with an error, and 8 lines after each, in log order;
+    the last 40 lines if there is none. At most 80 lines and 6000 characters: the end stays.
+    """
+    clean = []
+    for line in raw.removeprefix("\ufeff").splitlines():
+        line = _LOG_ANSI.sub("", _LOG_TIME.sub("", line)).rstrip()
+        if line.startswith(("##[group]", "##[endgroup]", "##[start-action", "##[end-action")):
+            continue
+        clean.append(line)
+    keep: set[int] = set()
+    for i, line in enumerate(clean):
+        if _LOG_MATTERS.search(line):  # also `##[error]`
+            keep.update(range(i, min(i + _LOG_AFTER + 1, len(clean))))
+    kept = [clean[i] for i in sorted(keep)] or clean[-_LOG_TAIL:]
+    # Over the cap the end stays: the step that failed is the last one.
+    out: list[str] = []
+    size = 0
+    for line in reversed(kept):
+        size += len(line) + 1
+        if len(out) >= LOG_MAX_LINES or size > LOG_MAX_CHARS:
+            out.append("… (cut)")
+            break
+        out.append(line)
+    out.reverse()
+    return out
+
+
+def ci_finding_text(r: Reader, repo: str, runs: Sequence[CheckRun]) -> list[str]:
+    """The text of the finding about the failed checks of a PR: the names, and the log of each."""
+    text = ["CI failed on the last commit of the PR in these checks:", *(c.name for c in runs)]
+    for c in runs:
+        try:
+            log = r.job_log(repo, c.id)
+        except (GhError, ValueError) as e:  # ValueError: a log that cannot be decoded
+            # The names alone are as good as before, but say so.
+            print(f"Could not read the log of {c.name} in {repo}: {e}")
+            continue
+        if shown := log_lines(log):
+            text += [f"Log of {c.name}:", *shown]
+    return text
+
+
 def finding_item(f: Finding) -> dict[str, Any]:
     return {
         "id": f.id, "repo": f.repo, "file": f.file, "line": f.line, "severity": f.severity,
@@ -168,9 +224,10 @@ def round_findings(r: Reader, s: FixSet, config: Config, now: datetime, temp: Pa
         })  # fmt: skip
     for repo, red in seen.red.items():
         if red:
+            text = ci_finding_text(r, repo, seen.red_runs[repo])
             items.append({
                 "id": f"ci-{repo}-{s.round}", "repo": repo, "file": "", "line": None, "severity": "blocking",
-                "text": ["CI failed on the last commit of the PR in these checks:", *red],
+                "text": text,
             })  # fmt: skip
     return items
 

@@ -124,6 +124,9 @@ class Reader:
     def checks(self, repo: str, commit: str) -> list[CheckRun]:
         return self.hub.check_runs(repo, commit)
 
+    def job_log(self, repo: str, job_id: int) -> str:
+        return self.hub.job_log(repo, job_id)
+
     def ready_at(self, repo: str, n: int) -> datetime | None:
         """When the PR was last marked as ready for review."""
         path = f"repos/{self.config.repos[repo]}/issues/{n:d}/events?per_page=100"
@@ -242,8 +245,17 @@ class Seen:
     facts: Facts
     claude: StoredReview | None
     red: Mapping[str, tuple[str, ...]]  # repo -> names of the failed checks that count
+    red_runs: Mapping[str, tuple[CheckRun, ...]] = field(default_factory=dict)  # the same, as runs
     # repo -> Codex's threads to resolve, because its review of the head found nothing
     resolve: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def failed_runs(checks: Sequence[CheckRun]) -> tuple[CheckRun, ...]:
+    """The newest run of each check of CI that failed, by name."""
+    return tuple(sorted(
+        (c for c in _newest(checks, None).values() if c.status == "completed" and c.conclusion in _RED),
+        key=lambda c: c.name,
+    ))  # fmt: skip
 
 
 def ci_state(checks: Sequence[CheckRun], since: datetime | None = None) -> tuple[CiState, tuple[str, ...]]:
@@ -252,6 +264,18 @@ def ci_state(checks: Sequence[CheckRun], since: datetime | None = None) -> tuple
     For each name only the newest run counts, as a run started again replaces it. With
     `since`, only runs that started after it.
     """
+    newest = _newest(checks, since)
+    if not newest:
+        return "missing", ()
+    red = tuple(sorted(n for n, c in newest.items() if c.status == "completed" and c.conclusion in _RED))
+    if red:
+        return "failed", red
+    if any(c.status != "completed" for c in newest.values()):
+        return "running", ()
+    return "passed", ()
+
+
+def _newest(checks: Sequence[CheckRun], since: datetime | None) -> dict[str, CheckRun]:
     newest: dict[str, CheckRun] = {}
     for c in checks:
         if c.app not in CI_APPS or since and (c.started is None or c.started < since):
@@ -261,14 +285,7 @@ def ci_state(checks: Sequence[CheckRun], since: datetime | None = None) -> tuple
             old.started or datetime.min.replace(tzinfo=UTC)
         ):
             newest[c.name] = c
-    if not newest:
-        return "missing", ()
-    red = tuple(sorted(n for n, c in newest.items() if c.status == "completed" and c.conclusion in _RED))
-    if red:
-        return "failed", red
-    if any(c.status != "completed" for c in newest.values()):
-        return "running", ()
-    return "passed", ()
+    return newest
 
 
 def _ours(runs: Sequence[WorkflowRun], title: str, since: datetime | None = None) -> list[WorkflowRun]:
@@ -345,11 +362,13 @@ def read_facts(r: Reader, s: FixSet, config: Config, now: datetime, claude: Stor
     ci: dict[str, CiState] = {}
     full: dict[str, CiState] = {}
     red: dict[str, tuple[str, ...]] = {}
+    red_runs: dict[str, tuple[CheckRun, ...]] = {}
     for repo, p in pulls.items():
         if not p.open:
             continue
         checks = r.checks(repo, p.head)
         ci[repo], red[repo] = ci_state(checks)
+        red_runs[repo] = failed_runs(checks)
         # The newest run of each check, also of the full CI: what the next round must fix.
         if repo in FULL_CI_REPOS:
             ready = None if p.draft else r.ready_at(repo, s.prs[repo])
@@ -390,7 +409,7 @@ def read_facts(r: Reader, s: FixSet, config: Config, now: datetime, claude: Stor
         prs_merged=frozenset(repo for repo, p in pulls.items() if p.merged),
         review_accepted=accepted,
     )
-    return Seen(facts, claude, red, resolve)
+    return Seen(facts, claude, red, red_runs, resolve)
 
 
 def facts_json(f: Facts) -> dict[str, Any]:

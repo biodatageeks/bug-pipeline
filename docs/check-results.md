@@ -287,7 +287,7 @@ Claude's own tools could write in `source/`, but not in `bug-pipeline/`, and cou
 - The job must run `touch ~/.cargo/config ~/.cargo/config.toml ~/.curlrc` before Claude starts. Without the first two, the
   `deny` rules stop cargo: `could not load Cargo configuration`. The test also made the closed folders that were missing:
   `mkdir -p ~/.cache ~/.composer ~/.docker ~/.dotnet ~/.npm ~/.nvm`.
-- It must install the Rust version of each repository (`rustup toolchain install` in its folder) and
+- It must install the Rust version of each repository (`rustup toolchain install` in its folder, then `rustup component add clippy rustfmt`, as Claude has no network to add them) and
   `protobuf-compiler` before.
 - It must run `sudo systemctl disable --now docker.socket docker` before Claude. The sandbox keeps Docker away already, but
   who reaches Docker controls the machine, and the job does not need it.

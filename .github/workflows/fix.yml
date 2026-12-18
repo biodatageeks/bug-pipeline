@@ -9,7 +9,8 @@ name: fix
 # The code of a fix is built and run only where there is no secret and no permission
 # (build, prove, lock-N). The PR App's key (push-N, evidence, tell) runs no AI and no code
 # of a fix. The token that asks Codex is only in review.yml. Jobs with the token of the
-# workflow (admit, proof, finish) run neither AI nor code of a fix. What a job gets from
+# workflow (admit, proof, finish) run neither AI nor code of a fix; `admit` also has the App's
+# key for one token that only reads Actions (the logs of CI). What a job gets from
 # another one is checked by `bugpipe`.
 #
 # scan.yml records a round before it starts this. A person can start it too: then `admit`
@@ -76,10 +77,24 @@ jobs:
       # On its own, because it builds the package and no token may be around then.
       - name: Install bugpipe
         run: uv sync --locked --no-dev --project bug-pipeline
+      # The log of a failed CI job can be read only with a token that has Actions on the repo of the
+      # PR, which github.token has not. This one can read Actions and nothing else. It is used only
+      # for those logs; the job runs no code of a fix and no AI.
+      # If it fails, LOG_TOKEN is empty and the logs are left out: that must not stop the round.
+      - id: logs
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-actions: read
       - id: admit
         name: Decide whether the round may start
         env:
           GH_TOKEN: ${{ github.token }}
+          LOG_TOKEN: ${{ steps.logs.outputs.token }}
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
           MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}

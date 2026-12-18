@@ -42,6 +42,7 @@ from bugpipe.github import (
     finished_triages,
     open_alert,
     run_gh,
+    run_gh_as,
     api,
     start_triage,
     start_wheels,
@@ -1103,7 +1104,9 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
         print("Not started: the pipeline is switched off.")
         return
     config = load_config(CONFIG_FILE)
-    hub = GitHub(config, args.login, env.runner)
+    # Only the logs of CI are read with the token of LOG_TOKEN, as it may read Actions in the PRs' repos.
+    log_token = os.environ.get("LOG_TOKEN")
+    hub = GitHub(config, args.login, env.runner, run_gh_as(log_token) if log_token else None)
     r = loop.Reader(config, env.runner, hub)
     issue = hub.issue(args.repo, args.number)
     if reason := skip_reason(issue):

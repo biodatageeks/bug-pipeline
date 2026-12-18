@@ -19,6 +19,7 @@ from bugpipe.github import (
     find_alert,
     open_alert,
     run_gh,
+    run_gh_as,
     start_triage,
 )
 from fake_gh import (
@@ -736,3 +737,38 @@ def test_run_gh_uses_a_list_and_stdin(monkeypatch):
     assert seen["args"] == ["gh", "api", "x; rm -rf /"]
     assert seen["input"] == '{"body": "$(id)"}'
     assert not seen.get("shell")
+
+
+def test_check_runs_have_the_job_id_and_the_log_is_text():
+    path = f"{FORMATS}/commits/abc/check-runs?per_page=100"
+    run = {"id": 99, "name": "build-test", "status": "completed", "conclusion": "failure",
+           "started_at": "2026-12-18T18:00:00Z", "app": {"slug": "github-actions"}}  # fmt: skip
+    log = f"{FORMATS}/actions/jobs/99/logs"
+    hub, gh = github({
+        ("GET", path): pages({"check_runs": [run]}),
+        ("GET", log): subprocess.CompletedProcess(["gh"], 0, "2026-12-18T18:00:00Z error: x\n", ""),
+    })  # fmt: skip
+    (c,) = hub.check_runs("formats", "abc")
+    assert c.id == 99
+    assert hub.job_log("formats", c.id) == "2026-12-18T18:00:00Z error: x\n"
+    (args,) = [a for m, p, a, _ in gh.calls if p == log]
+    assert args == ["api", "--method", "GET", "--allow-escape-sequences", log]
+
+
+def test_the_log_is_read_with_its_own_token(monkeypatch):
+    seen = []
+
+    def run(args, **kw):
+        seen.append((args, kw))
+        return subprocess.CompletedProcess(args, 0, "log", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setenv("GH_TOKEN", "the-workflow")
+    hub = GitHub(CONFIG, runner=run_gh, log_runner=run_gh_as("logs-only"))
+    assert hub.job_log("formats", 5) == "log"
+    assert seen[0][1]["env"]["GH_TOKEN"] == "logs-only"
+    assert seen[0][1]["errors"] == "replace"
+    # Any other call keeps the token of the environment.
+    GitHub(CONFIG, runner=run_gh).job_log("formats", 5)
+    assert "env" not in seen[1][1]
+    assert "errors" not in seen[1][1]  # only the log runner replaces bad bytes
