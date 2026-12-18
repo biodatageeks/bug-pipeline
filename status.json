@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-18T12:40:30+00:00",
+  "updated": "2026-12-18T12:50:26+00:00",
   "enabled": true,
   "today": {
     "used": 12,
@@ -14,7 +14,7 @@
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 0,
+        "confirmed": 1,
         "needs_info": 0,
         "other": 0,
         "retrying": 3
@@ -38,7 +38,7 @@
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 3,
+        "confirmed": 4,
         "needs_info": 0,
         "other": 0,
         "retrying": 1
@@ -62,7 +62,7 @@
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 1,
+        "confirmed": 2,
         "needs_info": 0,
         "other": 0,
         "retrying": 0
