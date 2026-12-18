@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-18T13:00:38+00:00",
+  "updated": "2026-12-18T13:10:35+00:00",
   "enabled": true,
   "today": {
     "used": 12,
@@ -14,7 +14,7 @@
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 2,
+        "confirmed": 4,
         "needs_info": 0,
         "other": 0,
         "retrying": 3
