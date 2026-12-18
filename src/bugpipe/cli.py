@@ -1369,6 +1369,13 @@ def _fix_refused(args: argparse.Namespace, env: Env) -> None:
     print("Recorded the hand-over." if handed else "The hand-over failed: the set waits and is tried again later.")
 
 
+def pushed_heads(folder: Path, s: FixSet) -> loop.Pushed | None:
+    """What the last push of the round recorded, from the artifacts heads-* in `folder`."""
+    # With one heads-* artifact, download-artifact puts its files in the folder itself.
+    files = [*(folder / name / "heads.json" for name in loop.HEADS_ARTIFACTS), folder / "heads.json"]
+    return next((pushed for f in files if (pushed := loop.read_heads(f, s))), None)
+
+
 def _fix_finish(args: argparse.Namespace, env: Env) -> None:
     """record how a fix run has ended"""
     config = load_config(CONFIG_FILE)
@@ -1378,9 +1385,7 @@ def _fix_finish(args: argparse.Namespace, env: Env) -> None:
         s = next((x for x in sets if (x.issue_repo, x.number) == (args.repo, args.number)), None)
         pushed = None
         if s is not None:
-            for name in loop.HEADS_ARTIFACTS:
-                if pushed := loop.read_heads(args.heads / name / "heads.json", s):
-                    break
+            pushed = pushed_heads(args.heads, s)
         # A push that stopped half way counts as a failed round; the next one pushes on top.
         holds = pushed is not None and pushed.complete and s is not None and loop.proof_holds(args.proof, s, pushed)
         return rounds.finish_fix(

@@ -654,7 +654,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          last=$(printf "%s\n" heads/heads-* | sort | tail -n 1)
+          # With one heads-* artifact, download-artifact puts its files in heads/ itself.
+          if [ -f heads/heads.json ]; then last=heads; else last=$(printf "%s\n" heads/heads-* | sort | tail -n 1); fi
           uv run --no-sync --project bug-pipeline python -m bugpipe.evidence --set round/set.json \
             --record "$last/heads.json" --plan proof/plan.json --proof proof/proof.json --runs proof/runs \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --login "$BOT_LOGIN"

@@ -1204,3 +1204,24 @@ def test_ci_finding_survives_an_undecodable_log(capsys):
     w.prs["functions"] = Pr(400, sha("f"), draft=False)
     w.checks_of[sha("f")] = [CheckRun(55, "build-test", "github-actions", "completed", "failure", NOW)]
     assert ci_text(w) == ["CI failed on the last commit of the PR in these checks:", "build-test"]
+
+
+def test_fix_finish_finds_the_heads_of_one_artifact_or_several(tmp_path):
+    # With one heads-* artifact, download-artifact puts heads.json in the folder itself
+    # (polars-bio 535, 18 Dec); with several, each in a folder of its name.
+    from bugpipe.cli import pushed_heads
+
+    s = new_set("polars-bio", 535, "S", BASE, NOW)
+    record = {
+        "issue_repo": "polars-bio", "number": 535, "round": 1, "prs": {"polars-bio": 541},
+        "heads": {"polars-bio": sha("p")}, "lock": "", "pins": {}, "complete": True,
+    }  # fmt: skip
+    assert pushed_heads(tmp_path, s) is None
+    (tmp_path / "heads.json").write_text(json.dumps(record))
+    assert pushed_heads(tmp_path, s) == loop.Pushed({"polars-bio": 541}, {"polars-bio": sha("p")}, None)
+    many = tmp_path / "many"
+    both = {"prs": {"polars-bio": 541, "functions": 400}, "heads": {"polars-bio": sha("p"), "functions": sha("f")}}
+    for n, stage in ((1, {}), (2, both)):
+        (many / f"heads-{n}").mkdir(parents=True)
+        (many / f"heads-{n}" / "heads.json").write_text(json.dumps(record | stage))
+    assert pushed_heads(many, s).prs == {"polars-bio": 541, "functions": 400}  # the last stage
