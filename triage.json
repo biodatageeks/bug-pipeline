@@ -4,35 +4,45 @@
     "number": 347,
     "reporter": "mwiewior",
     "at": "2026-12-17T14:40:23.984914+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "functions",
     "number": 347,
     "reporter": "mwiewior",
     "at": "2026-12-17T14:50:37.794397+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
     "number": 538,
     "reporter": "ivan-balashov",
     "at": "2026-12-17T14:55:58.156452+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
     "number": 531,
     "reporter": "ivan-balashov",
     "at": "2026-12-17T15:00:26.283144+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "feature",
+    "outcome": "feature_new"
   },
   {
     "repo": "polars-bio",
     "number": 520,
     "reporter": "marade",
     "at": "2026-12-17T15:00:27.462037+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
