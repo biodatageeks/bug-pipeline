@@ -563,11 +563,21 @@ class Sets(Record):
         """
         if sets == self._saved:
             return
-        items = [{f.name: _plain(getattr(s, f.name)) for f in fields(s)} for s in sets]
+        items = [to_json(s) for s in sets]
         if _parse(json.loads(json.dumps(items))) != sets:
             raise ValueError("the sets would change when they are saved")
         self.save(items)
         self._saved = list(sets)
+
+
+def to_json(s: FixSet) -> dict[str, Any]:
+    """One set as it is in sets.json, for example to pass it from one job to another."""
+    return {f.name: _plain(getattr(s, f.name)) for f in fields(s)}
+
+
+def from_json(item: Any) -> FixSet:
+    """A set from `to_json`, checked as when sets.json is loaded. Raises ValueError."""
+    return _fix_set(item)
 
 
 def _plain(value: Any) -> Any:

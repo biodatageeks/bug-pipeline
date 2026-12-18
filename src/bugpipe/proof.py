@@ -10,10 +10,11 @@ prints what is missing, and exits with 1 if the proof does not hold.
 """
 
 import argparse
+import hashlib
 import json
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -41,6 +42,15 @@ _TEST_FILES = {
     "python": re.compile(r"tests/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py"),
 }
 _FOLDER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def patch_digest(patches: Mapping[str, bytes]) -> str:
+    """What binds a proof to the patches it tested: one digest of the full patch of every repo
+    of the set, as take_patch.sh wrote them. pulls.py writes it into heads.json for what it
+    pushed; the plan must carry it for what the checks tested."""
+    lines = sorted(f"{repo}\0{hashlib.sha256(data).hexdigest()}\n" for repo, data in patches.items())
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
 class InvalidPlan(ValueError):
@@ -57,6 +67,8 @@ class Planned:
     commit: str  # the starting point, on both sides
     repeat: int  # how often the script was to run; 1 for a test
     folder: str  # in the folder with the runs
+    round: int  # of the set, whose patches were tested
+    patch: str  # patch_digest of the patches of the set that were tested
 
 
 @dataclass(frozen=True)
@@ -73,6 +85,8 @@ class Check:
     status: str
     reason: str  # a word of run-tests.sh, or empty
     file: str  # the output, as a path in the folder with the runs; empty if there is none
+    round: int  # as in the plan
+    patch: str  # as in the plan
 
 
 def _word(file: Path, words: Iterable[str], other: str) -> str:
@@ -102,6 +116,7 @@ def collect(planned: Sequence[Planned], runs: Path) -> list[Check]:
                 kind=p.kind, name=p.name, test_file=p.test_file, side=p.side, repo=p.repo,
                 commit=p.commit, tested=_TESTED[p.side], repeat=p.repeat,
                 wheel=_word(folder / "wheel", _WHEELS, ""), status=status, reason=reason, file=file,
+                round=p.round, patch=p.patch,
             )
         )  # fmt: skip
     return found
@@ -181,6 +196,8 @@ def _read(text: str, kind: type, patterns: dict) -> list:
             raise InvalidPlan("a check has an unexpected test file")
         if not 1 <= entry["repeat"] <= 50:
             raise InvalidPlan("a check has an unexpected repeat")
+        if not 1 <= entry["round"] <= 99 or not _DIGEST.fullmatch(entry["patch"]):
+            raise InvalidPlan("a check has an unexpected round or patch")
         for field, accepted in patterns.items():
             if not accepted(entry):
                 raise InvalidPlan(f"a check has an unexpected {field}")

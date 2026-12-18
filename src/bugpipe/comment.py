@@ -116,7 +116,7 @@ def _units(text: str) -> Iterator[str]:
             yield from (_PLAIN_ESCAPES.get(c, c) for c in _AUTOLINK.sub(_break_autolinks, part))
 
 
-def _plain(text: str, budget: int) -> tuple[str, bool]:
+def plain(text: str, budget: int) -> tuple[str, bool]:
     """Escape text so that it renders as itself, in at most `budget` characters.
 
     Only code spans are kept. Also tells whether the text was cut.
@@ -132,7 +132,7 @@ def _plain(text: str, budget: int) -> tuple[str, bool]:
     return "".join(out), False
 
 
-def _clean_output(text: str) -> str:
+def clean_output(text: str) -> str:
     text = _ANSI.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u2028", "\n").replace("\u2029", "\n")
@@ -143,24 +143,24 @@ def _clean_output(text: str) -> str:
     )
 
 
-def _fence(content: str) -> str:
+def fence(content: str) -> str:
     longest = max((len(r) for r in re.findall(r"`+", content)), default=0)
     return "`" * max(3, longest + 1)
 
 
-def _fit(text: str, limit: int, block: int, keep_end: bool) -> tuple[str, bool]:
+def fit(text: str, limit: int, block: int, keep_end: bool) -> tuple[str, bool]:
     """Cut text to `limit` characters, and further if its fences would not fit in `block`."""
     n = min(len(text), limit)
     while True:
         content = text[len(text) - n :] if keep_end else text[:n]
-        over = len(content) + 2 * len(_fence(content)) + 2 - block
+        over = len(content) + 2 * len(fence(content)) + 2 - block
         if over <= 0 or n <= 0:
             return content if n > 0 else "", n < len(text)
         n = min(n, len(content)) - over
 
 
-def _block(content: str, lang: str = "") -> str:
-    f = _fence(content)
+def block(content: str, lang: str = "") -> str:
+    f = fence(content)
     return f"{f}{lang}\n{content}\n{f}"
 
 
@@ -271,11 +271,11 @@ def _table(runs: list[Run], issue_repo: str, versions: Versions | None) -> str:
     return "\n".join(rows)
 
 
-def _points(items: tuple[str, ...], budget: int) -> tuple[list[str], int, bool]:
+def points(items: tuple[str, ...], budget: int) -> tuple[list[str], int, bool]:
     """The items as lines of a list, what is left of the budget, and whether text was cut."""
     lines: list[str] = []
     for item in items:
-        text, cut = _plain(item, budget)
+        text, cut = plain(item, budget)
         if not text:
             continue
         if budget <= 8:
@@ -290,14 +290,14 @@ def _points(items: tuple[str, ...], budget: int) -> tuple[list[str], int, bool]:
 def _explanation(v: Verdict, run_url: str) -> list[str]:
     """What the judge says about the bug, or the reason for another verdict."""
     sections: list[str] = []
-    summary, shortened = _plain(v.summary, EXPLANATION_BUDGET)
+    summary, shortened = plain(v.summary, EXPLANATION_BUDGET)
     if summary:
         label = "**What happens:** " if v.outcome in _WHAT_HAPPENS else ""
         sections.append(label + summary)
     left = EXPLANATION_BUDGET - len(summary)
     fix = "Possible fix" if v.outcome == "reproduced" else "How it was fixed"
     for label, items in (("Likely cause", v.cause), (fix, v.fix)):
-        lines, left, cut = _points(items, left)
+        lines, left, cut = points(items, left)
         shortened = shortened or cut
         if lines:
             sections.append("\n".join([f"**{label}**", *lines]))
@@ -309,7 +309,7 @@ def _explanation(v: Verdict, run_url: str) -> list[str]:
 
 
 def _missing(items: tuple[str, ...], run_url: str) -> str:
-    lines, _, cut = _points(items, MISSING_BUDGET)
+    lines, _, cut = points(items, MISSING_BUDGET)
     out = "\n".join(["**What is missing:**", *lines]) if lines else ""
     if lines and cut:
         out += f"\n\nThe list was shortened; the full text is in {_artifacts(run_url)}."
@@ -327,7 +327,7 @@ def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str
     if script.strip():
         lang = _LANGUAGES[issue_repo]
         # The info string counts toward the block, so the limit still holds.
-        content, cut = _fit(
+        content, cut = fit(
             script.rstrip("\n"), SCRIPT_LIMIT, SCRIPT_BLOCK - len(lang), keep_end=False
         )
         parts.append("**Script**")
@@ -336,21 +336,21 @@ def _details(script: str, runs: list[Run], run_url: str, issue_repo: str) -> str
                 f"Only the first {len(content)} characters are shown. "
                 f"The rest is in {_artifacts(run_url)}."
             )
-        parts.append(_block(content, lang))
+        parts.append(block(content, lang))
     for r in runs:
         if issue_repo == "formats" and r.target == "upstream":
             continue
-        out = _clean_output(r.output).strip("\n")
+        out = clean_output(r.output).strip("\n")
         if not out.strip():
             continue
-        content, cut = _fit(out, OUTPUT_LIMIT, OUTPUT_BLOCK, keep_end=True)
+        content, cut = fit(out, OUTPUT_LIMIT, OUTPUT_BLOCK, keep_end=True)
         parts.append(f"**Output on {_target(r.target, issue_repo)}**")
         if cut:
             parts.append(
                 f"Only the last {len(content)} characters are shown. "
                 f"The start is in {_artifacts(run_url)}."
             )
-        parts.append(_block(content))
+        parts.append(block(content))
     if not parts:
         return ""
     body = "\n\n".join(parts)
@@ -407,5 +407,5 @@ def replaced(url: str) -> str:
 
 def script_invalid(v: Verdict) -> str:
     """For the summary of the run: why the result of the script is not published."""
-    reason, _ = _plain(v.summary, EXPLANATION_BUDGET)
+    reason, _ = plain(v.summary, EXPLANATION_BUDGET)
     return f"The script did not test the report, so nothing is published.\n\n**Why:** {reason}\n"

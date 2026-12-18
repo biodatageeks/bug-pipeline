@@ -3,9 +3,10 @@ from dataclasses import replace
 
 import pytest
 
-from bugpipe.proof import Check, InvalidPlan, Planned, collect, load, main, notes, problems
+from bugpipe.proof import Check, InvalidPlan, Planned, collect, load, main, notes, patch_digest, problems
 
 START, OTHER = "1" * 40, "2" * 40
+DIGEST = "d" * 64
 RUST_FILE = "datafusion/bio-function-seq/tests/new_test.rs"
 
 
@@ -20,7 +21,7 @@ def planned(**more):
     for check in (script, rust, python):
         for side in ("start", "fix"):
             folder = f"{check['kind']}-{side}"
-            plan.append(Planned(**check, side=side, commit=START, folder=folder))
+            plan.append(Planned(**check, side=side, commit=START, folder=folder, round=1, patch=DIGEST))
     return plan
 
 
@@ -54,7 +55,7 @@ def test_a_proof_that_holds(runs):
     assert checks[0] == Check(
         kind="script", name="script", test_file="", side="start", repo="functions", commit=START,
         tested="the commit with the new tests", repeat=5, status="present", reason="", wheel="",
-        file="script-start/output.txt",
+        file="script-start/output.txt", round=1, patch=DIGEST,
     )  # fmt: skip
     assert checks[1].tested == "the commit with the patch"
 
@@ -197,6 +198,7 @@ def test_command_line(runs, tmp_path, capsys):
         "kind": "script", "name": "script", "test_file": "", "side": "start",
         "repo": "functions", "commit": START, "tested": "the commit with the new tests",
         "repeat": 5, "wheel": "", "status": "present", "reason": "", "file": "script-start/output.txt",
+        "round": 1, "patch": DIGEST,
     }  # fmt: skip
 
     runs(rust_fix="failed")
@@ -222,3 +224,22 @@ def test_a_plan_that_is_refused(tmp_path, change):
     with pytest.raises(InvalidPlan):
         main([str(file), str(tmp_path), str(tmp_path / "proof.json")])
     assert not (tmp_path / "proof.json").exists()
+
+
+def test_a_check_says_which_round_and_patches_it_tested(runs, tmp_path):
+    checks = collect(planned(), runs())
+    assert {(c.round, c.patch) for c in checks} == {(1, DIGEST)}
+    good = json.dumps([vars(c) for c in checks])
+    assert load(good) == checks
+    for bad in ({"round": 0}, {"round": "1"}, {"patch": "d" * 63}, {"patch": "D" * 64}):
+        entries = [vars(c) | bad for c in checks]
+        with pytest.raises(InvalidPlan):
+            load(json.dumps(entries))
+
+
+def test_the_digest_of_the_patches_of_a_set():
+    one = patch_digest({"formats": b"a", "polars-bio": b"b"})
+    assert len(one) == 64 and one == patch_digest({"polars-bio": b"b", "formats": b"a"})
+    assert one != patch_digest({"formats": b"b", "polars-bio": b"a"})
+    assert one != patch_digest({"formats": b"a"})
+    assert one != patch_digest({"functions": b"a", "polars-bio": b"b"})
