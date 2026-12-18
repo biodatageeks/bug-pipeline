@@ -17,6 +17,7 @@ of a source (an absolute path) is given instead, all its crates must come from t
 import argparse
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 from bugpipe.repin import REPOS, _check
@@ -100,6 +101,20 @@ def check_graph(tree: str, formats: str, functions: str) -> list[str]:
                     f"{key}: the graph has {kind} {ref} ({sha}), commits.json says {value}"
                 )
     return problems
+
+
+def used_crates(cargo_lock: str) -> frozenset[str]:
+    """The crates of formats and functions in polars-bio's Cargo.lock, by the name of their folder.
+
+    The lockfile names only what a build of polars-bio can contain, and reading it runs
+    nothing. Take it from the starting point, not from the folder Claude worked in.
+    """
+    prefix = "datafusion-"
+    names = {p["name"] for p in tomllib.loads(cargo_lock).get("package", [])}
+    found = {n.removeprefix(prefix) for n in names if n.startswith(tuple(_CRATE_PREFIX.values()))}
+    if not found:
+        raise ValueError("the lockfile names no datafusion-bio crate")
+    return frozenset(found)
 
 
 def main(argv: list[str] | None = None) -> int:

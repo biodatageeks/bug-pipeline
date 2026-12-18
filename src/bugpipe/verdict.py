@@ -16,7 +16,14 @@ import jsonschema
 
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schemas"
 
-FORBIDDEN_TOKENS = ("sk-ant-", "ghp_", "gho_", "ghs_", "github_pat_")
+FORBIDDEN_TOKENS = ("sk-ant-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_")
+# The start of a token, unless a letter or digit comes before it, as in `highs_list`. An
+# underscore does not save it, because that is how the name of a variable joins a token.
+_TOKEN_START = re.compile(rf"(?<![a-z0-9])(?:{'|'.join(FORBIDDEN_TOKENS)})")
+# Whatever comes before it: something as long as a real token, as in `%3Dghs_...`.
+_WHOLE_TOKEN = re.compile(
+    r"gh[posur]_(?:[a-z0-9]{30}|[0-9]+_eyj)|github_pat_[a-z0-9_]{30}|sk-ant-[a-z0-9]+-[a-z0-9_-]{30}"
+)
 
 IssueRepo = Literal["polars-bio", "formats", "functions"]
 ISSUE_REPOS = ("polars-bio", "formats", "functions")
@@ -109,13 +116,17 @@ def without_invisible(text: str) -> str:
     return "".join(c for c in text if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf"))
 
 
+def looks_like_token(text: str) -> bool:
+    lowered = without_invisible(text).lower()
+    return bool(_TOKEN_START.search(lowered) or _WHOLE_TOKEN.search(lowered))
+
+
 def _refuse_secrets(field: str, text: str) -> None:
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
         raise InvalidAnswer(f"{field} contains an unpaired surrogate") from None
-    lowered = without_invisible(text).lower()
-    if any(token in lowered for token in FORBIDDEN_TOKENS):
+    if looks_like_token(text):
         raise InvalidAnswer(f"{field} contains something that looks like a token")
 
 

@@ -279,6 +279,41 @@ def test_a_token_with_invisible_characters_is_refused(hidden, around):
             parse_read(read(**change), PB)
 
 
+REAL = "ghs_" + "a1B2" * 9
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(f"{before}ghs_x" for before in ("", " ", "=", ":", '"', "'", "`", "/", "(", "\n", "_", "-", ".")),
+        "https://x-access-token:ghs_x@github.com/a/b",
+        "https://example.com/?token=ghs_x",
+        "GH_TOKEN_ghp_x",
+        "ghu_x", "ghr_x",
+        "my_sk-ant-x",
+        # A letter or digit before something as long as a real token.
+        f"https://example.com/?url=%3D{REAL}",
+        f"token\\n{REAL}",
+        f"x{REAL}",
+        "xghs_123456_eyJhbGciOi",
+        "xgithub_pat_" + "11ABCDEFG_" * 4,
+        "xsk-ant-oat01-" + "Ab-_" * 10,
+    ],
+)  # fmt: skip
+def test_tokens(text):
+    with pytest.raises(InvalidAnswer, match="token"):
+        parse_judge(judge(summary=text), RUNS, PB)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["highs_list", "`highs_and_lows_of_the_interval_tree_in_order`", "weighs_2", "9ghp_x", "task-ant-colony",
+     "ghs", "gh_s_"],
+)  # fmt: skip
+def test_words_that_are_no_tokens(text):
+    assert parse_judge(judge(summary=text), RUNS, PB).summary == text
+
+
 def test_invisible_characters_alone_are_no_reason_to_refuse():
     assert parse_judge(judge(summary="a\u200bb"), RUNS, PB).summary == "a\u200bb"
 

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from bugpipe.cargo_graph import check_graph, main
+from bugpipe.cargo_graph import check_graph, main, used_crates
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # `cargo tree --locked --target x86_64-unknown-linux-gnu -e normal,build --prefix none
@@ -102,3 +102,22 @@ def test_command_line(tmp_path, capsys):
     tree.write_text(UPSTREAM + f"datafusion-bio-format-core v1.17.0 ({FORMATS_URL}?tag=v1.17.0#1b35426f)\n")
     assert main([str(tree), "--formats", FORMATS, "--functions", FUNCTIONS]) == 1
     assert "more than one" in capsys.readouterr().err
+
+
+def test_the_crates_that_polars_bio_uses():
+    lock = f"""\
+version = 4
+[[package]]
+name = "datafusion-bio-format-bed"
+version = "1.17.0"
+source = "git+{FORMATS_URL}?tag=v1.17.0#{'1' * 40}"
+[[package]]
+name = "datafusion-bio-function-seq"
+version = "0.27.0"
+[[package]]
+name = "arrow"
+version = "59.3.2"
+"""
+    assert used_crates(lock) == {"bio-format-bed", "bio-function-seq"}
+    with pytest.raises(ValueError, match="datafusion-bio"):
+        used_crates("version = 4\n")
