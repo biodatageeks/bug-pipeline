@@ -1103,8 +1103,12 @@ def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
             folder = Path(temp)
             download_artifact(env.runner, run, "read", folder / "read")
             download_artifact(env.runner, run, "judge", folder / "judge")
-            judge = rounds.judge_file(_read_answer(folder / "judge" / "judge.json"))
-            read = parse_read(_read_answer(folder / "read" / "read.json"), repo)
+            try:
+                judge = rounds.judge_file(_read_answer(folder / "judge" / "judge.json"))
+                read = parse_read(_read_answer(folder / "read" / "read.json"), repo)
+            except InvalidAnswer as e:
+                print(f"Triage run {run} is skipped: its answer has an older format ({e}).")
+                continue
         if read.kind != "bug" or not read.script:
             continue
         _write_json(out / "case" / "judge.json", judge)
@@ -1114,7 +1118,9 @@ def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
         (out / "read" / name).write_text(read.script, encoding="utf-8")
         _write_json(out / "meta" / "run.json", {"repeat": read.repeat, "crate": read.crate})
         return [str(x) for x in judge["repos"]]
-    raise CommandError("there is no triage of this issue with a verdict and a script")
+    raise CommandError(
+        f"there is no triage of this issue with a verdict and a script in today's format: re-run the triage of {repo} {number}"
+    )
 
 
 def _newest_wheels(env: Env, folder: Path) -> bool:

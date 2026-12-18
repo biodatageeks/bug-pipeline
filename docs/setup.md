@@ -108,6 +108,9 @@ A set of fixes is one issue with one PR in each repo that the fix changes. The j
 step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready, hand a set over, or close it. The record is
 `sets.json` on the branch `state`.
 
+- Before the first set: run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It
+  creates `sets.json` on the branch `state`, and any other record that is missing, and it leaves files that exist alone.
+  Without `sets.json`, `fix-admit` stops with "there is no sets.json on the branch state".
 - The scan starts new sets only if `FIXES_ENABLED` and `PIPELINE_ENABLED` are both `true`, for issues with `confirmed`
   and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.

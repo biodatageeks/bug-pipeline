@@ -81,9 +81,18 @@ export UV_PROJECT_ENVIRONMENT=$work/venv UV_PYTHON=/usr/bin/python3.12 UV_LINK_M
 (cd "$work/source/polars-bio" && uv sync --quiet --locked --no-install-project --extra test --extra pandas)
 uv pip install --quiet --python "$work/venv" pip
 # Only into a file: the output is long, and GitHub takes some lines as commands.
+# UV_PYTHON is only for `uv sync`: it beats the activated venv, and then the `uv pip install` of
+# maturin goes to the system Python, which refuses it ("externally managed").
 # shellcheck disable=SC1091 # made just above
-if ! (source "$work/venv/bin/activate" && cd "$work/source/polars-bio" && maturin develop > "$RUNNER_TEMP/build.txt" 2>&1); then
-  echo "fix_workspace.sh: the first build of polars-bio failed" >&2
+if ! (unset UV_PYTHON && source "$work/venv/bin/activate" && cd "$work/source/polars-bio" && maturin develop > "$RUNNER_TEMP/build.txt" 2>&1); then
+  echo "fix_workspace.sh: the first build of polars-bio failed; the last 80 lines of its output follow" >&2
+  # The output is of the maintainer's code, but GitHub still takes lines that start with `::`
+  # as commands: switch them off between two lines with a token that nothing could guess.
+  stop=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  echo "::stop-commands::$stop"
+  tail -n 80 "$RUNNER_TEMP/build.txt" || true
+  echo
+  echo "::$stop::"
   exit 1
 fi
 

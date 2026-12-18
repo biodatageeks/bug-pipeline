@@ -1596,6 +1596,12 @@ def test_the_first_build_comes_before_the_last_patch():
     assert build < apply
 
 
+def test_maturin_does_not_get_uv_python():
+    # UV_PYTHON beats the activated venv, so `uv pip install` of maturin would use the system Python.
+    (line,) = [x for x in (SCRIPTS / "fix_workspace.sh").read_text().splitlines() if "maturin develop" in x]
+    assert "unset UV_PYTHON" in line and line.index("unset UV_PYTHON") < line.index("activate")
+
+
 def test_the_fix_workflow():
     assert set(triggers("fix.yml")) == {"workflow_dispatch"}
     inputs = triggers("fix.yml")["workflow_dispatch"]["inputs"]
