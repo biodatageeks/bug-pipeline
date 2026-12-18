@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated": "2026-12-18T11:30:32+00:00",
+  "updated": "2026-12-18T12:30:25+00:00",
   "enabled": true,
   "today": {
-    "used": 10,
+    "used": 12,
     "limit": 15
   },
   "repos": {
@@ -12,21 +12,72 @@
       "confirmed": 4,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0
+      "waiting": 0,
+      "bugs": {
+        "confirmed": 0,
+        "needs_info": 0,
+        "other": 0,
+        "retrying": 3
+      },
+      "features": {
+        "exists": 0,
+        "became_bug": 0,
+        "new": 0,
+        "sizes": {
+          "S": 0,
+          "M": 0,
+          "L": 0,
+          "XL": 0
+        }
+      }
     },
     "formats": {
       "triaged": 6,
       "confirmed": 6,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0
+      "waiting": 0,
+      "bugs": {
+        "confirmed": 0,
+        "needs_info": 0,
+        "other": 0,
+        "retrying": 1
+      },
+      "features": {
+        "exists": 0,
+        "became_bug": 0,
+        "new": 0,
+        "sizes": {
+          "S": 0,
+          "M": 0,
+          "L": 0,
+          "XL": 0
+        }
+      }
     },
     "functions": {
       "triaged": 4,
       "confirmed": 3,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0
+      "waiting": 0,
+      "bugs": {
+        "confirmed": 0,
+        "needs_info": 0,
+        "other": 0,
+        "retrying": 0
+      },
+      "features": {
+        "exists": 0,
+        "became_bug": 0,
+        "new": 0,
+        "sizes": {
+          "S": 0,
+          "M": 0,
+          "L": 0,
+          "XL": 0
+        }
+      }
     }
   },
   "sizes": {
