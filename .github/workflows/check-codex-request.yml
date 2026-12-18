@@ -8,7 +8,7 @@ on:
     inputs:
       step:
         type: choice
-        options: [open, request, label, second, fix, fix2, ready, edits]
+        options: [open, request, label, whoami, second, fix, fix2, ready, edits]
 permissions: {}
 defaults:
   run:
@@ -60,7 +60,7 @@ jobs:
           esac
   # With the maintainer's token: what the pipeline will do with it.
   request:
-    if: contains(fromJSON('["request", "label"]'), inputs.step)
+    if: contains(fromJSON('["request", "label", "whoami"]'), inputs.step)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -70,6 +70,12 @@ jobs:
         run: |
           n=$(gh api "repos/$GH_REPO/pulls?state=open&head=${GH_REPO%/*}:$BRANCH" --jq '.[0].number')
           case "$STEP" in
+            whoami)
+              gh api user --jq '"login " + .login'
+              gh api user/installations --jq '.installations[] | "installation \(.id) \(.app_slug) \(.repository_selection) \(.permissions)"'
+              for i in $(gh api user/installations --jq '.installations[].id'); do
+                gh api "user/installations/$i/repositories" --jq '.repositories[] | "  repo " + .full_name'
+              done ;;
             request) gh api "repos/$GH_REPO/issues/$n/comments" -f body="@codex review" --jq '.user.login + " " + .html_url' ;;
             label) gh api "repos/$GH_REPO/issues/$n/labels" -f 'labels[]=question' --jq '.[].name' ;;
           esac
