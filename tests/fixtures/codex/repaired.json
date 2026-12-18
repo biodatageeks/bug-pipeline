@@ -1,0 +1,247 @@
+{
+ "source": "https://github.com/biodatageeks/bug-pipeline/pull/3",
+ "about": "Two planted bugs found in two manual reviews, both repaired. Codex's flags are false, its threads are only outdated; the maintainer resolved both.",
+ "head": {
+  "oid": "e0dfd570e775eddbeb3666c70c53e206d092acca",
+  "committedDate": "2026-12-18T06:45:35Z"
+ },
+ "comments": [
+  {
+   "fullDatabaseId": "7832130503",
+   "createdAt": "2026-12-18T06:17:08Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "7832134717",
+   "createdAt": "2026-12-18T06:17:21Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"e0dfd570e775eddbeb3666c70c53e206d092acca\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-18T06:47:24.115668Z\">2026-12-18T06:47:24.115668Z</relative-time> | `e0dfd57` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+   "lastEditedAt": "2026-12-18T06:47:24Z",
+   "editor": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "userContentEdits": {
+    "totalCount": 6,
+    "nodes": [
+     {
+      "editedAt": "2026-12-18T06:47:24Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"e0dfd570e775eddbeb3666c70c53e206d092acca\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-18T06:47:24.115668Z\">2026-12-18T06:47:24.115668Z</relative-time> | `e0dfd57` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-18T06:46:28Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"e0dfd570e775eddbeb3666c70c53e206d092acca\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-12-18T06:46:27.932412Z\">2026-12-18T06:46:27.932412Z</relative-time> | `e0dfd57` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-18T06:44:25Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"4056797ab47fcdc660e767b5a3d0058a8cda2fc4\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-18T06:44:24.463050Z\">2026-12-18T06:44:24.463050Z</relative-time> | `4056797` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-18T06:43:26Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"4056797ab47fcdc660e767b5a3d0058a8cda2fc4\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-12-18T06:43:23.992321Z\">2026-12-18T06:43:23.992321Z</relative-time> | `4056797` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-18T06:18:21Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"beef2b8c14ed089c4d95496ca3d3cab471bfc10f\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-18T06:18:20.662917Z\">2026-12-18T06:18:20.662917Z</relative-time> | `beef2b8` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     },
+     {
+      "editedAt": "2026-12-18T06:17:21Z",
+      "diff": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"beef2b8c14ed089c4d95496ca3d3cab471bfc10f\",\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | 🔄 **Running** since <relative-time datetime=\"2026-12-18T06:17:19.322434Z\">2026-12-18T06:17:19.322434Z</relative-time> | `beef2b8` | Manual request |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "editor": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fullDatabaseId": "7832638712",
+   "createdAt": "2026-12-18T06:43:09Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "7832701609",
+   "createdAt": "2026-12-18T06:46:14Z",
+   "author": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "body": "@codex review",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  },
+  {
+   "fullDatabaseId": "7832722818",
+   "createdAt": "2026-12-18T06:47:23Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Delightful!\n\n**Reviewed commit:** `e0dfd570e7`\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\".\n\nIf Codex has suggestions, it will comment; otherwise it will react with 👍.\n\n\n\n\nCodex can also answer questions or update the PR. Try commenting \"@codex address that feedback\".\n            \n</details>",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   }
+  }
+ ],
+ "reviews": [
+  {
+   "fullDatabaseId": "6405657315",
+   "createdAt": "2026-12-18T06:18:18Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `beef2b8c14`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\".\n\nIf Codex has suggestions, it will comment; otherwise it will react with 👍.\n\n\n\n\nCodex can also answer questions or update the PR. Try commenting \"@codex address that feedback\".\n            \n</details>\n\n<!-- codex-review-turn:547668a32dd8cf7ab8265dfc18e461159cb5dfa8c08886814663c4d16cc28bef:findings -->",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "beef2b8c14ed089c4d95496ca3d3cab471bfc10f"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  },
+  {
+   "fullDatabaseId": "6405926917",
+   "createdAt": "2026-12-18T06:44:22Z",
+   "author": {
+    "__typename": "Bot",
+    "login": "chatgpt-codex-connector"
+   },
+   "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `4056797ab4`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\".\n\nIf Codex has suggestions, it will comment; otherwise it will react with 👍.\n\n\n\n\nCodex can also answer questions or update the PR. Try commenting \"@codex address that feedback\".\n            \n</details>\n\n<!-- codex-review-turn:038bfb5fecadfe9e8a5a9fad523dd0c081fce936f454f64143984dfd3e4910b7:findings -->",
+   "lastEditedAt": null,
+   "editor": null,
+   "userContentEdits": {
+    "totalCount": 0,
+    "nodes": []
+   },
+   "commit": {
+    "oid": "4056797ab47fcdc660e767b5a3d0058a8cda2fc4"
+   },
+   "comments": {
+    "totalCount": 1
+   }
+  }
+ ],
+ "threads": [
+  {
+   "id": "PRRT_kwDOWWMVXM7F-Sdv",
+   "isResolved": true,
+   "resolvedBy": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "path": "examples/last.py",
+   "line": null,
+   "originalLine": 3,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4973664221",
+      "createdAt": "2026-12-18T06:18:18Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Index the final element rather than one past the end**\n\nFor every non-empty list, `len(xs)` is one past the final valid index, so `last(xs)` raises `IndexError` instead of returning the last element. For example, `last([1, 2, 3])` fails. Use `xs[-1]` or `xs[len(xs) - 1]` to satisfy the documented behavior.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "beef2b8c14ed089c4d95496ca3d3cab471bfc10f"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "PRRT_kwDOWWMVXM7F-z15",
+   "isResolved": true,
+   "resolvedBy": {
+    "__typename": "User",
+    "login": "maintainer"
+   },
+   "path": "examples/first.py",
+   "line": null,
+   "originalLine": 3,
+   "comments": {
+    "pageInfo": {
+     "hasNextPage": false
+    },
+    "nodes": [
+     {
+      "fullDatabaseId": "4973885588",
+      "createdAt": "2026-12-18T06:44:22Z",
+      "author": {
+       "__typename": "Bot",
+       "login": "chatgpt-codex-connector"
+      },
+      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Index the first element at zero**\n\nFor lists with two or more elements, `first(xs)` returns the second element instead of the documented first element; for a singleton list, it raises `IndexError`. For example, `first([1, 2, 3])` returns `2`, while `first([1])` fails. Use `xs[0]` to satisfy the documented behavior for non-empty lists.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+      "lastEditedAt": null,
+      "editor": null,
+      "originalCommit": {
+       "oid": "4056797ab47fcdc660e767b5a3d0058a8cda2fc4"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}
