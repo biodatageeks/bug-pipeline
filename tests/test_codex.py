@@ -153,6 +153,19 @@ def test_a_finding_that_a_maintainer_resolved():
     assert len(read(talk_of(data)[0], head).findings) == 1
 
 
+def test_repaired_findings_stay_open_until_their_threads_are_resolved():
+    # Codex's flags were false after the repair, but it resolved none of its threads.
+    data, head = real("repaired"), "e0dfd570e775eddbeb3666c70c53e206d092acca"
+    (summary,) = [c for c in data["comments"] if SUMMARY in c["body"]]
+    assert '"has_any_findings":false,"has_unresolved_findings":false' in summary["body"]
+    assert read(talk_of(data)[0], head) == Review("done", {"functions": head}, ())
+    for thread in data["threads"]:
+        thread["isResolved"], thread["resolvedBy"] = False, None
+    review = read(talk_of(data)[0], head)
+    assert review.status == "done"
+    assert [f.id for f in review.findings] == ["codex-4973664221", "codex-4973885588"]
+
+
 def test_findings_of_older_commits_that_nobody_answered():
     review = read(talk_of(real("unanswered"))[0], "cf44fb7e6e0975ab002513eefb39a940fab9f01a")
     assert [f.id for f in review.findings] == ["codex-4397731428", "codex-4400594198"]

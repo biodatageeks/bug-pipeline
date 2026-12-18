@@ -210,7 +210,7 @@ Also done on 2026-12-17. All times are UTC.
 | 6. CI on a PR of the App | Passed: it starts without an approval |
 | 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. Docker and sudo are out of reach. Much of the home folder and `/opt` had to be closed. |
 | 8. Claude builds polars-bio for Python | Passed: 13 to 15 seconds for a change, about a minute after the first change of the formats version. A build before Claude starts takes 7 minutes. |
-| 9. Codex with a token of the maintainer | Blocked: with only Issues: write, the token may neither comment on nor label a PR |
+| 9. Codex with a token of the maintainer | Passed, once the App also had Pull requests: write. Labels through the App can be told apart. A repair clears Codex's flags, resolving threads does not change them |
 
 The temporary workflows and scripts are gone from the files, but remain in the history:
 [workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/5bdefe6).
@@ -360,9 +360,10 @@ numbers for polars-bio, and left out for everything it depends on.
 
 ## 9. Codex with a token of the maintainer
 
-**Question.** Can the pipeline ask Codex for a review with a token of the maintainer that can do no more than Issues: write?
+**Question.** Can the pipeline ask Codex for a review with a token of the maintainer? Can a label set with it be told from one set by
+hand? What does Codex do after new commits, repairs and resolved threads?
 
-**Result, 18 December.** No. The App `biodatageeks-codex-request` exists, with Issues: write, installed on the four
+**First try, 18 December.** The App `biodatageeks-codex-request` exists, with Issues: write, installed on the four
 repositories. Its device flow was switched off before the test. Its token belongs to the maintainer, as the token itself
 [showed](https://github.com/biodatageeks/bug-pipeline/actions/runs/50237284970). On the draft [PR #3](https://github.com/biodatageeks/bug-pipeline/pull/3):
 
@@ -373,9 +374,37 @@ repositories. Its device flow was switched off before the test. Its token belong
 
 GitHub's list of permissions names this call under Issues and under Pull requests. For a PR, Issues alone was not enough.
 With Pull requests: write the token could also approve PRs in the maintainer's name, and an approval is what protects `master`
-of formats. That is for the maintainer to decide.
+of formats. The maintainer then added Pull requests: write.
 
-Seen as well: Codex did not review the draft by itself within 6 minutes after it was opened. A label that the maintainer set
-with plain `gh` has `performed_via_github_app: null`.
+**Second try.** The token now has `{"issues":"write","metadata":"read","pull_requests":"write"}` on the four repositories, the same
+token, device flow still off. **So it can also approve PRs, change their text and close them, in the maintainer's name.** Since then
+only admins may merge into `master` of the three source repositories; that rule was not tried here.
 
-Not done: everything else of steps 1 to 3, and the questions of Task 7.
+`read_codex` of `main` was run against the PR after each step, with `bug-pipeline` added to the repositories of the config.
+
+| Step | What happened | Codex's flags (`any` / `unresolved`) | `read_codex` |
+| --- | --- | --- | --- |
+| Draft opened, 05:57 | no review in 6 minutes | - | `missing`, no summary |
+| `@codex review` with the token, 06:17:08 | review started at once, done 06:18:20, the planted bug found. Trigger `Manual request` | true / true | `running` until 10 minutes after the request, then `done` with the finding |
+| Label `question` with the token, `documentation` by hand | REST events: `performed_via_github_app` is `biodatageeks-codex-request` for the first, `null` for the second. GraphQL shows both as the maintainer, a `User` | | |
+| Second commit with a second bug, then 15 minutes | no review without a request (the PR was a draft) | unchanged | |
+| `@codex review`, 06:43:09 | `running` from 06:43:29, done 06:44:26 with the second bug | null / null while running, then true / true | `running` |
+| Both bugs repaired in two commits, `@codex review`, 06:46:14 | done 06:47:29. A comment "Didn't find any major issues" and 👍 on the PR. Codex resolved neither thread; both are only outdated | **false / false**, both threads open | `done` with **both findings open**, because their threads are |
+| First thread resolved by the maintainer | summary unchanged | false / false | `done`, one finding open |
+| Second thread resolved | summary unchanged | false / false | `done`, nothing open |
+| Draft marked ready by the PR App, 06:59:04 | no review in 10 minutes | unchanged | `done`, nothing open |
+
+**Answers**
+
+- Codex accepts a request made with this token. The App is not named in its answer; the request counts as the maintainer's.
+- No review started by itself in this repository: not for the opened draft, not for a new commit on the draft, not when
+  the PR App marked the draft ready. Codex's text says reviews start "when you ... Mark a draft as ready"; an App seems not to count. So the text
+  `Draft marked ready` was not seen, and the pipeline must always ask.
+- A label through the App can be told apart only with the REST events, not with GraphQL.
+- After a repair Codex sets both flags to `false` in its next review, while the threads are still open. Resolving a thread does not
+  change the summary. So the flags never stayed `true` after the findings were repaired (M3).
+- Codex never resolved a thread itself, so who `resolvedBy` is then was not seen.
+- No security review appeared: `security_review` stayed `null` throughout.
+- The pipeline App's token can read the old versions of Codex's summary, with text and editor, like the maintainer's: 2 of 2 versions.
+- The PR with all six versions of the summary is in [`tests/fixtures/codex/repaired.json`](../tests/fixtures/codex/repaired.json).
+- Locking the conversation was not tried. Whether Codex has a setting for it cannot be seen from here; its settings are on chatgpt.com.
