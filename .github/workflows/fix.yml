@@ -644,7 +644,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          last=$(ls -d heads/heads-* | sort | tail -n 1)
+          last=$(printf "%s\n" heads/heads-* | sort | tail -n 1)
           uv run --no-sync --project bug-pipeline python -m bugpipe.evidence --set round/set.json \
             --record "$last/heads.json" --plan proof/plan.json --proof proof/proof.json --runs proof/runs \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --login "$BOT_LOGIN"
