@@ -4,12 +4,13 @@ name: fix
 #
 #   admit -> write -> build -> prove -> proof -> push-1 -> lock-1 -> push-2 -> lock-2 -> push-3
 #         -> evidence, tell -> finish
+#   admit -> refuse -> refused (a feature request of a Rust repo: handed over, no round)
 #
 # Four kinds of job never meet. Claude (write) has its login and a token that only reads.
 # The code of a fix is built and run only where there is no secret and no permission
-# (build, prove, lock-N). The PR App's key (push-N, evidence, tell) runs no AI and no code
+# (build, prove, lock-N). The PR App's key (push-N, evidence, tell, refuse) runs no AI and no code
 # of a fix. The token that asks Codex is only in review.yml. Jobs with the token of the
-# workflow (admit, proof, finish) run neither AI nor code of a fix; `admit` also has the App's
+# workflow (admit, proof, finish, refused) run neither AI nor code of a fix; `admit` also has the App's
 # key for one token that only reads Actions (the logs of CI). What a job gets from
 # another one is checked by `bugpipe`.
 #
@@ -66,6 +67,7 @@ jobs:
       start: ${{ steps.admit.outputs.start }}
       started: ${{ steps.admit.outputs.started }}
       wheels: ${{ steps.admit.outputs.wheels }}
+      refused: ${{ steps.admit.outputs.refused }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,6 +111,14 @@ jobs:
           path: ${{ runner.temp }}/input
           if-no-files-found: error
           retention-days: 30
+      # A feature request of a Rust repo gets no round: `refuse` hands it over.
+      - if: steps.admit.outputs.refused == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: refused
+          path: ${{ runner.temp }}/input/set
+          if-no-files-found: error
+          retention-days: 1
       - if: steps.admit.outputs.wheels == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -692,6 +702,73 @@ jobs:
         run: |
           uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result "$RESULT" \
             --login "$BOT_LOGIN"
+
+  # An issue that no round can prove (a feature request of a Rust repo): the label and the comment.
+  # `refused` records the hand-over after this job, as the label goes first.
+  refuse:
+    needs: admit
+    if: "!inputs.dry_run && needs.admit.outputs.refused == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: refused
+          path: round
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Hand the issue over
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result rust-feature \
+            --login "$BOT_LOGIN"
+
+  # After `refuse`, so that the label goes first: if it failed, the set waits and is tried again in 6 hours.
+  refused:
+    needs: [admit, refuse]
+    if: "always() && !inputs.dry_run && needs.admit.outputs.refused == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - name: Record the hand-over
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.admit.outputs.started }}
+          HANDED: ${{ needs.refuse.result == 'success' && 'true' || 'false' }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe fix-refused --repo "$REPO" --number "$NUMBER" \
+            --started "$STARTED" --handed "$HANDED"
 
   # Also after a failure or a cancelled run, so that the set goes on.
   finish:

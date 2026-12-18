@@ -621,6 +621,17 @@ def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+def refused_text(s: FixSet, config: Config) -> str:
+    """The comment for a feature request of formats or functions: no round was run."""
+    return "\n\n".join([
+        set_marker(comment_key(s, "hand_over")),
+        "The pipeline does not fix feature requests in formats and functions by itself yet, so it "
+        "starts no fix round for this issue. A maintainer can implement it by hand, or close the issue.",
+        "Removing the label needs-human does not help: the pipeline would refuse the issue again.",
+        DISCLAIMER,
+    ]) + "\n"  # fmt: skip
+
+
 def _open(s: FixSet, f: Facts) -> list[Finding]:
     reviews = [f.claude, *(f.codex.get(repo) for repo in s.prs)]
     return [x for r in reviews if r for x in r.findings if x.severity != "note"]

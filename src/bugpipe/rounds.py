@@ -411,6 +411,33 @@ def finish_review(
     return [changed if x is s else x for x in sets]
 
 
+def finish_refused(
+    sets: list[FixSet], repo: str, number: int, *, started: datetime, handed: bool, config: Config, now: datetime
+) -> list[FixSet]:
+    """The sets after a round that `fix-admit` refused: no run was made, so the round is given back.
+
+    `handed`: the job `refuse` put needs-human on the issue, so the set may be recorded as handed
+    over (the label first, as in every hand-over). If not, the set waits for 6 hours as when Claude's
+    limit stopped a run, and then `fix-admit` refuses again. No scan starts a round for it before.
+    """
+    s = _find(sets, repo, number)
+    if s is None or s.started != started:
+        return sets
+    if handed:
+        counted = s.started is not None
+        before = replace(
+            s,
+            started=None,
+            updated=now,
+            attempts=max(0, s.attempts - counted),
+            fix_starts=tuple(at for at in s.fix_starts if at != s.started),
+        )
+        changed = after(before, "hand_over", neutral_facts(before), config, now)
+    else:
+        changed = run_ended(s, now, blocked=True)
+    return [changed if x is s else x for x in sets]
+
+
 # --- the review ---
 
 

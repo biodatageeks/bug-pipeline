@@ -120,6 +120,10 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
 - When a set needs a person, the issue and the first PR get `needs-human`, and one comment on the issue says why. Then:
   remove `needs-human` to let it go on, add `accept:review` to overrule the reviews of the current commits, or close the
   PRs to end it. A label that somebody else removed is put back.
+- A feature request in formats or functions that triage found broken or fixed upstream gets no fix round: its script is
+  Rust, which a round cannot prove. `fix-admit` hands the issue over at once (`needs-human` and one comment, the job
+  `refuse`, then `fix-refused` records it). If that fails, the set waits 6 hours and is tried again; no round is spent.
+  Feature requests in polars-bio are fixed as before.
 - If Claude gives no answer, the run is tried again every 6 hours, and after 24 hours `scan.yml` opens the issue
   "Fixes are stuck" here.
 - The maintainer reviews and merges the PRs by hand, in the order formats, functions, polars-bio. Nothing is released by

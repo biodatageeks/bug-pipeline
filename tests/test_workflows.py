@@ -1581,7 +1581,8 @@ def test_each_kind_is_where_it_belongs():
         },
         "PR App": {
             "fix.yml:admit", "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
-            "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "review.yml:publish",
+            "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "fix.yml:refuse",
+            "review.yml:publish",
         },
         "Codex request": {"review.yml:codex"},
     }  # fmt: skip

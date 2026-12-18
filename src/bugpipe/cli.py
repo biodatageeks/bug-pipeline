@@ -933,6 +933,10 @@ def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
     p.add_argument("--result", required=True)
     p.add_argument("--login", required=True)
 
+    p = add("fix-refused", _fix_refused)
+    p.add_argument("--started", type=_started, required=True)
+    p.add_argument("--handed", choices=("true", "false"), required=True)
+
     p = add("fix-finish", _fix_finish)
     p.add_argument("--started", type=_started, required=True)
     p.add_argument("--run-id", type=int, required=True)
@@ -1127,8 +1131,19 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
         _output(start="false")
         print(f"Not started: {first.reason}.")
         return
-    _fix_inputs(args, env, r, hub, first.s, own[0] if own else None, config)
-    wheels = _newest_wheels(env, args.wheels)
+    refusal = None
+    try:
+        _fix_inputs(args, env, r, hub, first.s, own[0] if own else None, config)
+    except RustFeature as e:
+        refusal = str(e)
+        if args.dry_run:
+            _output(start="false", refused="false")
+            print(f"Not started: {refusal}.")
+            return
+    # Recorded like a round that starts: `refuse` labels the issue and `fix-refused` then records
+    # the hand-over, as the label goes first in every hand-over. If `refuse` fails, the round is
+    # given back and the set waits like one that Claude's limit stopped: it is tried again in 6 hours.
+    wheels = False if refusal else _newest_wheels(env, args.wheels)
     admitted = first
     if not args.dry_run:
         found: list[rounds.Admitted] = []
@@ -1149,6 +1164,10 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
         _write_json(args.out / "set" / "set.json", to_json(admitted.s))
     s = admitted.s
     assert s is not None and s.started is not None
+    if refusal:
+        _output(start="false", refused="true", started=_microseconds(s.started))
+        print(f"Not started: {refusal}. The issue {args.repo} {args.number} goes to a maintainer.")
+        return
     _output(start="true", started=_microseconds(s.started), round=str(s.round), wheels=_true_or_false(wheels))
     _output_text("local", " ".join(json.loads((args.out / "case/set.json").read_text())["local"]), r"[a-z -]*")
     print(f"Started round {s.round} of the set of {args.repo} {args.number}: {admitted.reason}.")
@@ -1187,6 +1206,14 @@ def _fix_inputs(
 
 
 _FEATURE_BUG_OUTCOMES = ("reproduced", "fixed_upstream")
+# The triage script of these repos is Rust. With REPRO_KIND=feature a missing item counts as
+# `present`; fix.yml runs the script without that kind, so a feature of them could never be proven.
+_RUST_REPOS = ("formats", "functions")
+RUST_FEATURE = "it is a feature request of a Rust repo, and the pipeline does not fix those by itself yet"
+
+
+class RustFeature(CommandError):
+    """The triage read a feature request, and its script is Rust: no fix round can prove it."""
 
 
 def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
@@ -1211,6 +1238,8 @@ def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
         feature_bug = read.kind == "feature" and json.loads(judge_raw)["outcome"] in _FEATURE_BUG_OUTCOMES
         if (read.kind != "bug" and not feature_bug) or not read.script:
             continue
+        if feature_bug and repo in _RUST_REPOS:
+            raise RustFeature(RUST_FEATURE)
         _write_json(out / "case" / "judge.json", judge)
         name = "script.py" if repo == "polars-bio" else "script.rs"
         (out / "case" / name).write_text(read.script, encoding="utf-8")
@@ -1304,8 +1333,10 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
         label = f"size:{s.size}"
         w.add_labels(s.issue_repo, s.number, [label])
         w.remove_label(s.issue_repo, s.number, "size:S" if s.size == "M" else "size:M")
-    elif args.result in ("give-up", "too-large"):
-        if args.result == "give-up":
+    elif args.result in ("give-up", "too-large", "rust-feature"):
+        if args.result == "rust-feature":
+            reason = RUST_FEATURE
+        elif args.result == "give-up":
             answer = parse_fix(_read_answer(args.round / "fix.json"), frozenset(ISSUE_REPOS), frozenset(
                 str(x["id"]) for x in json.loads((args.round / "findings.json").read_text(encoding="utf-8"))
             ))  # fmt: skip
@@ -1318,11 +1349,24 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
         labels = [(s.issue_repo, s.number)] + ([(lead, s.prs[lead])] if (lead := loop.lead(s)) else [])
         for repo, n in labels:
             w.add_labels(repo, n, ["needs-human"])
-        text = loop.hand_over_text(s, reason, loop.neutral_facts(s), config)
+        if args.result == "rust-feature":
+            text = loop.refused_text(s, config)
+        else:
+            text = loop.hand_over_text(s, reason, loop.neutral_facts(s), config)
         w.comment_once(s.issue_repo, s.number, comment_key(s, "hand_over"), text)
         told = True
     _output(told=_true_or_false(told))
     print("Told a person." if told else "Nothing to tell.")
+
+
+def _fix_refused(args: argparse.Namespace, env: Env) -> None:
+    """record the end of a refused round: handed over if `refuse` has labelled the issue, else tried later"""
+    config = load_config(CONFIG_FILE)
+    handed = args.handed == "true"
+    _update_sets(env, lambda sets: rounds.finish_refused(
+        sets, args.repo, args.number, started=args.started, handed=handed, config=config, now=env.now
+    ))  # fmt: skip
+    print("Recorded the hand-over." if handed else "The hand-over failed: the set waits and is tried again later.")
 
 
 def _fix_finish(args: argparse.Namespace, env: Env) -> None:
