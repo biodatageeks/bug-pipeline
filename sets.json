@@ -3,7 +3,7 @@
     "issue_repo": "functions",
     "number": 345,
     "size": "S",
-    "status": "fixing",
+    "status": "needs_human",
     "round": 6,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -19,7 +19,7 @@
       "polars-bio": "5e3492194eb3e651800959ae504343cb32b0eb51"
     },
     "open_findings": [],
-    "updated": "2026-12-18T23:49:46.201984+00:00",
+    "updated": "2026-12-18T23:51:36.055893+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -34,8 +34,8 @@
       "2026-12-18T22:40:30.389667+00:00"
     ],
     "resumed_round": 0,
-    "stopped_in": null,
-    "hand_overs": 0,
+    "stopped_in": "fixing",
+    "hand_overs": 1,
     "moved": {},
     "evidence": "passed",
     "fix_run": 50390822940,
