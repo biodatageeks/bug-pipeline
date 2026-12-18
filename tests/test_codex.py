@@ -607,8 +607,11 @@ def test_which_findings_are_disputed():
 def test_only_a_maintainer_resolves_a_finding():
     for commit in (HEAD, OLD):
         assert not is_open(thread(commit=commit, resolved_by="maintainer"))
-        for who in ("stranger", "ghost", "pipeline[bot]", LOGIN):
+        for who in ("stranger", "ghost", LOGIN):
             assert is_open(thread(commit=commit, resolved_by=who))
+    # The App resolves only findings of older commits, after Codex found nothing on the head.
+    assert not is_open(thread(commit=OLD, resolved_by="pipeline[bot]"))
+    assert is_open(thread(commit=HEAD, resolved_by="pipeline[bot]"))
 
 
 def test_a_summary_with_findings_needs_one_that_is_open():
@@ -724,6 +727,22 @@ def test_a_marker_that_nobody_knows():
     assert read(talk(summary(), PrComment(6, "stranger", text, at(4)))).status == "done"
 
 
+def test_a_finding_without_its_marker_at_the_start_is_not_forgotten():
+    """N7: such a comment from before the second request must not let the review become green."""
+    link = f"https://github.com/biodatageeks/datafusion-bio-functions/blob/{HEAD}/src/lib.rs#L12"
+    for text in (
+        f"It is wrong, see {link}",
+        "It is wrong.\n<!-- codex-code-review-finding:v2 -->",  # a marker of Codex, not at the start
+    ):
+        for minute in (-900, 0.5):  # before our newest request
+            review = read(talk(summary(), PrComment(6, LOGIN, text, at(minute))))
+            assert (review.status, review.why) == ("missing", "a comment of Codex has a form that the pipeline does not know")
+    # A refusal before the request still lets the next review count.
+    refusal = "You have reached your Codex usage limits for code reviews."
+    assert read(talk(summary(), PrComment(6, LOGIN, refusal, at(0.5)))).status == "done"
+    assert read(talk(summary(), PrComment(6, "stranger", f"It is wrong, see {link}", at(0.5)))).status == "done"
+
+
 def test_the_two_flags():
     both = FOUND | {"has_unresolved_findings": False}
     old = thread(commit=OLD, resolved_by="maintainer")
@@ -793,3 +812,80 @@ def test_the_next_step_of_a_set(seen, step):
         claude=Review("done", heads, ()), codex={"functions": read(seen)}, running=False,
     )
     assert next_step(s, facts, CONFIG, now)[0] == step
+
+
+# --- threads that the App resolves (docs/check-results.md, section 9) ---
+
+REPAIRED = "e0dfd570e775eddbeb3666c70c53e206d092acca"
+LATE = datetime(2027, 1, 1, tzinfo=UTC)
+
+
+def repaired(change=None):
+    """The PR whose findings were repaired, with its threads still open, as Codex leaves them."""
+    data = real("repaired")
+    for t in data["threads"]:
+        t["isResolved"], t["resolvedBy"] = False, None
+    if change:
+        change(data)
+    return talk_of(data)[0]
+
+
+def test_codex_s_threads_are_resolved_after_a_review_without_findings():
+    from bugpipe.codex import threads_to_resolve
+
+    talk = repaired()
+    assert threads_to_resolve(talk, REPAIRED, CONFIG, LATE) == ("PRRT_kwDOWWMVXM7F-Sdv", "PRRT_kwDOWWMVXM7F-z15")
+    # Once the App has resolved them, the findings are closed.
+    done = replace(talk, threads=tuple(replace(t, resolved_by=CONFIG.app) for t in talk.threads))
+    assert read(done, REPAIRED) == Review("done", {"functions": REPAIRED}, ())
+
+
+def _summary_says(found):
+    def change(data):
+        for c in data["comments"]:
+            if SUMMARY in c["body"]:
+                c["body"] = c["body"].replace(
+                    '"has_any_findings":false,"has_unresolved_findings":false',
+                    f'"has_any_findings":{found},"has_unresolved_findings":{found}',
+                )
+
+    return change
+
+
+def _receipt(edit):
+    def change(data):
+        data["comments"][-1]["body"] = edit(data["comments"][-1]["body"])
+
+    return change
+
+
+def _no_receipt(data):
+    data["comments"].pop()
+
+
+def _thread_of_somebody_else(data):
+    data["threads"][0]["comments"]["nodes"][0]["author"] = {"__typename": "User", "login": "stranger"}
+
+
+def _thread_on_the_head(data):
+    data["threads"][0]["comments"]["nodes"][0]["originalCommit"] = {"oid": REPAIRED}
+
+
+@pytest.mark.parametrize(
+    "change, head, now, left",
+    [
+        (_summary_says("true"), REPAIRED, LATE, 0),  # Codex has findings
+        (_no_receipt, REPAIRED, LATE, 0),  # no answer "Didn't find any major issues"
+        (_receipt(lambda b: b.replace("Didn't find any major issues", "Found 1 issue")), REPAIRED, LATE, 0),
+        (_receipt(lambda b: b.replace("`e0dfd570e7`", "`0000000000`")), REPAIRED, LATE, 0),  # another commit
+        (None, "1" * 40, LATE, 0),  # the PR has a newer commit
+        (None, REPAIRED, datetime(2026, 12, 18, 6, 50, tzinfo=UTC), 0),  # too soon after the request
+        (_thread_of_somebody_else, REPAIRED, LATE, 1),
+        (_thread_on_the_head, REPAIRED, LATE, 1),
+    ],
+)
+def test_no_thread_is_resolved_in_any_other_case(change, head, now, left):
+    from bugpipe.codex import threads_to_resolve
+
+    found = threads_to_resolve(repaired(change), head, CONFIG, now)
+    assert len(found) == left and "PRRT_kwDOWWMVXM7F-Sdv" not in found

@@ -11,3 +11,4 @@ def test_shipped_settings():
     assert c.app == "biodatageeks-bug-pipeline[bot]"
     assert (c.sets_fixing, c.sets_open, c.fix_rounds_per_day) == (3, 8, 10)
     assert (c.rounds, c.rounds_without_progress) == (5, 2)
+    assert c.request_app == "biodatageeks-codex-request"

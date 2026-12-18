@@ -188,6 +188,7 @@ class FakeServer(FakeGh):
         self.builds = []
         self.build(WHEELS)
         self.state = None if entries is None else json.dumps(entries)
+        self.sets = None  # the text of sets.json
         self.version = 1
         self.status = None  # the text of status.json
         self.status_version = 0
@@ -375,6 +376,17 @@ class FakeServer(FakeGh):
             assert set(payload) == {"title", "body"}
             self.alert("github-actions[bot]", **payload)
             return self.alerts[-1]
+        # sets.json of the fixes: missing unless a test gives it.
+        if method == "GET" and "/contents/sets.json?ref=state" in path:
+            if self.sets is None:
+                return http_error(404, "Not Found")
+            content = base64.b64encode(self.sets.encode()).decode()
+            return {"encoding": "base64", "content": content, "sha": "s1"}
+        if method == "PUT" and path.endswith("/contents/sets.json"):
+            if self.sets is not None and payload.get("sha") != "s1":
+                return http_error(422, "sha wasn't supplied")
+            self.sets = base64.b64decode(payload["content"]).decode()
+            return {"content": {"sha": "s2"}}
         if method == "GET" and "/contents/triage.json?ref=state" in path:
             if self.state is None:
                 return http_error(404, "Not Found")

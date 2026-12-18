@@ -91,7 +91,7 @@ def pending(s: FixSet) -> Facts:
     )  # fmt: skip
 
 
-def _state(s: FixSet, proof: Proof | None, patches: str | None) -> tuple[str, list[str]]:
+def proof_state(s: FixSet, proof: Proof | None, patches: str | None) -> tuple[str, list[str]]:
     """"passed", "failed" or "missing", and why it failed. `patches`: the patch_digest of what
     was pushed in this round. A proof of another round or of other patches is missing."""
     if proof is None or not proof.checks or patches is None:
@@ -230,7 +230,7 @@ def evidence(
     """The comment. `repos`: short name -> owner/name, by default those of the settings.
     `patches`: the `digest` in heads.json of the push; without it no proof counts."""
     repos = repos or load_config(CONFIG_FILE).repos
-    state, found = _state(s, proof, patches)
+    state, found = proof_state(s, proof, patches)
     head = [MARKER, f"## Evidence of round {s.round:d}"]
     if state == "passed":
         head.append("**The proof holds**: the bug shows on the starting point, and not with the fix.")
@@ -293,7 +293,7 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run_gh) -> int:
     except (PublishError, GhError, WrongLogin, ValueError, OSError) as e:
         print(e, file=sys.stderr)
         return 1
-    print(f"Evidence written: the proof is {_state(s, proof, digest if isinstance(digest, str) else None)[0]}.")
+    print(f"Evidence written: the proof is {proof_state(s, proof, digest if isinstance(digest, str) else None)[0]}.")
     return 0
 
 

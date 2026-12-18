@@ -44,6 +44,9 @@ _STATE = re.compile(r"<!-- codex-review-state:v1 (\{.*\}) -->")
 # The first line of a comment that says how a review has ended.
 _RECEIPT = "<!-- codex-review-receipt:v1 -->"
 _FINDING = "<!-- codex-code-review-finding:v1 -->"
+# What the receipt of a review without findings says, and the commit it names.
+_NO_ISSUES = "Codex Review: Didn't find any major issues."
+_REVIEWED = re.compile(r"\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _LINK = re.compile(r"/blob/([0-9a-f]{40})/([^\s#]+)#L([0-9]{1,9})")
 _MENTION = re.compile(r"@(?:chatgpt-)?codex", re.I)
@@ -102,6 +105,44 @@ def read_codex(talk: PrTalk, repo: str, head: str, config: Config, now: datetime
     except _Unreadable as e:
         return Review("missing", {}, (), why=str(e))
     return Review("done", {repo: head}, findings)
+
+
+def threads_to_resolve(talk: PrTalk, head: str, config: Config, now: datetime) -> tuple[str, ...]:
+    """The open threads of Codex that the App may resolve, because Codex found nothing any more.
+
+    Codex does not resolve its threads when a finding was repaired: its next review only says that
+    it found nothing. Only then, and never otherwise, are its threads of older commits resolved:
+
+    - Codex's newest review is of `head`, the newest commit of the PR, it has finished, and the
+      pipeline asked for it (as in `read_codex`);
+    - its flags say that there are no findings at all, and its newest receipt is the answer
+      "Didn't find any major issues" for that commit, after the newest request.
+
+    Threads that somebody else began, or that were found on `head`, are never resolved.
+    """
+    try:
+        if talk.head != head or talk.committed is None:
+            return ()
+        _refuse_strangers(talk, talk.committed, config)
+        summary = _summary(talk.comments)
+        running, has_any, has_open = _state(summary, head)
+        asked = _require_own(summary, talk, talk.committed, config)
+    except _Unreadable:
+        return ()
+    if running or has_any or has_open or now < asked + WAIT_TIME:
+        return ()
+    receipts = [c for c in talk.comments if c.author == LOGIN and c.body.startswith(_RECEIPT)]
+    last = max(receipts, key=lambda c: c.created, default=None)
+    if last is None or last.created < asked or not _unchanged(last) or _NO_ISSUES not in last.body:
+        return ()
+    named = _REVIEWED.findall(last.body)
+    if len(named) != 1 or not head.startswith(named[0]):
+        return ()
+    return tuple(
+        t.id
+        for t in talk.threads
+        if t.id and t.resolved_by is None and t.comments[0].author == LOGIN and t.commit not in (None, head)
+    )
 
 
 def _summary(comments: tuple[PrComment, ...]) -> PrComment:
@@ -309,7 +350,12 @@ def _findings(
             whole = PrThread(commit, path, line, None, (text,))
             if _is_open(id, whole, talk.comments, head, config):
                 found.append(_finding(id, repo, path, line, talk.comments, text, config))
-        elif text.body.lstrip().startswith("<!--") and not text.body.startswith(_RECEIPT):
+        elif not text.body.startswith(_RECEIPT) and (
+            text.body.lstrip().startswith("<!--")
+            # A finding without its marker at the start would be forgotten once the pipeline
+            # has asked again. Refusals have no link to code and no marker of Codex.
+            or id.startswith("codex-comment-") and ("<!-- codex-" in text.body or _LINK.search(text.body))
+        ):
             raise _Unreadable("a comment of Codex has a form that the pipeline does not know")
     if any(r.text.author == LOGIN and _FINDING not in r.text.body and not r.comments for r in talk.reviews):
         raise _Unreadable("the comments of a review by Codex were deleted")
@@ -337,7 +383,8 @@ def _is_open(
 ) -> bool:
     """Whether a finding still keeps the review from being green.
 
-    - A maintainer resolved it: no.
+    - A maintainer resolved it: no. The App only if it was found on an older commit, which
+      it does when Codex found nothing any more (`threads_to_resolve`).
     - It was found on this commit: yes, whatever was answered.
     - The fixer says that it is fixed, and Claude's review has confirmed that: no.
     - Otherwise yes. That Codex does not report it again proves nothing, as it seldom repeats a
@@ -345,6 +392,8 @@ def _is_open(
       be read, so the maintainer has to.
     """
     if thread.resolved_by in config.approvers:
+        return False
+    if thread.resolved_by == config.app and thread.commit not in (None, head):
         return False
     if thread.commit in (None, head):
         return True

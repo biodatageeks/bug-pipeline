@@ -365,7 +365,7 @@ def test_a_start_by_a_person_has_the_same_limits(monkeypatch, outputs):
 def test_init_state_works_once(capsys):
     server = FakeServer(entries=None)
     assert run(server, "init-state") == 0
-    assert server.entries == []
+    assert server.entries == [] and json.loads(server.sets) == []
     assert run(server, "admit", *ISSUE) == 0
     before = server.entries
     assert before
@@ -374,11 +374,19 @@ def test_init_state_works_once(capsys):
     assert server.entries == before
 
 
-def test_init_state_does_not_believe_one_404():
+def test_init_state_does_not_believe_one_404(capsys):
     server = FakeServer(entries=[entry("done")])
+    server.sets = "[]\n"
     server.failures["GET", "/git/ref/heads/state"] = [http_error(404, "Not Found")]
     assert run(server, "init-state") == 1
     assert server.entries == [entry("done")]
+    assert "triage.json was not created" in capsys.readouterr().err
+
+
+def test_init_state_adds_the_record_of_the_fixes():
+    server = FakeServer(entries=[entry("done")])
+    assert run(server, "init-state") == 0
+    assert server.entries == [entry("done")] and json.loads(server.sets) == []
 
 
 # --- fetch ---
@@ -1651,6 +1659,18 @@ def test_scan_starts_a_triage(monkeypatch, capsys, outputs):
     assert server.writes == [("POST", path, {"ref": "main", "inputs": inputs})]
     assert capsys.readouterr().out == "Started polars-bio 7: it is new.\n" + NO_BUILD
     assert outputs() == {}
+
+
+@pytest.mark.parametrize("status, count", [("reviewing", 0), ("needs_human", 0), ("closed", 1)])
+def test_scan_leaves_an_issue_with_an_open_set_to_the_fix(status, count, monkeypatch):
+    from bugpipe.loop import to_json
+    from bugpipe.sets import new_set
+
+    server = FakeServer(labels=["bug"])
+    made = new_set("polars-bio", 7, "S", {"polars-bio": "a" * 40}, datetime(2026, 12, 17, tzinfo=UTC))
+    server.sets = json.dumps([to_json(replace(made, status=status))])
+    assert scan(server, monkeypatch) == 0
+    assert len(server.started) == count
 
 
 def test_scan_finds_nothing(monkeypatch, capsys):

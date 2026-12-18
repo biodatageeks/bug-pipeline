@@ -237,10 +237,18 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set("full_ci", round=5), facts(full_ci=ci("failed")), "back_to_draft", "polars-bio"),
         (fix_set("full_ci"), facts(), "announce_ready", "green"),
         (fix_set("full_ci"), facts(full_ci={}), "wait", "CI"),  # the short one is not enough
-        # Codex reviews again when a draft is marked as ready.
+        # O2: Codex never reviews by itself, also not in full_ci after accept:review was withdrawn.
         (fix_set("full_ci"), facts(codex=codex(status="running")), "wait", "Codex"),
-        (fix_set("full_ci"), facts(codex={}), "wait", "Codex"),
+        (fix_set("full_ci"), facts(codex={}), "request_codex", "missing"),
+        (fix_set("full_ci", codex_asked=ASKED), facts(codex={}), "wait", "Codex"),
+        (fix_set("full_ci", codex_asked=ASKED_AN_HOUR_AGO), facts(codex={}), "request_codex", "once more"),
+        (fix_set("full_ci", codex_asked=ASKED_TWICE), facts(codex={}), "wait", "Codex"),
+        (fix_set("full_ci", codex_asked=ASKED_TOO_LONG_AGO), facts(codex={}), "hand_over", "Codex"),
+        (fix_set("full_ci", updated=NOW - 6 * HOUR), facts(codex={}), "request_codex", "missing"),
         (fix_set("full_ci"), facts(codex=codex(1)), "back_to_draft", "1 open finding"),
+        # O2: accept:review was withdrawn after mark_ready, so Claude reviews: no hand-over every 6 hours.
+        (fix_set("full_ci"), facts(claude=MISSING), "start_review", "Claude"),
+        (fix_set("full_ci", updated=NOW - 6 * HOUR), facts(claude=MISSING), "start_review", "Claude"),
         (fix_set("ready"), facts(), "wait", "merge"),
         (fix_set("ready", updated=NOW - 900 * HOUR), facts(), "wait", "merge"),
         # Nothing moves and nobody was told.

@@ -319,6 +319,7 @@ class PrThread:
     line: int | None
     resolved_by: str | None  # None if it is not resolved
     comments: tuple[PrComment, ...]
+    id: str = ""  # GraphQL's id, to resolve it; empty for a finding without a thread
 
 
 @dataclass(frozen=True)
@@ -332,6 +333,48 @@ class PrTalk:
     comments: tuple[PrComment, ...]
     reviews: tuple[PrReview, ...]
     threads: tuple[PrThread, ...]
+
+
+@dataclass(frozen=True)
+class LabelEvents:
+    """Who set and removed each label of an issue or PR last, from all its events.
+
+    A label set or removed through the App of `config.request_app` has the actor
+    "<login> via <app>", which is never in `approvers`: that App acts as a maintainer, but
+    whoever holds its token is not one. Such an event is not skipped, or an older event of
+    the maintainer would count again.
+    """
+
+    labelled_by: Mapping[str, str]
+    removed_by: Mapping[str, str]  # only labels that were removed last
+    labelled_at: Mapping[str, datetime]  # when each label was set last
+
+
+@dataclass(frozen=True)
+class PullState:
+    open: bool
+    merged: bool
+    head: str
+    draft: bool
+    node_id: str
+
+
+@dataclass(frozen=True)
+class CheckRun:
+    name: str
+    app: str  # the slug of the App that made it
+    status: str  # queued, in_progress, completed, ...
+    conclusion: str | None
+    started: datetime | None
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    id: int
+    title: str
+    created: datetime
+    done: bool  # completed
+    worked: bool  # completed with success
 
 
 def run_gh(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -474,6 +517,25 @@ def _runs(runner: Runner, file: str, only: str, since: datetime) -> list[dict[st
     )
     pages = _run(runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
     return [r for page in pages for r in page["workflow_runs"]]
+
+
+def workflow_runs(runner: Runner, file: str, since: datetime) -> list[WorkflowRun]:
+    """The runs of a workflow of this repository since that day, the newest first."""
+    return [
+        WorkflowRun(
+            id=r["id"],
+            title=r["display_title"],
+            created=datetime.fromisoformat(r["created_at"]),
+            done=r["status"] == "completed",
+            worked=r["status"] == "completed" and r["conclusion"] == "success",
+        )
+        for r in _runs(runner, file, "exclude_pull_requests=true", since)
+    ]
+
+
+def start_workflow(runner: Runner, file: str, inputs: dict[str, str]) -> None:
+    """Start a workflow of this repository on main."""
+    _start(runner, file, inputs)
 
 
 def artifact_names(runner: Runner, run: int) -> set[str]:
@@ -724,6 +786,7 @@ class GitHub:
             line=node["line"] or node["originalLine"],
             resolved_by=_actor(node["resolvedBy"]) if node["isResolved"] else None,
             comments=tuple(_written(c) for c in comments),
+            id=node["id"],
         )
 
     def open_fix_prs(self, repo: str, n: int) -> list[int]:
@@ -736,6 +799,108 @@ class GitHub:
                 self._full_name(repo),
             )
         ]
+
+    def label_events(self, repo: str, n: int) -> LabelEvents:
+        """All label events of an issue or PR, from REST, which names the App behind each.
+
+        GraphQL does not: there a label set with CODEX_REQUEST_TOKEN looks like one of the
+        maintainer. An event through any App counts as "<login> via <app>", so never as a
+        person's decision; only an App acting as its own bot keeps its login. Raises GhError
+        if they cannot be read; then no label may count.
+        """
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/events?per_page=100"
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        labelled: dict[str, str] = {}
+        removed: dict[str, str] = {}
+        at: dict[str, datetime] = {}
+        events = [e for page in pages for e in page if e.get("event") in ("labeled", "unlabeled")]
+        for e in sorted(events, key=lambda e: e["created_at"]):  # the last one of each label stays
+            name = e["label"]["name"]
+            who = _login(e["actor"])
+            via = (e.get("performed_via_github_app") or {}).get("slug")
+            if via and who != f"{via}[bot]":
+                who = f"{who} via {via}"
+            if e["event"] == "labeled":
+                labelled[name] = who
+                at[name] = datetime.fromisoformat(e["created_at"])
+                removed.pop(name, None)
+            else:
+                removed[name] = who
+        return LabelEvents(labelled, removed, at)
+
+    def pull(self, repo: str, n: int) -> PullState:
+        data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/pulls/{n:d}")
+        return PullState(
+            open=data["state"] == "open",
+            merged=bool(data.get("merged")),
+            head=data["head"]["sha"],
+            draft=bool(data.get("draft")),
+            node_id=data["node_id"],
+        )
+
+    def check_runs(self, repo: str, commit: str) -> list[CheckRun]:
+        path = f"repos/{self._full_name(repo)}/commits/{commit}/check-runs?per_page=100"
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        return [
+            CheckRun(
+                name=c["name"],
+                app=(c.get("app") or {}).get("slug") or "",
+                status=c["status"],
+                conclusion=c.get("conclusion"),
+                started=datetime.fromisoformat(c["started_at"]) if c.get("started_at") else None,
+            )
+            for page in pages
+            for c in page["check_runs"]
+        ]
+
+    def commit_time(self, repo: str, commit: str) -> datetime:
+        """When the commit was made, as its committer says."""
+        data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/commits/{commit}")
+        return datetime.fromisoformat(data["commit"]["committer"]["date"])
+
+    def add_labels(self, repo: str, n: int, labels: Collection[str]) -> None:
+        """Add labels to an issue or PR. Unlike set_labels, any label."""
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/labels"
+        api(self._runner, "POST", path, {"labels": sorted(labels)}, repeat=True)
+
+    def remove_label(self, repo: str, n: int, label: str) -> None:
+        """Remove a label from an issue or PR. Fine if it is not there."""
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}/labels/{quote(label, safe='')}"
+        try:
+            api(self._runner, "DELETE", path)
+        except GhError as e:
+            if e.status != 404:
+                raise
+
+    def branch_head(self, repo: str, name: str) -> str | None:
+        """The commit of a branch, or None if there is no such branch."""
+        path = f"repos/{self._full_name(repo)}/git/ref/heads/{quote(name, safe='/')}"
+        try:
+            return str(api(self._runner, "GET", path)["object"]["sha"])
+        except GhError as e:
+            if e.status != 404:
+                raise
+            return None
+
+    def delete_branch(self, repo: str, name: str) -> None:
+        """Delete a branch. Fine if it is gone: a second try finds it so."""
+        path = f"repos/{self._full_name(repo)}/git/refs/heads/{quote(name, safe='/')}"
+        try:
+            _call(self._runner, path, ["api", "--method", "DELETE", path])
+        except GhError as e:
+            if e.status not in (404, 422):
+                raise
+
+    def resolve_thread(self, node_id: str) -> None:
+        """Resolve a thread of comments on the lines of a PR."""
+        query = "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+        _run(self._runner, "graphql", ["api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}"])
+
+    def set_draft(self, node_id: str, draft: bool) -> None:
+        """Turn a PR into a draft, or mark it as ready for review."""
+        name = "convertPullRequestToDraft" if draft else "markPullRequestReadyForReview"
+        query = f"mutation($id: ID!) {{ {name}(input: {{pullRequestId: $id}}) {{ clientMutationId }} }}"
+        _run(self._runner, "graphql", ["api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}"])
 
     def set_labels(
         self, repo: str, n: int, add: Collection[str], remove: Collection[str]

@@ -1,0 +1,310 @@
+name: review
+
+# The reviews of the newest commits of a set of fixes:
+#
+#   admit -> claude, codex -> gates -> publish -> finish
+#
+# Claude reads the PRs with tools that only read, and a token that only reads. Codex is
+# asked by a job that has only the token of the Codex request App, which acts for the
+# maintainer: one call for each PR, no AI, no checkout. The PR App's key (publish) answers
+# Codex where Claude found its finding fixed, shows Claude's review on the lead PR, and
+# updates the evidence comment on every PR with the gates that `gates` read.
+#
+# scan.yml records a review before it starts this; a person's run is recorded by `admit`.
+# `ask` says who reviews: both, claude or codex.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repo of the issue
+        type: choice
+        options: [polars-bio, formats, functions]
+        required: true
+      number:
+        description: Number of the issue
+        type: string
+        required: true
+      ask:
+        description: Who reviews
+        type: choice
+        options: [both, claude, codex]
+        default: both
+
+run-name: review ${{ inputs.repo }} ${{ inputs.number }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: review-${{ inputs.repo }}-${{ inputs.number }}
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ inputs.repo }}
+  NUMBER: ${{ inputs.number }}
+  ASK: ${{ inputs.ask }}
+  # The account that writes the comments: the PR App.
+  BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+
+jobs:
+  # Records the review and collects what Claude reads: the PRs' commits, the proof and the
+  # answers of the fixer to the last findings.
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the branch `state`
+      actions: read # the artifacts of the last fix round
+    outputs:
+      start: ${{ steps.admit.outputs.start }}
+      started: ${{ steps.admit.outputs.started }}
+      claude: ${{ steps.admit.outputs.claude }}
+      codex: ${{ steps.admit.outputs.codex }}
+      codex_prs: ${{ steps.admit.outputs.codex_prs }} # owner/repo/number, one for each PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: admit
+        name: Decide whether the review may start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
+          MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe review-admit --repo "$REPO" --number "$NUMBER" \
+            --ask "$ASK" --out "$RUNNER_TEMP/input" --login "$BOT_LOGIN" ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+      - if: steps.admit.outputs.claude == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/input
+          if-no-files-found: error
+          retention-days: 30
+
+  # Claude with tools that only read.
+  claude:
+    needs: admit
+    if: needs.admit.outputs.claude == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      waiting: ${{ steps.answer.outputs.waiting }} # as in triage.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      # Into the temp folder, which Claude may not read. review_files.sh copies what it needs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/input
+      - name: Get the sources and the diffs
+        run: |
+          bug-pipeline/scripts/review_files.sh "$RUNNER_TEMP/input"
+          uv run --no-sync --project bug-pipeline bugpipe review-diffs --input "$RUNNER_TEMP/input" --diffs case/diff
+      - id: input
+        name: Write the prompt
+        run: bug-pipeline/scripts/claude_input.sh bug-pipeline/prompts/review.md bug-pipeline/schemas/review.json
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot] # scan.yml starts this workflow as this account
+          show_full_output: "false"
+          display_report: "false"
+          settings: ${{ github.workspace }}/bug-pipeline/config/claude-settings.json
+          prompt: ${{ steps.input.outputs.prompt }}
+          claude_args: |
+            --model opus
+            --max-turns 80
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+            --json-schema '${{ steps.input.outputs.schema }}'
+      - id: answer
+        name: Take the answer out of the log
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" "$RUNNER_TEMP/review.json"
+      # Artifacts are public, so nothing is kept before it is checked.
+      - name: Check the answer
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe review-check --input "$RUNNER_TEMP/input" \
+            --answer "$RUNNER_TEMP/review.json" --out "$RUNNER_TEMP/checked"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-checked
+          path: ${{ runner.temp }}/checked
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only the token that asks Codex: no checkout, no AI, one call for each PR.
+  codex:
+    needs: admit
+    if: needs.admit.outputs.codex == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Ask Codex for a review of each PR
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_REQUEST_TOKEN }}
+          PRS: ${{ needs.admit.outputs.codex_prs }}
+          # Exactly the text of bugpipe.codex.REQUEST: nothing else counts as our request.
+          REQUEST: "@codex review"
+        run: |
+          for pr in $PRS; do
+            [[ $pr =~ ^biodatageeks/[a-z0-9-]+/[0-9]+$ ]] || exit 1
+            gh api --method POST "repos/${pr%/*}/issues/${pr##*/}/comments" -f body="$REQUEST" --silent
+          done
+
+  # The gates with Claude's new review, and the proof of the last push, for the evidence
+  # comment. Reads only, with the token of the workflow.
+  gates:
+    needs: [admit, claude]
+    if: needs.claude.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # the runs and artifacts of the pipeline
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: input
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: claude-checked
+          path: review
+      - name: Read the gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-sync --project bug-pipeline bugpipe review-gates --input input --review review --out gates
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates
+          path: gates
+          if-no-files-found: error
+          retention-days: 30
+
+  # The PR App's key: answers Codex where Claude confirmed a fix, then shows the review and
+  # the evidence. Only after that is the review kept where the scan reads it.
+  publish:
+    needs: [admit, claude, gates]
+    if: "!cancelled() && needs.claude.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: input
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: claude-checked
+          path: review
+      # Without the gates the evidence comment stays as it was.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gates
+          path: gates
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Answer Codex, show the review and the evidence
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          mkdir -p gates
+          uv run --no-sync --project bug-pipeline bugpipe review-publish --input input --review review \
+            --gates gates --runs-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs" --login "$BOT_LOGIN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-review
+          path: review
+          if-no-files-found: error
+          retention-days: 30
+
+  # Also after a failure or a cancelled run, so that the set goes on. A run that only asks
+  # Codex was not recorded as started, so it has nothing to record.
+  finish:
+    needs: [admit, claude, codex, gates, publish]
+    if: always() && needs.admit.outputs.start == 'true' && needs.admit.outputs.started != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - name: Record how the review ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.admit.outputs.started }}
+          # Without an answer of Claude the set waits.
+          WAITING: ${{ needs.claude.outputs.waiting }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe review-finish --repo "$REPO" --number "$NUMBER" \
+            --started "$STARTED" --waiting "$WAITING"

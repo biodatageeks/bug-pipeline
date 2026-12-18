@@ -19,7 +19,9 @@ not appear under a person's name.
 | Secret | `PR_APP_ID` | the id of the App |
 | Secret | `PR_APP_KEY` | a private key of the App |
 | Secret | `CLAUDE_CODE_OAUTH_TOKEN` | made with `claude setup-token`, used only here |
+| Secret | `CODEX_REQUEST_TOKEN` | a user token of the App `biodatageeks-codex-request`, for the maintainer's account, see "Codex" |
 | Variable | `PIPELINE_ENABLED` | `false`; only `true` lets the pipeline start work |
+| Variable | `FIXES_ENABLED` | not set yet; only `true` lets the scan start new sets of fixes |
 | Variable | `TRIAGE_SINCE` | not set yet; a UTC time, older issues are left alone |
 
 | Date | Value |
@@ -40,7 +42,7 @@ The secrets exist in this repository only, never in the three source repositorie
 ## The three source repositories
 
 - Labels, the same in all three: `confirmed`, `needs-info`, `fixed-on-master`, `needs-human`, `pipeline:skip`,
-  `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`.
+  `accept:review`, `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`.
 - `master` of `datafusion-bio-formats` is protected: one approval, no force push, no deletion. Admins can bypass it.
   Its release workflow pushes the version change to `master` with the workflow's own token, and that push is now refused.
 - No workflow of the pipeline is stored there. Issues and new commits are found by `scan.yml` in this repository.
@@ -76,6 +78,49 @@ because it would tell everybody that the pipeline is switched off. With `--out`,
 
 Code review is switched on for this repository in the Codex settings. Codex reviews when the maintainer asks, but refuses
 the App, see [check-results.md](check-results.md). Triage does not use Codex.
+
+So `review.yml` asks Codex with `CODEX_REQUEST_TOKEN`. How it is made:
+
+- The App `biodatageeks-codex-request`, installed on the four repositories, with Issues: write and Pull requests: write.
+  Device Flow is off in its settings.
+- The secret is a user-to-server token of this App for the maintainer's account: the maintainer authorizes the App, and
+  the token acts in the maintainer's name, through the App.
+
+**Warning.** With Pull requests: write this token can approve, edit and close PRs in the maintainer's name, and an
+approval of the maintainer is what protects `master` of formats. So it stays in its one job: the job `codex` of
+`review.yml`, which checks out nothing, runs no AI and no code of a PR, and makes one call for each PR, the comment
+`@codex review`. Only admins may merge into `master` of the three source repositories. Never give the token to another
+job, and replace it at once if it may have leaked.
+
+Codex never reviews by itself here: not when a PR is opened, not after new commits, not when the App marks a draft as
+ready (`docs/check-results.md`, section 9). So the pipeline asks once for each new head of a PR, and once more if there is no
+answer. Labels set or removed with this token do not count as the maintainer's: the pipeline reads who did it from the
+REST events of the issue, where GitHub names the App (`performed_via_github_app`); GraphQL shows the maintainer. Its slug
+is `request_app` in `config/pipeline.toml`.
+
+When a finding was repaired, Codex's next review says "Didn't find any major issues", but leaves its threads open. Then,
+and only then, the job `sets-steps` of `scan.yml` resolves Codex's threads of older commits, with the PR App's key, and
+records them in the set (`resolved`).
+
+## Fixes
+
+A set of fixes is one issue with one PR in each repo that the fix changes. The job `sets` of `scan.yml` decides its next
+step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready, hand a set over, or close it. The record is
+`sets.json` on the branch `state`.
+
+- The scan starts new sets only if `FIXES_ENABLED` and `PIPELINE_ENABLED` are both `true`, for issues with `confirmed`
+  and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
+  by default it is a dry run, which shows the PRs in its summary and pushes nothing.
+- Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 10 fix rounds a day.
+- When a set needs a person, the issue and the first PR get `needs-human`, and one comment on the issue says why. Then:
+  remove `needs-human` to let it go on, add `accept:review` to overrule the reviews of the current commits, or close the
+  PRs to end it. A label that somebody else removed is put back.
+- If Claude gives no answer, the run is tried again every 6 hours, and after 24 hours `scan.yml` opens the issue
+  "Fixes are stuck" here.
+- The maintainer reviews and merges the PRs by hand, in the order formats, functions, polars-bio. Nothing is released by
+  the pipeline.
+- When a set ends, the App deletes its branch `bugfix/<repo>-<number>` in each repo, so that a later set for the issue
+  can push. A branch stays if its PR is still open, or if its newest commit is not the pipeline's.
 
 ## Stop everything
 

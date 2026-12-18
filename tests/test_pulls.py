@@ -668,7 +668,8 @@ def test_texts_of_the_set_say_how_to_go_on(world):
     assert "put the branch back" in hand and "f" * 12 in hand and done.heads["polars-bio"][:12] in hand
     assert_inert(hand)
     ready = ready_text(replace(done, status="full_ci"), CONFIG)
-    assert ready.startswith(set_marker("announce_ready-1")) and "approved:merge" in ready
+    assert ready.startswith(set_marker("announce_ready-1")) and "approved:merge" not in ready
+    assert "merges them by hand" in ready
     assert_inert(ready)
     before = len(world.hub.comments["polars-bio", 7])
     assert set_comment(world.pulls(), done, "hand_over-1", hand)
@@ -732,3 +733,87 @@ def test_a_second_set_for_the_issue_gets_its_own_started_comment(world):
     first, second = world.hub.comments["polars-bio", 7]
     assert first["body"].split("\n")[0] != second["body"].split("\n")[0]
     assert second["body"].startswith("<!-- bug-pipeline:set started-")
+
+
+def test_the_issue_hears_of_round_one_once_its_first_pr_is_open(world):
+    s = a_set(world)
+    patches = {r: world.patch(r, FIXES[r]) for r in ("formats", "polars-bio")}
+    a = answer(patches)
+    with pytest.raises(NeedsLock) as e:
+        publish_set(world.pulls(), s, a, patches)
+    # The round stopped for its lockfile, and could end there: the issue knows already.
+    (started,) = world.hub.comments["polars-bio", 7]
+    assert started["body"].startswith("<!-- bug-pipeline:set started-")
+    assert f"{CONFIG.repos['formats']}#100" in started["body"]
+    lock = world.lock("polars-bio", patches["polars-bio"], e.value.pins)
+    publish_set(world.pulls(), s, a, patches, {"polars-bio": lock})
+    assert len(world.hub.comments["polars-bio", 7]) == 1
+
+
+def test_the_plan_of_the_proof_names_the_patches_that_are_pushed(world, monkeypatch):
+    """The plan that fix-check writes and the record of the push must carry the same digest,
+    or every proof would be shown as missing."""
+    from bugpipe.rounds import Checked, write_round
+    from bugpipe.fix_answer import parse_fix
+
+    s = a_set(world)
+    folder = world.root / "job"
+    given = {r: world.patch(r, FIXES[r]) for r in ("formats", "polars-bio")}
+    pr = {"title": "Keep the last row", "problem": "It drops a row.", "changes": ["Read to the end."]}
+    test = {"repo": "polars-bio", "kind": "python", "crate": None, "file": "tests/test_new.py", "name": "test_new"}
+    raw = json.dumps({"prs": {"formats": pr, "polars-bio": pr}, "tests": [test], "siblings": [], "replies": [], "give_up": None})
+    (world.root / "findings.json").write_text("[]")
+    (world.root / "read").mkdir()
+    (world.root / "read" / "script.py").write_text("print(1)\n")
+    a = parse_fix(raw, frozenset(ORDER), frozenset())
+    matrix = write_round(
+        folder, s, Checked("fix", "", "M", a), given, raw, world.root / "findings.json", world.root / "read", 1, None
+    )
+    plan = json.loads((folder / "plan.json").read_text())
+    monkeypatch.setenv("GITHUB_OUTPUT", str(world.root / "outputs"))
+    args = [
+        "push", "--set", str(folder / "set.json"), "--answer", str(folder / "fix.json"),
+        "--patches", str(folder / "patches"), "--locks", str(world.root / "locks"),
+        "--findings", str(folder / "findings.json"), "--record", str(world.root / "heads.json"),
+        "--login", LOGIN, "--work", str(world.root / "work-a"),
+    ]  # fmt: skip
+    assert main(args, world.hub, world.remote) == 0
+    (world.root / "locks").mkdir()
+    lock = world.lock("polars-bio", folder / "patches/polars-bio.patch", world.record()["pins"])
+    (world.root / "locks/polars-bio.lock.patch").write_bytes(lock.read_bytes())
+    args[-1] = str(world.root / "work-b")
+    assert main(args, world.hub, world.remote) == 0
+    record = world.record()
+    assert record["complete"]
+    assert {(c["round"], c["patch"]) for c in plan} == {(1, record["digest"])}
+    assert {(c["round"], c["patch"]) for c in matrix} == {(1, record["digest"])}
+
+
+def test_a_push_that_stops_half_way_is_the_pipeline_s_and_the_next_round_pushes_on_top(world):
+    """The second of two repos is not pushed (its lockfile job failed). The set keeps the first
+    one's commit as its own, counts the round as failed, and round 2 pushes on top."""
+    from bugpipe import loop
+    from bugpipe.rounds import finish_fix
+    from bugpipe.sets import after, next_step
+
+    s = a_set(world)
+    patches = {r: world.patch(r, FIXES[r]) for r in ("formats", "polars-bio")}
+    with pytest.raises(NeedsLock):
+        publish_set(world.pulls(), s, answer(patches), patches)
+    first = world.head("formats")
+    pushed = loop.read_heads(world.root / "heads.json", s)
+    assert pushed == loop.Pushed({"formats": 100}, {"formats": first}, pushed.digest, complete=False)
+    # As fix-finish records it: a proof never counts for a round that was not pushed in full.
+    (s,) = finish_fix(
+        [s], "polars-bio", 7, started=s.started, run=9, result="fix", record=(pushed.prs, pushed.heads),
+        holds=False, size="M", told=False, config=CONFIG, now=NOW,
+    )  # fmt: skip
+    assert (s.status, s.prs, s.heads, s.evidence) == ("reviewing", {"formats": 100}, {"formats": first}, "failed")
+    seen = replace(loop.neutral_facts(s), running=False)
+    assert next_step(s, seen, CONFIG, NOW)[0] == "start_fix_round"  # not a hand-over: the commit is ours
+    s = after(s, "start_fix_round", seen, CONFIG, NOW)
+    changes = {r: FIXES[r] | {"README.md": "round 2\n"} for r in patches}
+    again = {r: world.patch(r, changes[r]) for r in patches}
+    done = publish(world, s, answer(again), again)
+    assert done.round == 2 and world.parents("formats", done.heads["formats"]) == [first]
+    assert done.prs == {"formats": 100, "polars-bio": 100}

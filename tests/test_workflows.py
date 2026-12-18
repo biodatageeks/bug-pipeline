@@ -128,10 +128,10 @@ def test_no_secret_is_given_to_a_whole_workflow_or_job():
 def test_where_the_secrets_are():
     assert jobs_with("secrets.CLAUDE_CODE_OAUTH_TOKEN") == {"read", "judge"}
     assert jobs_with(CLAUDE) == {"read", "judge"}
-    assert jobs_with("secrets.PR_APP_KEY") == {"publish", "give-up"}
-    assert jobs_with("secrets.PR_APP_ID") == {"publish", "give-up"}
-    assert jobs_with(APP_TOKEN) == {"publish", "give-up"}
-    assert jobs_with("secrets.") == {"read", "judge", "publish", "give-up"}
+    assert jobs_with("secrets.PR_APP_KEY") == {"publish", "give-up", "sets-steps"}
+    assert jobs_with("secrets.PR_APP_ID") == {"publish", "give-up", "sets-steps"}
+    assert jobs_with(APP_TOKEN) == {"publish", "give-up", "sets-steps"}
+    assert jobs_with("secrets.") == {"read", "judge", "publish", "give-up", "sets-steps"}
     # `secrets: inherit`, `toJSON(secrets)` and `secrets['X']` would hide a name.
     for name in ("scan.yml", "triage.yml"):
         text = json.dumps(WORKFLOWS[name])
@@ -208,7 +208,11 @@ INSTALL = "uv sync --locked --no-dev --project bug-pipeline"
 TOKEN = re.compile(r"secrets\.|github\.token|outputs\.token")
 
 
-@pytest.mark.parametrize("name", ["scan.yml", "triage.yml"])
+# Task 6's modules have their own entry points.
+OWN_CALLS = ("bugpipe ", "python -m bugpipe.pulls ", "python -m bugpipe.evidence ")
+
+
+@pytest.mark.parametrize("name", ["scan.yml", "triage.yml", "fix.yml", "review.yml"])
 def test_no_step_with_a_token_installs_or_builds(name):
     for job in WORKFLOWS[name]["jobs"].values():
         installed = False
@@ -219,7 +223,7 @@ def test_no_step_with_a_token_installs_or_builds(name):
                 installed = True
             for call in re.findall(r"\buv run\b.*", run):
                 assert installed
-                assert call.startswith("uv run --no-sync --project bug-pipeline bugpipe ")
+                assert call.startswith(tuple(f"uv run --no-sync --project bug-pipeline {c}" for c in OWN_CALLS))
 
 
 def test_the_build_backend_is_pinned():
@@ -400,7 +404,7 @@ def test_scan():
     assert set(triggers("scan.yml")) == {"schedule", "workflow_dispatch"}
     assert triggers("scan.yml")["schedule"] == [{"cron": "7,17,27,37,47,57 * * * *"}]
     assert WORKFLOWS["scan.yml"]["concurrency"] == {"group": "scan", "cancel-in-progress": False}
-    assert set(WORKFLOWS["scan.yml"]["jobs"]) == {"scan", "status"}
+    assert set(WORKFLOWS["scan.yml"]["jobs"]) == {"scan", "sets", "sets-steps", "sets-record", "status"}
     job = WORKFLOWS["scan.yml"]["jobs"]["scan"]
     assert "needs" not in job
     assert job["if"] == "vars.PIPELINE_ENABLED == 'true'"
@@ -1449,3 +1453,259 @@ def test_the_readme_tells_how_to_go_live():
     assert "the whole run is finished" in steps
     # Claude's login expires, and nobody but this file knows when.
     assert re.search(r"CLAUDE_CODE_OAUTH_TOKEN`\) expires \| \S", (ROOT / "docs/setup.md").read_text())
+
+
+# --- the sets of fixes: fix.yml, review.yml and the jobs `sets` of scan.yml ---
+
+
+def jobs_of(*names):
+    return {
+        f"{name}:{job_name}": job for name in names for job_name, job in WORKFLOWS[name]["jobs"].items()
+    }
+
+
+ALL_JOBS = jobs_of(*WORKFLOWS)
+FIX_CODE = re.compile(r"scripts/(fix_sources|build_wheel|reproduce|run_new_test|lock_pins)\.sh")
+
+
+def kinds(job):
+    """The kinds of access of Global Constraints that a job has."""
+    text = json.dumps(job)
+    found = set()
+    if CLAUDE in text or "CLAUDE_CODE_OAUTH_TOKEN" in text:
+        found.add("claude")
+    if FIX_CODE.search(text):
+        found.add("code of a fix")
+    if APP_TOKEN in text or "PR_APP_KEY" in text or "PR_APP_ID" in text:
+        found.add("PR App")
+    if "CODEX_REQUEST_TOKEN" in text:
+        found.add("Codex request")
+    return found
+
+
+def fix():
+    return WORKFLOWS["fix.yml"]["jobs"]
+
+
+def review():
+    return WORKFLOWS["review.yml"]["jobs"]
+
+
+@pytest.mark.parametrize("name", sorted(ALL_JOBS))
+def test_no_job_has_two_kinds_of_access(name):
+    assert len(kinds(ALL_JOBS[name])) <= 1
+
+
+def test_each_kind_is_where_it_belongs():
+    found = {name: kinds(job) for name, job in ALL_JOBS.items() if kinds(job)}
+    by_kind = {}
+    for name, ks in found.items():
+        for k in ks:
+            by_kind.setdefault(k, set()).add(name)
+    assert by_kind == {
+        "claude": {"triage.yml:read", "triage.yml:judge", "fix.yml:write", "review.yml:claude"},
+        "code of a fix": {
+            "triage.yml:run", "fix.yml:build", "fix.yml:prove", "fix.yml:lock-1", "fix.yml:lock-2",
+        },
+        "PR App": {
+            "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
+            "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "review.yml:publish",
+        },
+        "Codex request": {"review.yml:codex"},
+    }  # fmt: skip
+
+
+def test_code_of_a_fix_runs_without_any_secret_or_permission():
+    for name, job in ALL_JOBS.items():
+        if "code of a fix" in kinds(job):
+            text = json.dumps(job).lower()
+            assert job["permissions"] == {}, name
+            assert "secrets" not in text and "token" not in text, name
+
+
+def test_the_app_and_codex_jobs_have_no_permission_of_the_workflow():
+    for name, job in ALL_JOBS.items():
+        if kinds(job) & {"Codex request"} or (kinds(job) & {"PR App"} and not name.startswith("triage")):
+            assert job["permissions"] == {}, name
+
+
+def test_the_codex_token_is_in_one_job_that_checks_out_nothing():
+    text = {name: json.dumps(job) for name, job in ALL_JOBS.items()}
+    assert [name for name, t in text.items() if "CODEX_REQUEST_TOKEN" in t] == ["review.yml:codex"]
+    job = review()["codex"]
+    assert not any("uses" in s for s in job["steps"])  # no checkout, no action at all
+    (step,) = job["steps"]
+    assert step["env"]["GH_TOKEN"] == "${{ secrets.CODEX_REQUEST_TOKEN }}"
+    # One call for each PR, with exactly the request that read_codex counts.
+    from bugpipe.codex import REQUEST
+
+    assert step["env"]["REQUEST"] == REQUEST
+    assert step["run"].count("gh ") == 1 and "for pr in $PRS" in step["run"]
+    assert '-f body="$REQUEST"' in step["run"]
+    assert job["permissions"] == {}
+
+
+def test_every_claude_job_sets_allowed_bots():
+    for name, job in ALL_JOBS.items():
+        for step in job["steps"]:
+            if step.get("uses") == CLAUDE:
+                assert step["with"]["allowed_bots"] == "github-actions[bot]", name
+                assert step["with"]["github_token"] == "${{ github.token }}", name
+                assert set(job["permissions"].values()) <= {"read"}, name
+
+
+def test_write_runs_claude_with_the_fix_settings_and_no_secret_in_its_commands():
+    steps = fix()["write"]["steps"]
+    (claude,) = [s for s in steps if s.get("uses") == CLAUDE]
+    assert claude["env"] == {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
+    assert claude["timeout-minutes"] == 150
+    given = claude["with"]
+    assert given["settings"] == "${{ github.workspace }}/bug-pipeline/config/fix-settings.json"
+    args = given["claude_args"]
+    assert '--tools "Bash,Read,Edit,Write,Grep,Glob"\n' in args and "--model opus\n" in args
+    assert "--permission-mode dontAsk\n" in args and "--setting-sources user\n" in args
+    assert "--strict-mcp-config\n" in args
+    assert fix()["write"]["permissions"] == {"contents": "read"}
+    (prompt,) = [s for s in steps if s.get("id") == "input"]
+    assert "prompts/fix.md" in prompt["run"] and "schemas/fix.json" in prompt["run"]
+
+
+def test_after_claude_nothing_runs_from_the_workspace():
+    steps = fix()["write"]["steps"]
+    claude = next(i for i, s in enumerate(steps) if s.get("uses") == CLAUDE)
+    for step in steps[claude + 1 :]:
+        if "run" in step:
+            assert step["working-directory"] == "${{ runner.temp }}"
+            assert step["env"]["PATH"] == "/usr/bin:/bin"
+            assert "uv " not in step["run"] and "cargo" not in step["run"]
+            # Only what Claude could not change: bug-pipeline and the clean folders.
+            for path in re.findall(r'"\$GITHUB_WORKSPACE/([^"/]+)', step["run"]):
+                assert path in ("bug-pipeline", "source"), path
+    (check,) = [s for s in steps if s.get("id") == "check"]
+    assert '"$GITHUB_WORKSPACE/bug-pipeline/.venv/bin/python" -I -m bugpipe.cli fix-check' in check["run"]
+    # Artifacts are public: only after the check.
+    upload = next(i for i, s in enumerate(steps) if "upload-artifact" in s.get("uses", ""))
+    assert steps.index(check) < upload
+
+
+def test_the_first_build_comes_before_the_last_patch():
+    script = (SCRIPTS / "fix_workspace.sh").read_text()
+    lines = script.splitlines()
+    build = max(i for i, line in enumerate(lines) if "maturin develop" in line or "cargo " in line)
+    (apply,) = [i for i, line in enumerate(lines) if " apply " in line]
+    assert build < apply
+
+
+def test_the_fix_workflow():
+    assert set(triggers("fix.yml")) == {"workflow_dispatch"}
+    inputs = triggers("fix.yml")["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"repo", "number", "dry_run"}
+    assert inputs["dry_run"]["default"] is True
+    assert WORKFLOWS["fix.yml"]["run-name"] == (
+        "fix ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}"
+    )
+    from bugpipe.loop import fix_title, review_title
+
+    assert fix_title("formats", 7) == "fix formats 7"
+    assert WORKFLOWS["review.yml"]["run-name"] == "review ${{ inputs.repo }} ${{ inputs.number }}"
+    assert review_title("formats", 7) == "review formats 7"
+    permissions = {name: job["permissions"] for name, job in fix().items()}
+    assert permissions["admit"] == {"contents": "write", "actions": "read"}
+    assert permissions["finish"] == {"contents": "write"}
+    assert permissions["proof"] == {}
+
+
+def test_a_dry_run_pushes_and_records_nothing():
+    for name in ("push-1", "tell", "finish"):
+        assert LIVE in fix()[name]["if"], name
+    # The later stages need a stage before them that worked, so they are skipped with push-1.
+    assert fix()["lock-1"]["if"] == "needs.push-1.outputs.lock != ''"  # with an implicit success()
+    assert "needs.lock-1.result == 'success'" in fix()["push-2"]["if"]
+    assert fix()["lock-2"]["if"] == "needs.push-2.outputs.lock != ''"
+    assert "needs.lock-2.result == 'success'" in fix()["push-3"]["if"]
+    stages = fix()["evidence"]["if"].split("(", 1)[1]
+    assert all(f"needs.push-{n}.result == 'success'" in stages for n in (1, 2, 3))
+    (admit,) = [s for s in fix()["admit"]["steps"] if s.get("id") == "admit"]
+    assert '${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}' in admit["run"]
+
+
+def test_the_round_is_published_also_when_the_proof_fails():
+    assert fix()["push-1"]["needs"] == ["write", "proof"]
+    assert "needs.proof" not in fix()["push-1"]["if"]
+
+
+def test_a_round_is_finished_also_after_a_failure():
+    job = fix()["finish"]
+    assert job["if"] == "always() && !inputs.dry_run && needs.admit.outputs.start == 'true'"
+    (step,) = [s for s in job["steps"] if "bugpipe fix-finish" in s.get("run", "")]
+    assert " ".join(step["env"]["RESULT"].split()) == (
+        "${{ needs.write.result == 'success' && needs.write.outputs.result || "
+        "needs.write.outputs.waiting == 'true' && 'waiting' || 'failed' }}"
+    )
+    job = review()["finish"]
+    assert job["if"] == "always() && needs.admit.outputs.start == 'true' && needs.admit.outputs.started != ''"
+
+
+def test_the_review_is_kept_only_after_codex_got_its_answers():
+    steps = review()["publish"]["steps"]
+    publish = next(i for i, s in enumerate(steps) if "bugpipe review-publish" in s.get("run", ""))
+    (keep,) = [i for i, s in enumerate(steps) if s.get("with", {}).get("name") == "claude-review"]
+    assert publish < keep
+    from bugpipe.loop import CLAUDE_ARTIFACT
+
+    assert CLAUDE_ARTIFACT == "claude-review"
+
+
+def test_the_review_job_reads_only():
+    given = [s for s in review()["claude"]["steps"] if s.get("uses") == CLAUDE][0]["with"]
+    assert '--tools "Read,Grep,Glob"\n' in given["claude_args"] and "--max-turns 80\n" in given["claude_args"]
+    assert given["settings"] == "${{ github.workspace }}/bug-pipeline/config/claude-settings.json"
+    steps = review()["claude"]["steps"]
+    diffs = next(i for i, s in enumerate(steps) if "bugpipe review-diffs" in s.get("run", ""))
+    claude = next(i for i, s in enumerate(steps) if s.get("uses") == CLAUDE)
+    assert diffs < claude
+
+
+def test_the_sets_job_runs_after_the_scan_and_cannot_stop_it():
+    jobs = WORKFLOWS["scan.yml"]["jobs"]
+    assert jobs["sets"]["needs"] == "scan"
+    assert jobs["sets"]["if"] == "!cancelled() && vars.PIPELINE_ENABLED == 'true'"
+    assert "needs" not in jobs["scan"]
+    (step,) = [s for s in jobs["sets"]["steps"] if s.get("id") == "sets"]
+    assert step["env"]["FIXES_ENABLED"] == "${{ vars.FIXES_ENABLED }}"
+    assert step["env"]["PIPELINE_ENABLED"] == "${{ vars.PIPELINE_ENABLED }}"
+    assert jobs["sets-steps"]["permissions"] == {}
+    assert jobs["sets-record"]["permissions"] == {"contents": "write"}
+    assert jobs["sets-record"]["needs"] == ["sets", "sets-steps"]
+
+
+def test_each_job_of_the_fixes_has_a_time_limit():
+    for name in ("fix.yml", "review.yml"):
+        for job_name, job in WORKFLOWS[name]["jobs"].items():
+            assert "timeout-minutes" in job, job_name
+    assert fix()["build"]["timeout-minutes"] == 150
+    assert fix()["prove"]["timeout-minutes"] == "${{ matrix.check.kind == 'python' && 40 || 90 }}"
+
+
+def test_the_new_scripts_pass_shellcheck():
+    if not shutil.which("shellcheck"):
+        pytest.skip("shellcheck is not installed")
+    for name in ("fix_workspace.sh", "review_files.sh"):
+        subprocess.run(["shellcheck", str(SCRIPTS / name)], check=True)
+
+
+def test_the_evidence_comment_follows_each_review_and_each_round():
+    jobs = review()
+    assert jobs["gates"]["needs"] == ["admit", "claude"] and jobs["gates"]["permissions"] == {"actions": "read"}
+    assert jobs["publish"]["needs"] == ["admit", "claude", "gates"]
+    assert jobs["publish"]["if"] == "!cancelled() && needs.claude.result == 'success'"
+    (step,) = [s for s in jobs["publish"]["steps"] if "bugpipe review-publish" in s.get("run", "")]
+    assert "--gates gates" in step["run"]
+    # The round counts the proof only for the patches it pushed, as the comment does.
+    (step,) = [s for s in fix()["finish"]["steps"] if "bugpipe fix-finish" in s.get("run", "")]
+    assert "--proof proof" in step["run"] and "HOLDS" not in step["env"]
+
+
+def test_the_app_may_delete_the_branches_of_a_set_that_ended():
+    (step,) = [s for s in WORKFLOWS["scan.yml"]["jobs"]["sets-steps"]["steps"] if s.get("id") == "app"]
+    assert step["with"]["permission-contents"] == "write"

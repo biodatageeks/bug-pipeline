@@ -2,7 +2,7 @@
 
 Triages bug reports for three repositories: `polars-bio`, `datafusion-bio-formats` and `datafusion-bio-functions`.
 
-Status: triage is live since 2026-12-17 for issues opened after that. Older issues are only triaged when a maintainer starts it by hand. It writes comments and labels; nothing fixes bugs yet.
+Status: triage is live since 2026-12-17 for issues opened after that. Older issues are only triaged when a maintainer starts it by hand. It writes comments and labels. Fixes are built (`fix.yml`, `review.yml`), but switched off until `FIXES_ENABLED` is set.
 
 ## How it works
 
@@ -46,11 +46,27 @@ Try it on an issue, without writing anything to it. The result is in the summary
 gh workflow run triage.yml -f repo=polars-bio -f number=535
 ```
 
+## Fixes
+
+For a confirmed issue of size S or M, the job `sets` of `scan.yml` starts a set of fixes: one PR in each repo that the fix changes, in the order formats, functions, polars-bio. Each round:
+
+1. `fix.yml`: `admit` checks the switches and the limits and records the round. `write`: Claude changes the code in a sandbox, with tools that can build and test but a token that only reads. Its patches and answer are checked before they are kept. `build` and `prove` run the script of the report and each new test without the fix and with it, in jobs without any secret. The `push-N` jobs, with the PR App's key, push the branch `bugfix/<repo>-<number>` and open or update draft PRs, also when the proof failed; cargo writes the lockfiles in `lock-N`, without a secret. The issue gets one comment once the first PR of the set is open. `evidence` shows the proof on the PRs, and `finish` records the result.
+2. `review.yml`: Claude reviews the PRs with tools that only read, and Codex is asked on each PR. The App answers Codex where Claude found its finding fixed, shows Claude's review on the first PR, and updates the evidence comment with the gates of that moment.
+3. The scan starts the next round while there are findings, a failed proof or failed CI. When all is green it marks the PRs as ready, which starts the full CI of polars-bio, and then tells the maintainer on the issue. A maintainer reviews and merges by hand. When the set ends (its PRs merged or closed, or its issue closed), the App deletes its branches, unless a PR is still open or somebody else pushed to them.
+
+A set that cannot go on gets `needs-human`, with one comment that says why: after 5 rounds, after 2 rounds without fewer findings, if the fix disputes all findings, if somebody else pushed, or if Claude gave up. See [docs/setup.md](docs/setup.md#fixes) for what a maintainer can do then.
+
+Try a fix on an issue without pushing anything (the PRs are in the summary of the run):
+
+```
+gh workflow run fix.yml -f repo=polars-bio -f number=535
+```
+
 ## Going live
 
 1. Check that the secrets in [docs/setup.md](docs/setup.md) are there, and write down when Claude's login expires.
 2. Enable the workflows and build the first wheels: `gh workflow enable scan.yml`, `gh workflow enable wheels.yml`, `gh workflow run wheels.yml`. Wait until the whole run is finished, not only its job `master`: a triage takes the wheels of the newest run that has ended. Without a wheel, every report about `polars-bio` waits. The next scan builds the wheels once more, because it does not know the commits of a build that was started by hand.
-3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty record of runs; without it every triage stops with an error.
+3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty records of runs and of sets of fixes; without them every triage stops with an error. Run it again to add a record that is missing.
 4. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
 5. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.
 
@@ -64,7 +80,7 @@ GitHub disables the timer of `scan.yml` after 60 days without activity. While th
 - `scripts/` - the steps of the workflows that are longer than a few lines.
 - `prompts/` and `schemas/` - what Claude is asked, and the form of its answers.
 - `evals/` - the trial on 15 issues (`triage.csv`): the last verdict of the pipeline next to the one the maintainer accepted. The maintainer looked at a table of verdicts from Claude and Codex and gave none of their own before. An empty cell means that the maintainer has not judged the last verdict.
-- `config/` - the limits (`pipeline.toml`), what Claude may not read (`claude-settings.json`), and the sandbox for the job that will write fixes (`fix-settings.json`, not used yet).
+- `config/` - the limits (`pipeline.toml`), what Claude may not read (`claude-settings.json`), and the sandbox of the job that writes fixes (`fix-settings.json`).
 - `.github/workflows/` - GitHub Actions workflows.
 
 ## Running the tests

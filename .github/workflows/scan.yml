@@ -5,6 +5,9 @@ name: scan
 # or if one was given up and nobody was told. It also starts wheels.yml when the
 # wheels must be built (see there).
 #
+# The job `sets` then takes the next step of each set of fixes: it starts fix.yml or
+# review.yml, or the jobs after it mark PRs as ready, hand a set over or close it.
+#
 # The job `status` then writes status.json on the branch `state`, for a dashboard.
 #
 # Home Assistant on the maintainer's Raspberry Pi starts this every 10 minutes
@@ -53,6 +56,128 @@ jobs:
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
         run: uv run --no-sync --project bug-pipeline bugpipe scan
+
+  # The sets of fixes: records and starts the runs of fix.yml and review.yml, and plans the
+  # steps that need the PR App's key. After the scan, which it cannot stop.
+  sets:
+    needs: scan
+    if: "!cancelled() && vars.PIPELINE_ENABLED == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the branch `state`
+      actions: write # starts fix.yml and review.yml, and reads their artifacts
+      issues: write # opens an issue in this repository when sets are stuck
+    outputs:
+      steps: ${{ steps.sets.outputs.steps }} # `true` if the App has something to do
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: sets
+        name: Decide the next step of each set of fixes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          FIXES_ENABLED: ${{ vars.FIXES_ENABLED }}
+        run: uv run --no-sync --project bug-pipeline bugpipe sets --plan "$RUNNER_TEMP/steps/plan.json"
+      - if: steps.sets.outputs.steps == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: steps
+          path: ${{ runner.temp }}/steps
+          if-no-files-found: error
+          retention-days: 7
+
+  # The PR App's key: labels, comments, drafts, Codex's threads and the branches of sets that
+  # ended. No AI and no code of a fix.
+  sets-steps:
+    needs: sets
+    if: needs.sets.outputs.steps == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: steps
+          path: steps
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-contents: write # deletes the branch of a set that ended
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Carry out the steps
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe sets-steps --plan steps/plan.json \
+            --done done/done.json --login "$BOT_LOGIN"
+      # Also those that were done before a step failed.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: steps-done
+          path: done
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Records the steps that the App carried out.
+  sets-record:
+    needs: [sets, sets-steps]
+    if: "!cancelled() && needs.sets.outputs.steps == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: steps
+          path: steps
+      # Missing if the App did nothing: then nothing is recorded.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: steps-done
+          path: done
+      - name: Record the steps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-sync --project bug-pipeline bugpipe sets-record --plan steps/plan.json --done done/done.json
 
   # On its own, so that it cannot disturb the scan, which cannot write to the branch.
   status:

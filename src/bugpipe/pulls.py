@@ -411,12 +411,14 @@ def publish_set(
             _record(gh, replace(s, prs=prs, heads=heads), digest)  # right after the push
         prs[r] = _pull_request(gh, replace(s, prs=prs, heads=heads), r, answer)
         _record(gh, replace(s, prs=prs, heads=heads), digest)
+        if s.round == 1:
+            # As soon as the first PR is there: a round that stops later still told the issue.
+            so_far = replace(s, prs=prs, heads=heads)
+            set_comment(gh, so_far, started_key(so_far), started_text(so_far, gh.config))
 
     done = replace(s, prs=prs, heads=heads)
     for r in repos:
         gh.edit_pull(r, prs[r], answer.prs[r].title, pr_text(done, r, answer, gh.config))
-    if s.round == 1:
-        set_comment(gh, done, started_key(done), started_text(done, gh.config))
     _record(gh, done, digest, complete=True)
     return done
 
@@ -739,7 +741,7 @@ def started_text(s: FixSet, config: Config) -> str:
     return "\n\n".join([
         set_marker(started_key(s)),
         "An automatic fix for this issue has started. Its pull requests stay drafts while CI, "
-        "the proof and two reviews run on them:",
+        "the proof and two reviews run on them. Opened so far:",
         "\n".join(_pr_list(s, config)),
         "This issue gets one more comment when they are ready for a maintainer, or when a person "
         "has to decide something.",
@@ -754,7 +756,7 @@ def ready_text(s: FixSet, config: Config) -> str:
         "The automatic fix is ready for a maintainer. CI, the proof and both reviews are green "
         "on the newest commits of these pull requests:",
         "\n".join(_pr_list(s, config)),
-        "The label approved:merge on the first one lands the whole set.",
+        "A maintainer reviews them and merges them by hand, in this order.",
         DISCLAIMER,
     ]) + "\n"  # fmt: skip
 

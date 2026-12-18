@@ -1,6 +1,9 @@
 approvers = ["mwiewior"]
 # Labels count only if this App or a name above set them.
 app = "biodatageeks-bug-pipeline[bot]"
+# The slug of the App behind CODEX_REQUEST_TOKEN, which acts as the maintainer. Labels that it sets
+# or removes never count as the maintainer's decision.
+request_app = "biodatageeks-codex-request"
 
 # Triage
 per_reporter_per_day = 10

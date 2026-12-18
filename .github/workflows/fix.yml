@@ -1,0 +1,726 @@
+name: fix
+
+# One round of a set of fixes:
+#
+#   admit -> write -> build -> prove -> proof -> push-1 -> lock-1 -> push-2 -> lock-2 -> push-3
+#         -> evidence, tell -> finish
+#
+# Four kinds of job never meet. Claude (write) has its login and a token that only reads.
+# The code of a fix is built and run only where there is no secret and no permission
+# (build, prove, lock-N). The PR App's key (push-N, evidence, tell) runs no AI and no code
+# of a fix. The token that asks Codex is only in review.yml. Jobs with the token of the
+# workflow (admit, proof, finish) run neither AI nor code of a fix. What a job gets from
+# another one is checked by `bugpipe`.
+#
+# scan.yml records a round before it starts this. A person can start it too: then `admit`
+# records the round, or a new set if the issue has none. A dry run, the default, records
+# nothing and pushes nothing: it shows the PRs in its summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repo of the issue
+        type: choice
+        options: [polars-bio, formats, functions]
+        required: true
+      number:
+        description: Number of the issue
+        type: string
+        required: true
+      dry_run:
+        description: Only show what would be pushed
+        type: boolean
+        default: true
+
+run-name: fix ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: fix-${{ inputs.repo }}-${{ inputs.number }}
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ inputs.repo }}
+  NUMBER: ${{ inputs.number }}
+  # Anything but a real `false` is a dry run.
+  DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+  # The account that pushes and writes the comments: the PR App.
+  BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+
+jobs:
+  # Checks the switches and the limits, records the round, and collects what Claude reads.
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the branch `state`
+      actions: read # the artifacts of the triage, of the last round and of wheels.yml
+    outputs:
+      start: ${{ steps.admit.outputs.start }}
+      started: ${{ steps.admit.outputs.started }}
+      wheels: ${{ steps.admit.outputs.wheels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: admit
+        name: Decide whether the round may start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
+          MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe fix-admit --repo "$REPO" --number "$NUMBER" \
+            --out "$RUNNER_TEMP/input" --wheels "$RUNNER_TEMP/wheels" --login "$BOT_LOGIN" \
+            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+      - if: steps.admit.outputs.start == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/input
+          if-no-files-found: error
+          retention-days: 30
+      - if: steps.admit.outputs.wheels == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-wheels
+          path: ${{ runner.temp }}/wheels
+          if-no-files-found: error
+          retention-days: 1
+
+  # Claude writes the fix in source/, in its sandbox, with a token that only reads.
+  write:
+    needs: admit
+    if: needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    # 20 minutes to prepare, 150 for Claude, and the checks.
+    timeout-minutes: 190
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.check.outputs.result }} # fix, give-up, too-large or refused
+      size: ${{ steps.check.outputs.size }} # s or m, after the check
+      checks: ${{ steps.check.outputs.checks }} # the matrix of `prove`
+      wheels: ${{ steps.check.outputs.wheels }} # `true` if the proof needs wheels of polars-bio
+      # `true` if Claude's limit, its login or an outage is the reason.
+      waiting: ${{ steps.answer.outputs.waiting }}
+    steps:
+      # Not at the top of the workspace, where Claude's action would write its token into
+      # .git/config. fix-settings.json keeps Claude from writing to it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input
+          path: ${{ runner.temp }}/input
+      # Builds only the starting points, which are the maintainer's code. The patch of the last
+      # round is applied after that: only Claude builds it, in its sandbox.
+      - name: Prepare the sources and the first build
+        run: bug-pipeline/scripts/fix_workspace.sh "$RUNNER_TEMP/input"
+      - id: input
+        name: Write the prompt
+        run: bug-pipeline/scripts/claude_input.sh bug-pipeline/prompts/fix.md bug-pipeline/schemas/fix.json
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        timeout-minutes: 150
+        env:
+          # Commands that Claude starts get no secret of the action.
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot] # scan.yml starts this workflow as this account
+          show_full_output: "false"
+          display_report: "false"
+          settings: ${{ github.workspace }}/bug-pipeline/config/fix-settings.json
+          prompt: ${{ steps.input.outputs.prompt }}
+          claude_args: |
+            --model opus
+            --tools "Bash,Read,Edit,Write,Grep,Glob"
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+            --json-schema '${{ steps.input.outputs.schema }}'
+      # From here on, commands that Claude started may have changed the workspace, the home
+      # folder and /tmp. So the steps run in the temp folder, with the programs of the system,
+      # our scripts and the Python of bugpipe, which Claude could not change.
+      - id: answer
+        name: Take the answer out of the log
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          PATH: /usr/bin:/bin
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: /bin/bash "$GITHUB_WORKSPACE/bug-pipeline/scripts/claude_answer.sh" "$OUTCOME" "$LOG" "$RUNNER_TEMP/fix.json"
+      - id: patches
+        name: Take the patches
+        working-directory: ${{ runner.temp }}
+        env:
+          PATH: /usr/bin:/bin
+        run: |
+          mkdir "$RUNNER_TEMP/patches"
+          hidden=0
+          for repo in polars-bio formats functions; do
+            code=0
+            /bin/bash "$GITHUB_WORKSPACE/bug-pipeline/scripts/take_patch.sh" "$repo" \
+              "$GITHUB_WORKSPACE/source/$repo" "$RUNNER_TEMP/clean/$repo" "$RUNNER_TEMP/patches" || code=$?
+            # 3: new files that .gitignore hides. The round fails, with its reason.
+            if [ "$code" = 3 ]; then hidden=$((hidden + 1)); elif [ "$code" != 0 ]; then exit 1; fi
+          done
+          echo "hidden=$hidden" >> "$GITHUB_OUTPUT"
+      # Artifacts are public, so nothing is kept before it is checked.
+      - id: check
+        name: Check the answer and the patches
+        working-directory: ${{ runner.temp }}
+        env:
+          PATH: /usr/bin:/bin
+          HIDDEN: ${{ steps.patches.outputs.hidden }}
+        run: |
+          "$GITHUB_WORKSPACE/bug-pipeline/.venv/bin/python" -I -m bugpipe.cli fix-check \
+            --input "$RUNNER_TEMP/input" --answer "$RUNNER_TEMP/fix.json" --patches "$RUNNER_TEMP/patches" \
+            --clean "$RUNNER_TEMP/clean" --hidden "$HIDDEN" --out "$RUNNER_TEMP/round" ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix
+          path: ${{ runner.temp }}/round
+          if-no-files-found: error
+          retention-days: 30
+
+  # The wheels of polars-bio without the fix and with it. No secret, no permission.
+  build:
+    needs: write
+    if: needs.write.outputs.result == 'fix' && needs.write.outputs.wheels == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [start, fix]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      # A build of wheels.yml for the same commits is taken as it is.
+      - name: Get the wheels of wheels.yml
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input-wheels
+          path: wheels
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build the wheel
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" sources
+          mkdir -p wheels
+          bug-pipeline/scripts/build_wheel.sh sources "wheel/$SIDE" wheels
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.side }}
+          path: wheel
+          if-no-files-found: error
+          retention-days: 7
+
+  # One job for each check of the proof: the script and each new test, without the fix and
+  # with it. No secret, no permission.
+  prove:
+    needs: [write, build]
+    if: >-
+      !cancelled() && needs.write.outputs.result == 'fix' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.check.kind == 'python' && 40 || 90 }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.write.outputs.checks) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - if: needs.write.outputs.wheels == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.check.side }}
+          path: prepared/wheels
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Get the sources
+        env:
+          SIDE: ${{ matrix.check.side }}
+        run: bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" "prepared/$SIDE"
+      - if: matrix.check.kind == 'script'
+        name: Run the script of the report
+        env:
+          SIDE: ${{ matrix.check.side }}
+          FOLDER: ${{ matrix.check.folder }}
+          REPO: ${{ matrix.check.repo }}
+          CRATE: ${{ matrix.check.crate }}
+          REPEAT: ${{ matrix.check.repeat }}
+        run: bug-pipeline/scripts/reproduce.sh "$SIDE" prepared round/read "runs/$FOLDER"
+      - if: matrix.check.kind != 'script'
+        name: Run the new test
+        env:
+          SIDE: ${{ matrix.check.side }}
+          FOLDER: ${{ matrix.check.folder }}
+          TEST_REPO: ${{ matrix.check.repo }}
+          TEST_KIND: ${{ matrix.check.kind }}
+          TEST_CRATE: ${{ matrix.check.crate }}
+          TEST_FILE: ${{ matrix.check.test_file }}
+          TEST_NAME: ${{ matrix.check.name }}
+        run: bug-pipeline/scripts/run_new_test.sh "$SIDE" prepared "runs/$FOLDER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: run-${{ matrix.check.folder }}
+          path: runs
+          if-no-files-found: error
+          retention-days: 30
+
+  # Whether the proof holds. Reads the outputs as data. No permission.
+  proof:
+    needs: [write, prove]
+    if: "!cancelled() && needs.write.outputs.result == 'fix'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      # A check without its artifact is missing, and the proof does not hold.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: run-*
+          merge-multiple: true
+          path: proof/runs
+      - id: proof
+        name: Collect the proof
+        run: uv run --no-sync --project bug-pipeline bugpipe fix-proof --plan round/plan.json --runs proof/runs --out proof
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof
+          path: proof
+          if-no-files-found: error
+          retention-days: 30
+
+  # The pushes, in stages: a repo that pins another one needs its Cargo.lock first, and cargo
+  # runs only in a job without a secret (lock-N). Also when the proof does not hold: the PRs
+  # then show why, and the next round gets it as a finding.
+  push-1:
+    needs: [write, proof]
+    if: "!cancelled() && !inputs.dry_run && needs.write.outputs.result == 'fix'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      lock: ${{ steps.push.outputs.lock }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - id: push
+        name: Push the round and open or update the PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/heads" "$RUNNER_TEMP/locks"
+          uv run --no-sync --project bug-pipeline python -m bugpipe.pulls push \
+            --set round/set.json --answer round/fix.json --patches round/patches \
+            --locks "$RUNNER_TEMP/locks" --findings round/findings.json \
+            --record "$RUNNER_TEMP/heads/heads.json" --login "$BOT_LOGIN" --work "$RUNNER_TEMP/pulls"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heads-1
+          path: ${{ runner.temp }}/heads
+          if-no-files-found: ignore
+          retention-days: 30
+
+  lock-1:
+    needs: push-1
+    if: needs.push-1.outputs.lock != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: heads-1
+          path: heads
+      - name: Pin the new heads and write the lockfile
+        env:
+          LOCK: ${{ needs.push-1.outputs.lock }}
+        run: |
+          commit=$(jq -r --arg r "$LOCK" '.base[$r]' round/set.json)
+          bug-pipeline/scripts/lock_pins.sh "$LOCK" "$commit" "round/patches/$LOCK.patch" heads/heads.json locks
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock-1
+          path: locks
+          if-no-files-found: error
+          retention-days: 30
+
+  push-2:
+    needs: [push-1, lock-1]
+    if: "!cancelled() && needs.lock-1.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      lock: ${{ steps.push.outputs.lock }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lock-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/locks
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - id: push
+        name: Push the round and open or update the PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/heads"
+          uv run --no-sync --project bug-pipeline python -m bugpipe.pulls push \
+            --set round/set.json --answer round/fix.json --patches round/patches \
+            --locks "$RUNNER_TEMP/locks" --findings round/findings.json \
+            --record "$RUNNER_TEMP/heads/heads.json" --login "$BOT_LOGIN" --work "$RUNNER_TEMP/pulls"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heads-2
+          path: ${{ runner.temp }}/heads
+          if-no-files-found: ignore
+          retention-days: 30
+
+  lock-2:
+    needs: push-2
+    if: needs.push-2.outputs.lock != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: heads-2
+          path: heads
+      - name: Pin the new heads and write the lockfile
+        env:
+          LOCK: ${{ needs.push-2.outputs.lock }}
+        run: |
+          commit=$(jq -r --arg r "$LOCK" '.base[$r]' round/set.json)
+          bug-pipeline/scripts/lock_pins.sh "$LOCK" "$commit" "round/patches/$LOCK.patch" heads/heads.json locks
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock-2
+          path: locks
+          if-no-files-found: error
+          retention-days: 30
+
+  push-3:
+    needs: [push-2, lock-2]
+    if: "!cancelled() && needs.lock-2.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      lock: ${{ steps.push.outputs.lock }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lock-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/locks
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - id: push
+        name: Push the round and open or update the PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/heads"
+          uv run --no-sync --project bug-pipeline python -m bugpipe.pulls push \
+            --set round/set.json --answer round/fix.json --patches round/patches \
+            --locks "$RUNNER_TEMP/locks" --findings round/findings.json \
+            --record "$RUNNER_TEMP/heads/heads.json" --login "$BOT_LOGIN" --work "$RUNNER_TEMP/pulls"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heads-3
+          path: ${{ runner.temp }}/heads
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The comment with the proof on each PR, after the last push.
+  evidence:
+    needs: [proof, push-1, push-2, push-3]
+    if: >-
+      !cancelled() && needs.proof.result == 'success' &&
+      (needs.push-1.result == 'success' && needs.push-1.outputs.lock == '' ||
+      needs.push-2.result == 'success' && needs.push-2.outputs.lock == '' ||
+      needs.push-3.result == 'success' && needs.push-3.outputs.lock == '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proof
+          path: proof
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: heads-*
+          path: heads
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Show the proof on the PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          last=$(ls -d heads/heads-* | sort | tail -n 1)
+          uv run --no-sync --project bug-pipeline python -m bugpipe.evidence --set round/set.json \
+            --record "$last/heads.json" --plan proof/plan.json --proof proof/proof.json --runs proof/runs \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --login "$BOT_LOGIN"
+
+  # The size label after the check, and the hand-over if Claude gave up or the fix is too large.
+  tell:
+    needs: write
+    if: >-
+      !cancelled() && !inputs.dry_run &&
+      contains(fromJSON('["fix", "give-up", "too-large"]'), needs.write.outputs.result)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      told: ${{ steps.tell.outputs.told }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-issues: write
+          permission-pull-requests: write
+      - id: tell
+        name: Correct the size, or hand the set over
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RESULT: ${{ needs.write.outputs.result }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result "$RESULT" \
+            --login "$BOT_LOGIN"
+
+  # Also after a failure or a cancelled run, so that the set goes on.
+  finish:
+    needs: [admit, write, proof, push-1, push-2, push-3, evidence, tell]
+    if: always() && !inputs.dry_run && needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      # None if nothing was pushed.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: heads-*
+          path: heads
+      # Counts only for the round and the patches that were pushed, as in the evidence comment.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proof
+          path: proof
+      - name: Record how the round ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.admit.outputs.started }}
+          # Without an answer of Claude the set waits, and no round is counted as failed.
+          RESULT: >-
+            ${{ needs.write.result == 'success' && needs.write.outputs.result ||
+            needs.write.outputs.waiting == 'true' && 'waiting' || 'failed' }}
+          SIZE: ${{ needs.write.outputs.size }}
+          TOLD: ${{ needs.tell.outputs.told }}
+        run: |
+          mkdir -p heads proof
+          uv run --no-sync --project bug-pipeline bugpipe fix-finish --repo "$REPO" --number "$NUMBER" \
+            --started "$STARTED" --run-id "$GITHUB_RUN_ID" --result "$RESULT" --heads heads \
+            --proof proof --size "$SIZE" --told "$TOLD"

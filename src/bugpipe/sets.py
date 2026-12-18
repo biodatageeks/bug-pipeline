@@ -9,6 +9,7 @@ step was taken, also for `wait`. `save_sets` writes only what has changed. The o
 """
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
@@ -86,6 +87,13 @@ class FixSet:
     # For `needs_human`: the unknown commits that were the reason. They may turn out to be
     # the pipeline's own, if a run pushed them and ended before it could say so.
     moved: Mapping[str, str] = field(default_factory=dict)
+    # The proof of the round that pushed `heads`, and the run of fix.yml that did it. Its
+    # artifacts hold the patches, the answer and the proof for the next round and the review.
+    evidence: Literal["missing", "passed", "failed"] = "missing"
+    fix_run: int = 0
+    # Threads of Codex that the App resolved, as "<repo> <thread id> <head>": Codex's review of
+    # that head found nothing, but it leaves its threads open (codex.threads_to_resolve).
+    resolved: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         started = (self.started,) if self.started else ()
@@ -366,8 +374,8 @@ def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, s
         return _fix(s, config, f"CI failed in {', '.join(red)}")
     if not f.review_accepted:
         if not _reviewed(f.claude, s.heads):
-            if s.status == "full_ci":
-                return "wait", "Claude's review is not there"
+            # Also in full_ci, where it is missing if `accept:review` was withdrawn: else the
+            # set would only wait, and be handed over every 6 hours.
             return _try(s, "start_review", "Claude's review of these commits is missing")
         if late := [repo for repo in s.prs if not _codex_reviewed(s, f, repo)]:
             return _codex(s, f, late, now)
@@ -428,8 +436,10 @@ def _codex(s: FixSet, f: Facts, late: list[str], now: datetime) -> tuple[Step, s
     """`late` are the repos without a review by Codex for the current commit."""
     where = ", ".join(late)
     silent = [r for r in late if r not in f.codex or not _is_for(f.codex[r], {r: s.heads[r]})]
-    # Codex also starts by itself when a draft is marked as ready.
-    if s.status == "full_ci" or (not silent and not s.codex_asked):
+    # Codex never reviews by itself, also not when a draft is marked as ready: so in full_ci
+    # too it is asked, at most twice for the same commits. That is the case when accept:review
+    # was set before Codex answered and was then withdrawn.
+    if not silent and not s.codex_asked:
         return "wait", f"Codex has not finished in {where}"
     if not s.codex_asked:
         return "request_codex", f"Codex's review is missing in {where}"
@@ -606,6 +616,15 @@ def _defaults() -> dict[str, Any]:
     return found
 
 
+_RESOLVED = re.compile(r"(polars-bio|formats|functions) [A-Za-z0-9_=-]{1,100} [0-9a-f]{40}")
+
+
+def _resolved(item: Any) -> str:
+    if not isinstance(item, str) or not _RESOLVED.fullmatch(item):
+        raise ValueError("a resolved thread has an unknown form")
+    return item
+
+
 def _fix_set(item: Any) -> FixSet:
     if not isinstance(item, dict):
         raise ValueError("a set is not a table")
@@ -636,6 +655,9 @@ def _fix_set(item: Any) -> FixSet:
         ),
         hand_overs=_int(item["hand_overs"], 0),
         moved=_by_repo(item["moved"], _text),
+        evidence=_one_of(("missing", "passed", "failed"), item["evidence"]),
+        fix_run=_int(item["fix_run"], 0),
+        resolved=tuple(_resolved(x) for x in _list(item["resolved"])),
     )
     if s.prs.keys() != s.heads.keys():
         raise ValueError("prs and heads are of different repositories")

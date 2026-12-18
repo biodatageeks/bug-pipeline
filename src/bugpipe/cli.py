@@ -9,17 +9,22 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import time
 from collections.abc import Callable
+from typing import Any
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
-from bugpipe import alert
+from bugpipe import alert, loop, proof, rounds
 from bugpipe import status as dashboard
+from bugpipe.codex import answer_marker
+from bugpipe.review_answer import require_diffs
+from bugpipe.fix_answer import free_text, parse_fix, render_pr_body
 from bugpipe.comment import MARKER, script_invalid
 from bugpipe.config import load_config
 from bugpipe.github import (
@@ -37,8 +42,10 @@ from bugpipe.github import (
     finished_triages,
     open_alert,
     run_gh,
+    api,
     start_triage,
     start_wheels,
+    start_workflow,
     wheel_builds,
 )
 from bugpipe.limits import FAILURES_TO_GIVE_UP, Entry, failures_in_a_row, may_start
@@ -52,11 +59,14 @@ from bugpipe.scan import (
     dropped,
     due,
     entries_of,
+    Stuck,
     newest_wheels,
     stuck,
     undecided,
 )
-from bugpipe.sets import FixSet, Sets
+from bugpipe.evidence import put_evidence
+from bugpipe.pulls import Pulls
+from bugpipe.sets import FixSet, Sets, comment_key, from_json, stuck_sets, to_json
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -185,6 +195,7 @@ def _parser() -> argparse.ArgumentParser:
     p = add("give-up", _give_up)
     p.add_argument("--run-url", required=True)
     p.add_argument("--login", required=True)
+    _fix_commands(add)
     return parser
 
 
@@ -241,6 +252,9 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
     hub = GitHub(config, runner=env.runner)
     # The entries are read last, so that an issue that is admitted meanwhile is not new.
     issues = [issue for repo in config.repos for issue in hub.open_issues(repo)]
+    # An issue with an open set belongs to the fix: a triage would change its labels and comments.
+    with_set = {(s.issue_repo, s.number) for s in _sets_or_none(env) if s.status != "closed"}
+    issues = [i for i in issues if (i.repo, i.number) not in with_set]
     entries = State(runner=env.runner).load_entries()
     replies = {}
     for i in undecided(issues, entries, env.now, config):
@@ -259,6 +273,16 @@ def _scan(args: argparse.Namespace, env: Env) -> None:
     _build_wheels(hub, env)
     _report_stuck(hub, issues, entries, env)
     _keep_schedule_alive(env)
+
+
+def _sets_or_none(env: Env) -> list[FixSet]:
+    """The sets, or none if sets.json was never created, as before the fixes started."""
+    try:
+        return Sets(runner=env.runner).load_sets()
+    except StateError as e:
+        if isinstance(e.__cause__, GhError) and e.__cause__.status == 404:
+            return []
+        raise
 
 
 def _build_wheels(hub: GitHub, env: Env) -> None:
@@ -403,9 +427,18 @@ def _change[T](
 
 
 def _init_state(args: argparse.Namespace, env: Env) -> None:
-    """create the empty record of runs, once"""
-    State(runner=env.runner).create()
-    print("Created an empty record.")
+    """create the empty records of triage runs and of sets of fixes, if they are missing"""
+    created = 0
+    for record in (State(runner=env.runner), Sets(runner=env.runner)):
+        try:
+            record.create()
+        except StateError as e:
+            print(e, file=sys.stderr)
+            continue
+        created += 1
+        print(f"Created an empty {record.file}.")
+    if not created:
+        raise CommandError("nothing was created")
 
 
 def _admit(args: argparse.Namespace, env: Env) -> None:
@@ -762,3 +795,679 @@ def _give_up(args: argparse.Namespace, env: Env) -> None:
     hub = GitHub(load_config(CONFIG_FILE), args.login, env.runner)
     written = give_up(hub, args.repo, args.number, args.run_url)
     print("Comment written." if written else "No comment written.")
+
+
+# --- sets of fixes: scan.yml, fix.yml and review.yml ---
+
+SETS_ALERT_MARKER = "<!-- bug-pipeline:sets-stuck -->"
+SETS_ALERT_TITLE = "Fixes are stuck"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
+    p = add("sets", _sets, repo=False, number=False)
+    p.add_argument("--plan", type=Path, required=True, help="what the job with the App's key does")
+
+    p = add("sets-steps", _sets_steps, repo=False, number=False)
+    p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--done", type=Path, required=True)
+    p.add_argument("--login", required=True)
+
+    p = add("sets-record", _sets_record, repo=False, number=False)
+    p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--done", type=Path, required=True)
+
+    p = add("fix-admit", _fix_admit)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--manual", action="store_true", help="a person started this")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--wheels", type=Path, required=True, help="for the wheels of wheels.yml")
+    p.add_argument("--login", required=True)
+
+    p = add("fix-check", _fix_check, repo=False, number=False)
+    p.add_argument("--input", type=Path, required=True, help="the artifact of `fix-admit`")
+    p.add_argument("--answer", type=Path, required=True)
+    p.add_argument("--patches", type=Path, required=True)
+    p.add_argument("--clean", type=Path, required=True, help="the clean git folders")
+    p.add_argument("--hidden", type=int, default=0, help="new files that .gitignore hides")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--dry-run", action="store_true")
+
+    p = add("fix-proof", _fix_proof, repo=False, number=False)
+    p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--runs", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("fix-tell", _fix_tell, repo=False, number=False)
+    p.add_argument("--round", type=Path, required=True, help="the artifact `fix`")
+    p.add_argument("--result", required=True)
+    p.add_argument("--login", required=True)
+
+    p = add("fix-finish", _fix_finish)
+    p.add_argument("--started", type=_started, required=True)
+    p.add_argument("--run-id", type=int, required=True)
+    p.add_argument("--result", required=True)
+    p.add_argument("--heads", type=Path, required=True, help="the artifacts heads-*")
+    p.add_argument("--proof", type=Path, required=True, help="the artifact `proof`; it may be missing")
+    p.add_argument("--size", choices=("s", "m", ""), default="")
+    p.add_argument("--told", choices=("true", "false", ""), default="")
+
+    p = add("review-admit", _review_admit)
+    p.add_argument("--ask", choices=("both", "claude", "codex"), required=True)
+    p.add_argument("--manual", action="store_true")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--login", required=True)
+
+    p = add("review-diffs", _review_diffs, repo=False, number=False)
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--diffs", type=Path, required=True)
+
+    p = add("review-check", _review_check, repo=False, number=False)
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--answer", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("review-gates", _review_gates, repo=False, number=False)
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--review", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("review-publish", _review_publish, repo=False, number=False)
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--review", type=Path, required=True)
+    p.add_argument("--gates", type=Path, required=True, help="the artifact `gates`; it may be missing")
+    p.add_argument("--runs-url", required=True, help="the address of the runs of this repository")
+    p.add_argument("--login", required=True)
+
+    p = add("review-finish", _review_finish)
+    p.add_argument("--started", type=_started, required=True)
+    p.add_argument("--waiting", choices=("true", "false", ""), default="")
+
+
+def _started(text: str) -> datetime:
+    """A time as `_microseconds` writes it to a step output."""
+    if not re.fullmatch(r"[0-9]{1,20}", text):
+        raise argparse.ArgumentTypeError("not a time")
+    return _EPOCH + timedelta(microseconds=int(text))
+
+
+def _microseconds(at: datetime) -> str:
+    return str((at - _EPOCH) // timedelta(microseconds=1))
+
+
+def _output_text(name: str, value: str, pattern: str) -> None:
+    """A step output that `_output` does not allow, checked against its own pattern."""
+    if "\n" in value or not re.fullmatch(pattern, value):
+        raise ValueError("an output value has an unexpected shape")
+    _append("GITHUB_OUTPUT", f"{name}={value}\n")
+
+
+def _write_json(file: Path, value: Any) -> None:
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(value, indent=1) + "\n", encoding="utf-8")
+
+
+def _fixes_enabled() -> bool:
+    return os.environ.get("FIXES_ENABLED") == "true"
+
+
+# The scan of sets: three jobs, because only one of them has the App's key.
+
+
+def _sets(args: argparse.Namespace, env: Env) -> None:
+    """decide the next step of every open set, record it and start the runs"""
+    args.plan.parent.mkdir(parents=True, exist_ok=True)
+    args.plan.write_text("[]\n", encoding="utf-8")
+    if not _switched_on():
+        print("Nothing done: the pipeline is switched off.")
+        return
+    config = load_config(CONFIG_FILE)
+    r = loop.Reader(config, env.runner)
+    loaded = Sets(runner=env.runner).load_sets()
+    seen: dict[tuple[str, int], tuple[FixSet, loop.Seen]] = {}
+    ended: dict[tuple[str, int], loop.Ended] = {}
+    for s in loaded:
+        if s.status == "closed":
+            continue
+        try:
+            found, facts = loop.look(r, s, config, env.now)
+        except GhError as e:
+            print(f"Left out {s.issue_repo} {s.number}: {e}")
+            continue
+        if found:
+            ended[s.issue_repo, s.number] = found
+        seen[s.issue_repo, s.number] = (s, facts)
+    new: list[tuple[str, int, str]] = []
+    base = None
+    if _fixes_enabled():
+        issues = [i for repo in config.repos for i in r.open_issues(repo)]
+        new = loop.new_candidates(r, issues, loaded, config, env.now)
+        if new:
+            base = {repo: r.newest(repo) for repo in ISSUE_REPOS}
+    else:
+        print("No new set starts: FIXES_ENABLED is not true.")
+    planned: list[loop.Plan] = []
+
+    def change(sets: list[FixSet]) -> list[FixSet]:
+        planned[:] = [loop.plan(sets, seen, ended, config, env.now, new, base)]
+        return planned[0].sets
+
+    _update_sets(env, change)
+    if not planned:
+        return
+    result = planned[0]
+    for line in result.lines:
+        print(line)
+    args.plan.write_text(loop.actions_json(result.actions), encoding="utf-8")
+    _output(steps=_true_or_false(bool(result.actions)))
+    for start in result.starts:
+        try:
+            start_workflow(env.runner, start.file, dict(start.inputs))
+        except GhError as e:
+            # The set is recorded as started; after 15 minutes without a run it counts as failed.
+            print(f"::warning::{start.file} for {start.inputs['repo']} {start.inputs['number']} did not start: {e}")
+    stuck_now = stuck_sets(result.sets, env.now)
+    if stuck_now and open_alert(env.runner, SETS_ALERT_MARKER, SETS_ALERT_TITLE, _sets_alert(stuck_now)):
+        print(f"Opened an issue in this repository: {len(stuck_now)} sets are stuck.")
+
+
+def _sets_alert(found: list[Stuck]) -> str:
+    lines = [f"- {s.repo} {s.number}, since {s.since:%Y-%m-%d %H:%M} UTC" for s in found[: alert.SHOWN]]
+    return "\n\n".join([
+        SETS_ALERT_MARKER,
+        "Claude gave no answer to the runs of these sets of fixes for more than 24 hours:",
+        "\n".join(lines),
+        "They are tried again every 6 hours by themselves. Claude's usage limit may be reached, or its "
+        "login has expired (see `docs/setup.md`). Close this issue when that is done.",
+    ]) + "\n"  # fmt: skip
+
+
+def _sets_steps(args: argparse.Namespace, env: Env) -> None:
+    """carry out the steps that need the App: comments, labels and drafts"""
+    actions = loop.actions_from_json(args.plan.read_text(encoding="utf-8"))
+    config = load_config(CONFIG_FILE)
+    done = loop.carry_out(loop.Writer(config, args.login, env.runner), actions, env.now)
+    _write_json(args.done, done)
+    print(f"Carried out {len(done)} of {len(actions)} steps.")
+    if len(done) < len(actions):
+        raise CommandError("some steps failed; the next scan takes them again")
+
+
+def _sets_record(args: argparse.Namespace, env: Env) -> None:
+    """record the steps that the App has carried out"""
+    actions = loop.actions_from_json(args.plan.read_text(encoding="utf-8"))
+    done = json.loads(args.done.read_text(encoding="utf-8")) if args.done.is_file() else []
+    if not all(type(i) is int and 0 <= i < len(actions) for i in done):
+        raise CommandError("the list of steps that were done is damaged")
+    config = load_config(CONFIG_FILE)
+    _update_sets(env, lambda sets: loop.record_done(sets, actions, done, config, env.now))
+    print(f"Recorded {sum(actions[i].step in loop.APP_STEPS for i in done)} steps.")
+
+
+# fix.yml
+
+
+def _fix_admit(args: argparse.Namespace, env: Env) -> None:
+    """decide whether a fix round may start, record it, and write what Claude gets"""
+    if not args.dry_run and not _switched_on():
+        _output(start="false")
+        print("Not started: the pipeline is switched off.")
+        return
+    config = load_config(CONFIG_FILE)
+    hub = GitHub(config, args.login, env.runner)
+    r = loop.Reader(config, env.runner, hub)
+    issue = hub.issue(args.repo, args.number)
+    if reason := skip_reason(issue):
+        _output(start="false")
+        print(f"Not started: {reason}.")
+        return
+    sizes = [label.removeprefix("size:") for label in issue.labels if label in ("size:S", "size:M")]
+    size = sizes[0] if len(sizes) == 1 else None
+    loaded = Sets(runner=env.runner).load_sets()
+    own = [s for s in loaded if (s.issue_repo, s.number) == (args.repo, args.number)]
+    manual = args.manual or args.dry_run
+    base = None if own or not manual else {repo: r.newest(repo) for repo in ISSUE_REPOS}
+    # First what Claude gets: if that fails, nothing is recorded.
+    _, first = rounds.admit_fix(
+        loaded, args.repo, args.number, manual=manual, size=size, base=base, config=config, now=env.now
+    )
+    if first.s is None:
+        _output(start="false")
+        print(f"Not started: {first.reason}.")
+        return
+    _fix_inputs(args, env, r, hub, first.s, own[0] if own else None, config)
+    wheels = _newest_wheels(env, args.wheels)
+    admitted = first
+    if not args.dry_run:
+        found: list[rounds.Admitted] = []
+
+        def change(sets: list[FixSet]) -> list[FixSet]:
+            changed, decided = rounds.admit_fix(
+                sets, args.repo, args.number, manual=args.manual, size=size, base=base, config=config, now=env.now
+            )
+            found[:] = [decided]
+            return changed
+
+        _update_sets(env, change)
+        admitted = found[0] if found else first
+        if admitted.s is None or admitted.s.round != first.s.round:
+            _output(start="false")
+            print(f"Not started: {admitted.reason or 'another run changed the set'}.")
+            return
+        _write_json(args.out / "set" / "set.json", to_json(admitted.s))
+    s = admitted.s
+    assert s is not None and s.started is not None
+    _output(start="true", started=_microseconds(s.started), round=str(s.round), wheels=_true_or_false(wheels))
+    _output_text("local", " ".join(json.loads((args.out / "case/set.json").read_text())["local"]), r"[a-z -]*")
+    print(f"Started round {s.round} of the set of {args.repo} {args.number}: {admitted.reason}.")
+
+
+def _fix_inputs(
+    args: argparse.Namespace, env: Env, r: "loop.Reader", hub: GitHub, s: FixSet, before: FixSet | None, config: Any
+) -> None:
+    """Write the artifact `input`: the set, and the files that Claude reads in case/."""
+    out = args.out
+    if out.exists():
+        shutil.rmtree(out)
+    _write_json(out / "set" / "set.json", to_json(s))
+    # The issue, with texts as lists of lines: the Read tool cuts long ones.
+    issue = hub.issue(args.repo, args.number)
+    comments = [c for c in hub.comments(args.repo, args.number) if c.author != args.login]
+    report = json.loads(_report(args.repo, issue, comments))
+    report["body"] = rounds.lines(report["body"])
+    for c in report["comments"]:
+        c["body"] = rounds.lines(c["body"])
+    _write_json(out / "case" / "issue.json", report)
+    judged = _triage_files(env, args.repo, args.number, out)
+    _write_json(out / "case" / "set.json", rounds.case_set(s, judged))
+    with tempfile.TemporaryDirectory() as temp:
+        findings = rounds.round_findings(r, before, config, env.now, Path(temp)) if before else []
+        if before and before.fix_run and before.prs:
+            got = r.artifact(before.fix_run, loop.ROUND_ARTIFACT, Path(temp) / "round")
+            if not got:
+                raise CommandError("the patches of the last round are gone")
+            for repo in loop.ORDER:
+                patch = Path(temp) / "round" / "patches" / f"{repo}.patch"
+                if patch.is_file() and not patch.is_symlink():
+                    (out / "case" / "patch").mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(patch, out / "case" / "patch" / f"{repo}.patch")
+    _write_json(out / "case" / "findings.json", findings)
+
+
+def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
+    """The verdict and script of the newest triage that has both. Returns the judged repos."""
+    for run in finished_triages(env.runner, f"triage {repo} {number}", env.now - ARTIFACTS_KEPT)[:RUNS_TO_TRY]:
+        if not {"read", "judge"} <= artifact_names(env.runner, run):
+            continue
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            download_artifact(env.runner, run, "read", folder / "read")
+            download_artifact(env.runner, run, "judge", folder / "judge")
+            judge = rounds.judge_file(_read_answer(folder / "judge" / "judge.json"))
+            read = parse_read(_read_answer(folder / "read" / "read.json"), repo)
+        if read.kind != "bug" or not read.script:
+            continue
+        _write_json(out / "case" / "judge.json", judge)
+        name = "script.py" if repo == "polars-bio" else "script.rs"
+        (out / "case" / name).write_text(read.script, encoding="utf-8")
+        (out / "read").mkdir(parents=True, exist_ok=True)
+        (out / "read" / name).write_text(read.script, encoding="utf-8")
+        _write_json(out / "meta" / "run.json", {"repeat": read.repeat, "crate": read.crate})
+        return [str(x) for x in judge["repos"]]
+    raise CommandError("there is no triage of this issue with a verdict and a script")
+
+
+def _newest_wheels(env: Env, folder: Path) -> bool:
+    """The wheels of the newest build of wheels.yml, if it worked. A proof can use them:
+    build_wheel.sh takes one whose commits are those of a side."""
+    try:
+        last = newest_wheels(wheel_builds(env.runner, env.now - WHEELS_AGE))
+        names = sorted(artifact_names(env.runner, last.id) & {"wheel-master", "wheel-upstream"}) if last else []
+        for name in names:
+            download_artifact(env.runner, last.id, name, folder / name)  # type: ignore[union-attr]
+    except GhError as e:
+        print(f"The wheels of wheels.yml are not used: {e}")
+        return False
+    return bool(names)
+
+
+def _fix_check(args: argparse.Namespace, env: Env) -> None:
+    """check Claude's answer and patches, and write the artifact `fix` and the plan of the proof"""
+    s = from_json(json.loads((args.input / "set" / "set.json").read_text(encoding="utf-8")))
+    findings_file = args.input / "case" / "findings.json"
+    findings = [str(x["id"]) for x in json.loads(findings_file.read_text(encoding="utf-8"))]
+    run = json.loads((args.input / "meta" / "run.json").read_text(encoding="utf-8"))
+    patches = {
+        repo: p for repo in loop.ORDER if (p := args.patches / f"{repo}.patch").is_file() and not p.is_symlink()
+    }
+    try:
+        raw = _read_answer(args.answer)
+    except InvalidAnswer as e:
+        checked = rounds.Checked("refused", str(e), s.size)
+    else:
+        checked = rounds.check_fix(s, raw, findings, patches, args.clean, args.hidden)
+    matrix: list[dict[str, Any]] = []
+    if checked.answer is not None:
+        matrix = rounds.write_round(
+            args.out, s, checked, patches, raw, findings_file, args.input / "read", run["repeat"], run["crate"]
+        )
+    _output(result=checked.result.replace("_", "-"), size=checked.size.lower())
+    _output(wheels=_true_or_false(checked.answer is not None and rounds.needs_wheels(s, checked.answer)))
+    _output_text("checks", json.dumps(matrix, separators=(",", ":")), r"\[.*\]")
+    summary = [f"Round {s.round}: {checked.result.replace('_', ' ')}, {checked.reason}. Size {checked.size}."]
+    if args.dry_run and checked.answer is not None and checked.answer.give_up is None:
+        issue = f"{load_config(CONFIG_FILE).repos[s.issue_repo]}#{s.number}"
+        for repo, pr in checked.answer.prs.items():
+            summary.append(f"### {repo}: {render_title(pr.title)}\n\n{render_pr_body(checked.answer, repo, issue)}")
+    _append("GITHUB_STEP_SUMMARY", "\n\n".join(summary) + "\n")
+    print(summary[0])
+    if checked.result == "refused":
+        raise CommandError(f"the answer or a patch was refused: {checked.reason}")
+
+
+def render_title(title: str) -> str:
+    """A title that parse_fix accepted, in a code span."""
+    return f"`{title}`"
+
+
+def _fix_proof(args: argparse.Namespace, env: Env) -> None:
+    """collect the checks of the proof and say whether it holds"""
+    planned = proof.parse_plan(args.plan.read_text(encoding="utf-8"))
+    checks = proof.collect(planned, args.runs)
+    found = proof.problems(checks, planned)
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "proof.json").write_text(
+        json.dumps([asdict(c) for c in checks], indent=2) + "\n", encoding="utf-8"
+    )
+    shutil.copyfile(args.plan, args.out / "plan.json")
+    _write_json(args.out / "result.json", {"holds": not found})
+    _output(holds=_true_or_false(not found))
+    # The problems name tests of the answer, which passed its checks.
+    lines = [f"- {p}" for p in found] or ["The proof holds."]
+    _append("GITHUB_STEP_SUMMARY", "\n".join(["The proof:", *lines, *proof.notes(checks)]) + "\n")
+    print("The proof holds." if not found else f"The proof does not hold: {len(found)} problems.")
+
+
+def _fix_tell(args: argparse.Namespace, env: Env) -> None:
+    """correct the size label, and hand the set over if it cannot go on"""
+    config = load_config(CONFIG_FILE)
+    s = from_json(json.loads((args.round / "set.json").read_text(encoding="utf-8")))
+    w = loop.Writer(config, args.login, env.runner)
+    told = False
+    if args.result == "fix":
+        label = f"size:{s.size}"
+        w.add_labels(s.issue_repo, s.number, [label])
+        w.remove_label(s.issue_repo, s.number, "size:S" if s.size == "M" else "size:M")
+    elif args.result in ("give-up", "too-large"):
+        if args.result == "give-up":
+            answer = parse_fix(_read_answer(args.round / "fix.json"), frozenset(ISSUE_REPOS), frozenset(
+                str(x["id"]) for x in json.loads((args.round / "findings.json").read_text(encoding="utf-8"))
+            ))  # fmt: skip
+            reason = f"Claude found no fix of size {s.size}: {answer.give_up}"
+        else:
+            reason = "the fix needs more than 400 changed lines, which is size L"
+            w.add_labels(s.issue_repo, s.number, ["size:L"])
+            for label in ("size:S", "size:M"):
+                w.remove_label(s.issue_repo, s.number, label)
+        labels = [(s.issue_repo, s.number)] + ([(lead, s.prs[lead])] if (lead := loop.lead(s)) else [])
+        for repo, n in labels:
+            w.add_labels(repo, n, ["needs-human"])
+        text = loop.hand_over_text(s, reason, loop.neutral_facts(s), config)
+        w.comment_once(s.issue_repo, s.number, comment_key(s, "hand_over"), text)
+        told = True
+    _output(told=_true_or_false(told))
+    print("Told a person." if told else "Nothing to tell.")
+
+
+def _fix_finish(args: argparse.Namespace, env: Env) -> None:
+    """record how a fix run has ended"""
+    config = load_config(CONFIG_FILE)
+    result = args.result.replace("-", "_")
+
+    def change(sets: list[FixSet]) -> list[FixSet]:
+        s = next((x for x in sets if (x.issue_repo, x.number) == (args.repo, args.number)), None)
+        pushed = None
+        if s is not None:
+            for name in loop.HEADS_ARTIFACTS:
+                if pushed := loop.read_heads(args.heads / name / "heads.json", s):
+                    break
+        # A push that stopped half way counts as a failed round; the next one pushes on top.
+        holds = pushed is not None and pushed.complete and s is not None and loop.proof_holds(args.proof, s, pushed)
+        return rounds.finish_fix(
+            sets, args.repo, args.number, started=args.started, run=args.run_id, result=result,
+            record=(pushed.prs, pushed.heads) if pushed else None, holds=holds,
+            size=args.size.upper() or "S", told=args.told == "true", config=config, now=env.now,
+        )  # fmt: skip
+
+    _update_sets(env, change)
+    print(f"Recorded the end of the fix run: {result}.")
+
+
+# review.yml
+
+
+def _review_admit(args: argparse.Namespace, env: Env) -> None:
+    """decide whether a review may start, record it, and write what Claude gets"""
+    if not _switched_on():
+        _output(start="false", claude="false", codex="false")
+        print("Not started: the pipeline is switched off.")
+        return
+    config = load_config(CONFIG_FILE)
+    hub = GitHub(config, args.login, env.runner)
+    r = loop.Reader(config, env.runner, hub)
+    found: list[rounds.Admitted] = []
+
+    def change(sets: list[FixSet]) -> list[FixSet]:
+        changed, decided = rounds.admit_review(
+            sets, args.repo, args.number, manual=args.manual, ask=args.ask, config=config, now=env.now
+        )
+        found[:] = [decided]
+        return changed
+
+    _update_sets(env, change)
+    admitted = found[0] if found else rounds.Admitted(None, "nothing was decided")
+    s = admitted.s
+    claude = args.ask in ("both", "claude")
+    # A run with Claude is recorded as started; Codex alone is only a request.
+    if s is None or (claude and s.started is None):
+        _output(start="false", claude="false", codex="false")
+        print(f"Not started: {admitted.reason}.")
+        return
+    started = _microseconds(s.started) if claude and s.started else ""
+    if claude:
+        try:
+            _review_inputs(args, env, r, hub, s)
+        except (CommandError, GhError, InvalidAnswer) as e:
+            print(f"Claude does not review: {e}")
+            claude = False
+    # Codex never reviews by itself (docs/check-results.md, section 9). It is asked once for each
+    # new head: not where it has a review of the head, or is still at it.
+    late = []
+    if args.ask in ("both", "codex") and s.status in ("reviewing", "full_ci"):
+        for repo in (x for x in loop.ORDER if x in s.prs):
+            try:
+                status = r.codex(repo, s.prs[repo], s.heads[repo], env.now).status
+            except GhError:
+                status = "missing"
+            if status == "missing":
+                late.append(repo)
+    codex = bool(late)
+    prs = " ".join(f"{config.repos[repo]}/{s.prs[repo]}" for repo in late)
+    _output(start="true", started=started, claude=_true_or_false(claude), codex=_true_or_false(codex))
+    _output_text("codex_prs", prs if codex else "", r"([a-z0-9-]+/[a-z0-9-]+/[0-9]+ ?)*")
+    print(f"Started a review of round {s.round} of {args.repo} {args.number}: {admitted.reason}.")
+
+
+def _review_inputs(args: argparse.Namespace, env: Env, r: "loop.Reader", hub: GitHub, s: FixSet) -> None:
+    out = args.out
+    if out.exists():
+        shutil.rmtree(out)
+    _write_json(out / "set" / "set.json", to_json(s))
+    _write_json(out / "meta" / "heads.json", {"base": dict(s.base), "heads": dict(s.heads)})
+    issue = hub.issue(args.repo, args.number)
+    comments = [c for c in hub.comments(args.repo, args.number) if c.author != args.login]
+    report = json.loads(_report(args.repo, issue, comments))
+    report["body"] = rounds.lines(report["body"])
+    for c in report["comments"]:
+        c["body"] = rounds.lines(c["body"])
+    _write_json(out / "case" / "issue.json", report)
+    _write_json(out / "case" / "set.json", {"repos": [x for x in loop.ORDER if x in s.prs], "size": s.size})
+    if not s.fix_run:
+        raise CommandError("the set has no fix run whose artifacts could be read")
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        if not r.artifact(s.fix_run, loop.ROUND_ARTIFACT, folder / "round"):
+            raise CommandError("the answer of the last fix run is gone")
+        if not r.artifact(s.fix_run, loop.PROOF_ARTIFACT, folder / "proof"):
+            raise CommandError("the proof of the last fix run is gone")
+        fixed = json.loads((folder / "round" / "findings.json").read_text(encoding="utf-8"))
+        answer = parse_fix(
+            _read_answer(folder / "round" / "fix.json"), frozenset(ISSUE_REPOS), frozenset(str(x["id"]) for x in fixed)
+        )
+        _write_json(out / "case" / "findings.json", rounds.earlier_findings(fixed, answer))
+        shutil.copyfile(folder / "proof" / "proof.json", out / "case" / "proof.json")
+        for check in proof.load((folder / "proof" / "proof.json").read_text(encoding="utf-8")):
+            if not check.file:
+                continue
+            source = folder / "proof" / "runs" / check.file
+            if source.is_file() and not source.is_symlink():
+                (out / "case" / "proof" / check.file).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, out / "case" / "proof" / check.file)
+
+
+def _review_diffs(args: argparse.Namespace, env: Env) -> None:
+    """check that there is a diff for each PR, before Claude starts: a review of nothing finds nothing"""
+    s = from_json(json.loads((args.input / "set" / "set.json").read_text(encoding="utf-8")))
+    try:
+        require_diffs(args.diffs, frozenset(s.prs))
+    except ValueError as e:
+        raise CommandError(str(e)) from None
+    print(f"There is a diff for each of the {len(s.prs)} PRs.")
+
+
+def _review_check(args: argparse.Namespace, env: Env) -> None:
+    """check Claude's review and write it for the next jobs"""
+    s = from_json(json.loads((args.input / "set" / "set.json").read_text(encoding="utf-8")))
+    earlier = json.loads((args.input / "case" / "findings.json").read_text(encoding="utf-8"))
+    review = rounds.check_review(s, _read_answer(args.answer), earlier)
+    _write_json(args.out / "review.json", rounds.review_record(s, review))
+    blocking = sum(f.severity == "blocking" for f in review.findings)
+    print(f"The review has {blocking} blocking findings.")
+
+
+def _review_gates(args: argparse.Namespace, env: Env) -> None:
+    """read the gates of the set with Claude's new review, and the proof of its last push"""
+    config = load_config(CONFIG_FILE)
+    s = from_json(json.loads((args.input / "set" / "set.json").read_text(encoding="utf-8")))
+    stored = loop.load_review(args.review / "review.json", s)
+    if stored is None or dict(stored.heads) != dict(s.heads):
+        raise CommandError("the review is not of the commits of this set")
+    if not s.fix_run:
+        raise CommandError("the set has no fix run whose artifacts could be read")
+    r = loop.Reader(config, env.runner)
+    out = args.out
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        for name in loop.HEADS_ARTIFACTS:
+            if not r.artifact(s.fix_run, name, folder / name):
+                continue
+            if (pushed := loop.read_heads(folder / name / "heads.json", s)) and pushed.complete:
+                shutil.copyfile(folder / name / "heads.json", out / "heads.json")
+                break
+        else:
+            raise CommandError("the last fix run has no record of a push that finished")
+        if r.artifact(s.fix_run, loop.PROOF_ARTIFACT, folder / "proof"):
+            shutil.copytree(folder / "proof", out / "proof", symlinks=True)
+    seen = loop.read_facts(r, s, config, env.now, claude=stored)
+    _write_json(out / "facts.json", loop.facts_json(seen.facts))
+    print(f"Read the gates of round {s.round}.")
+
+
+REVIEW_MARKER = "<!-- bug-pipeline:claude-review -->"
+
+
+def _review_publish(args: argparse.Namespace, env: Env) -> None:
+    """confirm the findings of Codex that Claude found fixed, and show Claude's review"""
+    config = load_config(CONFIG_FILE)
+    s = from_json(json.loads((args.input / "set" / "set.json").read_text(encoding="utf-8")))
+    data = json.loads((args.review / "review.json").read_text(encoding="utf-8"))
+    stored = loop.load_review(args.review / "review.json", s)
+    if stored is None or dict(stored.heads) != dict(s.heads):
+        raise CommandError("the review is not of the commits of this set")
+    earlier = {str(x["id"]): x for x in json.loads((args.input / "case" / "findings.json").read_text(encoding="utf-8"))}
+    hub = GitHub(config, args.login, env.runner)
+    # First the answers to Codex, then the record: else the next scan sees them open.
+    for d in stored.decisions:
+        if d["decision"] != "fixed" or not d["id"].startswith("codex-") or d["id"] not in earlier:
+            continue
+        repo = str(earlier[d["id"]]["repo"])
+        if repo not in s.prs:
+            continue
+        _answer_codex(hub, config, repo, s.prs[repo], d["id"], d["reason"], args.login, env)
+    first = loop.lead(s)
+    if first:
+        text = rounds.review_comment(s, data, REVIEW_MARKER)
+        own = sorted((c for c in hub.comments(first, s.prs[first]) if hub.is_own(c, REVIEW_MARKER)), key=lambda c: c.id)
+        if own:
+            hub.edit_comment(first, own[-1].id, REVIEW_MARKER, text)
+        else:
+            hub.post_comment(first, s.prs[first], REVIEW_MARKER, text)
+    print(f"Published Claude's review of round {s.round}.")
+    # The evidence comment shows the gates, and Claude's review is one of them.
+    shown = None
+    if (args.gates / "facts.json").is_file():
+        shown = rounds.review_evidence(s, args.gates, f"{args.runs_url}/{s.fix_run:d}")
+    if shown is None:
+        print("The gates were not read: the evidence comment stays as it was.")
+        return
+    put_evidence(Pulls(config, args.login, env.runner), s, shown)
+    print("Updated the evidence comment.")
+
+
+def _answer_codex(hub: GitHub, config: Any, repo: str, n: int, id: str, reason: str, login: str, env: Env) -> None:
+    """Answer `confirmed` to a finding of Codex, once: in its thread, or on the PR."""
+    marker = answer_marker(id, "confirmed")
+    body = f"{marker}\n{free_text(reason, 3_000)}"
+    full = config.repos[repo]
+    if id.startswith(("codex-review-", "codex-comment-")):
+        if any(hub.is_own(c, marker) for c in hub.comments(repo, n)):
+            return
+        hub.post_comment(repo, n, marker, body)
+        return
+    number = int(id.removeprefix("codex-"))
+    path = f"repos/{full}/pulls/{n:d}/comments?per_page=100"
+    pages = run_json(env.runner, path)
+    answers = sorted(
+        (c for page in pages for c in page if c.get("in_reply_to_id") == number and (c.get("user") or {}).get("login") == login),
+        key=lambda c: c["id"],
+    )  # fmt: skip
+    if answers and (answers[-1]["body"] or "").partition("\n")[0] == marker:
+        return
+    posted = api(env.runner, "POST", f"repos/{full}/pulls/{n:d}/comments/{number:d}/replies", {"body": body})
+    if (posted.get("user") or {}).get("login") != login:
+        raise WrongLogin("the answer was posted by another account")
+
+
+def run_json(runner: Runner, path: str) -> Any:
+    from bugpipe.github import _run
+
+    return _run(runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+
+
+def _review_finish(args: argparse.Namespace, env: Env) -> None:
+    """record how a review run has ended"""
+    waiting = args.waiting == "true"
+    _update_sets(
+        env,
+        lambda sets: rounds.finish_review(
+            sets, args.repo, args.number, started=args.started, waiting=waiting, now=env.now
+        ),
+    )
+    print("Recorded the end of the review run" + (": Claude gave no answer." if waiting else "."))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

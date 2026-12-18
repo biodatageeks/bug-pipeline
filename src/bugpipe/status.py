@@ -25,8 +25,6 @@ ITEMS = 20  # in each list
 TITLE_LENGTH = 80
 MARKS = 2  # combining marks in a row; more of them would cover the lines around the title
 SIZES = ("S", "M", "L", "XL")
-FIXES_LIMIT = 3
-
 # These show nothing either, but Unicode counts them as letters, marks or symbols.
 _BLANK = {0x34F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}
 _BLANK.update(range(0x180B, 0x1810), range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0))
@@ -80,7 +78,7 @@ def build(
         "sizes": {size: labelled(f"size:{size}") for size in SIZES},
         "waiting": waiting[:ITEMS],
         "fixes": fixes[:ITEMS],
-        "fixes_limit": FIXES_LIMIT,
+        "fixes_limit": config.sets_fixing,
     }
 
 
