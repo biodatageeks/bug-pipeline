@@ -210,7 +210,7 @@ Also done on 2026-12-17. All times are UTC.
 | 6. CI on a PR of the App | Passed: it starts without an approval |
 | 7. Claude builds in its sandbox | Passed: both builds in under 10 minutes together, at least 92 GB free. Docker and sudo are out of reach. Much of the home folder and `/opt` had to be closed. |
 | 8. Claude builds polars-bio for Python | Passed: 13 to 15 seconds for a change, about a minute after the first change of the formats version. A build before Claude starts takes 7 minutes. |
-| Codex with a token of the maintainer, approvals, new commits | Not done yet: they wait for the App `biodatageeks-codex-request` |
+| 9. Codex with a token of the maintainer | Blocked: with only Issues: write, the token may neither comment on nor label a PR |
 
 The temporary workflows and scripts are gone from the files, but remain in the history:
 [workflow and scripts as last used](https://github.com/biodatageeks/bug-pipeline/tree/5bdefe6).
@@ -357,3 +357,25 @@ days. It saves about 6 minutes per job, so start without it. `actionlint` 1.7.12
 **Limits of this check.** A local functions was not tried, only formats. The first build was never done in the sandbox. The
 whole Python test suite was not run. Debug information was reduced to line
 numbers for polars-bio, and left out for everything it depends on.
+
+## 9. Codex with a token of the maintainer
+
+**Question.** Can the pipeline ask Codex for a review with a token of the maintainer that can do no more than Issues: write?
+
+**Result, 18 December.** No. The App `biodatageeks-codex-request` exists, with Issues: write, installed on the four
+repositories. Its device flow was switched off before the test. Its token belongs to the maintainer, as the token itself
+[showed](https://github.com/biodatageeks/bug-pipeline/actions/runs/50237284970). On the draft [PR #3](https://github.com/biodatageeks/bug-pipeline/pull/3):
+
+| With the token | Answer |
+| --- | --- |
+| `POST issues/3/comments` with `@codex review`, twice | `Resource not accessible by integration` (HTTP 403) |
+| `POST issues/3/labels` | the same |
+
+GitHub's list of permissions names this call under Issues and under Pull requests. For a PR, Issues alone was not enough.
+With Pull requests: write the token could also approve PRs in the maintainer's name, and an approval is what protects `master`
+of formats. That is for the maintainer to decide.
+
+Seen as well: Codex did not review the draft by itself within 6 minutes after it was opened. A label that the maintainer set
+with plain `gh` has `performed_via_github_app: null`.
+
+Not done: everything else of steps 1 to 3, and the questions of Task 7.
