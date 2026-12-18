@@ -81,35 +81,45 @@
     "number": 344,
     "reporter": "winternewt",
     "at": "2026-12-17T15:43:44.951429+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "formats",
     "number": 304,
     "reporter": "winternewt",
     "at": "2026-12-17T21:50:32.943907+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
     "number": 535,
     "reporter": "winternewt",
     "at": "2026-12-18T05:30:21.946419+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
     "number": 537,
     "reporter": "winternewt",
     "at": "2026-12-18T05:30:25.944547+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "not_a_bug",
+    "outcome": "not_a_bug"
   },
   {
     "repo": "polars-bio",
     "number": 534,
     "reporter": "winternewt",
     "at": "2026-12-18T05:30:31.287297+00:00",
-    "status": "done"
+    "status": "done",
+    "kind": "not_a_bug",
+    "outcome": "not_a_bug"
   },
   {
     "repo": "formats",
