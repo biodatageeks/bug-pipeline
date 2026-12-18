@@ -203,7 +203,9 @@
     "number": 532,
     "reporter": "CalvinRusley",
     "at": "2026-12-18T12:29:34.859795+00:00",
-    "status": "started"
+    "status": "done",
+    "kind": "feature",
+    "outcome": "feature_new"
   },
   {
     "repo": "polars-bio",
