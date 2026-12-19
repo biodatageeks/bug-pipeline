@@ -582,12 +582,14 @@ def finish_fix(
     now: datetime,
     base: Mapping[str, str] | None = None,
     complete: bool = True,
+    refused: str = "",
 ) -> list[FixSet]:
     """The sets after a fix run. Only the run that this set started counts.
 
     `result` is that of the job `write`: fix, give_up, too_large, refused, waiting (no answer
     from Claude) or failed. `record` are the PRs and heads of a push that finished, `told`
     whether the App has told a person that the set stops. `base`: what the pushed patches start from.
+    `refused`: why the job with the key refused to push, a name in PUSH_REFUSALS.
     """
     s = _find(sets, repo, number)
     if s is None or s.started != started:
@@ -602,6 +604,8 @@ def finish_fix(
         changed = run_ended(s, now)
         if result in ("give_up", "too_large") and told:
             changed = after(changed, "hand_over", neutral_facts(changed), config, now)
+    if changed.attempts:  # else the round was pushed in part, and a new one follows
+        changed = replace(changed, push_refused=refused)
     return [changed if x is s else x for x in sets]
 
 

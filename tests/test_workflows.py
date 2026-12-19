@@ -1867,6 +1867,16 @@ def test_a_round_is_finished_also_after_a_failure():
     assert job["if"] == "always() && needs.admit.outputs.start == 'true' && needs.admit.outputs.started != ''"
 
 
+def test_the_cause_of_a_refused_push_reaches_the_record_as_an_output():
+    jobs = fix()
+    for n in (1, 2, 3):
+        assert jobs[f"push-{n}"]["outputs"]["refused"] == "${{ steps.push.outputs.refused }}"
+    (step,) = [s for s in jobs["finish"]["steps"] if "bugpipe fix-finish" in s.get("run", "")]
+    causes = " || ".join(f"needs.push-{n}.outputs.refused" for n in (1, 2, 3))
+    assert step["env"]["REFUSED"] == "${{ " + causes + " }}" and '--refused "$REFUSED"' in step["run"]
+    assert {"push-1", "push-2", "push-3"} <= set(jobs["finish"]["needs"])
+
+
 def test_the_review_is_kept_only_after_codex_got_its_answers():
     steps = review()["publish"]["steps"]
     publish = next(i for i, s in enumerate(steps) if "bugpipe review-publish" in s.get("run", ""))

@@ -280,6 +280,7 @@ jobs:
     permissions: {}
     outputs:
       lock: ${{ steps.push.outputs.lock }}
+      refused: ${{ steps.push.outputs.refused }} # why a check refused the push, a name in PUSH_REFUSALS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -366,6 +367,7 @@ jobs:
     permissions: {}
     outputs:
       lock: ${{ steps.push.outputs.lock }}
+      refused: ${{ steps.push.outputs.refused }} # why a check refused the push, a name in PUSH_REFUSALS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -456,6 +458,7 @@ jobs:
     permissions: {}
     outputs:
       lock: ${{ steps.push.outputs.lock }}
+      refused: ${{ steps.push.outputs.refused }} # why a check refused the push, a name in PUSH_REFUSALS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -712,8 +715,9 @@ jobs:
             needs.write.outputs.waiting == 'true' && 'waiting' || 'failed' }}
           SIZE: ${{ needs.write.outputs.size || needs.admit.outputs.size }}
           TOLD: ${{ needs.tell.outputs.told }}
+          REFUSED: ${{ needs.push-1.outputs.refused || needs.push-2.outputs.refused || needs.push-3.outputs.refused }}
         run: |
           mkdir -p heads proof
           uv run --no-sync --project bug-pipeline bugpipe fix-finish --repo "$REPO" --number "$NUMBER" \
             --started "$STARTED" --run-id "$GITHUB_RUN_ID" --result "$RESULT" --heads heads \
-            --proof proof --size "$SIZE" --told "$TOLD"
+            --proof proof --size "$SIZE" --told "$TOLD" --refused "$REFUSED"

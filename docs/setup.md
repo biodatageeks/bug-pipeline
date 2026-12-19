@@ -510,6 +510,7 @@ for an approval:
   the issue of a closed set waits for a release. Closed sets stay in the file, so these fields stay for good.
 - `updating` and `conflicts`: while a set is updated with `master`, or has a recorded conflict. They go away with the
   next push.
+- `push_refused`: when the checks of a push job refused the last push. It goes away with the next run.
 - `approvals`, from the first answer to `approved:merge`, also a refusal. After an approval many more, and the status
   `landing`.
 
@@ -530,6 +531,7 @@ A refused file stops **all** sets, and no triage starts either. A revert of the 
   looks at all closed sets again. It reads from GitHub which issues it closed already, so it closes none twice.
 - `updating` and `conflicts`: the older code does not update a PR with `master`. Such a set ends with a person. A newer
   version finds the conflict again.
+- `push_refused`: the comment of a hand-over then does not say why the last push was refused.
 - The approvals, and what landing did: which commits were approved, merged, pushed and released.
 
 **The steps:**

@@ -67,7 +67,7 @@ from bugpipe.scan import (
 )
 from bugpipe.evidence import put_evidence
 from bugpipe.pulls import GitError, Pulls
-from bugpipe.sets import FixSet, Sets, comment_key, from_json, land_ended, stuck_sets, to_json
+from bugpipe.sets import PUSH_REFUSALS, FixSet, Sets, comment_key, from_json, land_ended, stuck_sets, to_json
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -994,6 +994,7 @@ def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
     p.add_argument("--proof", type=Path, required=True, help="the artifact `proof`; it may be missing")
     p.add_argument("--size", choices=("s", "m", ""), default="")
     p.add_argument("--told", choices=("true", "false", ""), default="")
+    p.add_argument("--refused", choices=("", *PUSH_REFUSALS), default="", help="why a push was refused")
 
     p = add("review-admit", _review_admit)
     p.add_argument("--ask", choices=("both", "claude", "codex"), required=True)
@@ -1794,6 +1795,7 @@ def _fix_finish(args: argparse.Namespace, env: Env) -> None:
             record=(pushed.prs, pushed.heads) if pushed else None, holds=holds,
             size=args.size.upper() or "S", told=args.told == "true", config=config, now=env.now,
             base=pushed.base if pushed else None, complete=pushed is None or pushed.complete,
+            refused=args.refused,
         )  # fmt: skip
 
     _update_sets(env, change)

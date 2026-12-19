@@ -10,7 +10,7 @@ import pytest
 
 from bugpipe import cli, loop, rounds
 from bugpipe.github import MergeState
-from bugpipe.sets import after, new_set, next_step, run_ended, to_json
+from bugpipe.sets import PUSH_REFUSALS, after, from_json, new_set, next_step, run_ended, to_json
 from test_loop import BASE, CONFIG, DIGEST, NOW, Pr, Sim, World, check, proof_files, sha
 
 FILE = "polars-bio src/seq_plugin.rs"
@@ -230,6 +230,57 @@ def test_three_lost_updates_hand_the_set_over():
     sim.land_in_round = 1
     run(sim, 40, "needs_human")
     assert sim.updates == 3 and sim.the_set().round == 1
+
+
+def end(s, refused="", **kw):
+    """The record after a run of fix.yml whose push job wrote `refused`."""
+    (done,) = rounds.finish_fix(
+        [s], "functions", 345, started=s.started, run=7, result="fix", size="S", told=False, config=CONFIG, now=NOW,
+        refused=refused, **({"record": None, "holds": False} | kw),
+    )  # fmt: skip
+    return done
+
+
+@pytest.mark.parametrize("cause", PUSH_REFUSALS)
+@pytest.mark.parametrize("updating", [True, False])
+def test_three_refused_pushes_hand_the_set_over_with_the_cause(updating, cause):
+    world, s = conflicted()
+    s = replace(s, updating=updating, attempts=0, status="reviewing" if updating else "fixing")
+    facts = loop.read_facts(world, s, CONFIG, NOW).facts
+    for _ in range(3):
+        step, reason = next_step(s, facts, CONFIG, NOW)
+        assert step == ("start_update" if updating else "start_fix_round") and PUSH_REFUSALS[cause] not in reason
+        s = after(s, step, facts, CONFIG, NOW)
+        assert s.push_refused == ""
+        s = from_json(to_json(end(s, cause)))
+        assert s.push_refused == cause
+    step, reason = next_step(s, facts, CONFIG, NOW)
+    assert step == "hand_over" and "3 runs in a row" in reason
+    assert f"The last push was refused: {PUSH_REFUSALS[cause]}" in loop.hand_over_text(s, reason, facts, CONFIG)
+
+
+def test_only_a_refusal_of_the_last_run_is_the_cause():
+    world, s = conflicted()
+    facts = loop.read_facts(world, s, CONFIG, NOW).facts
+    s = end(after(replace(s, attempts=1), "start_update", facts, CONFIG, NOW), "base")
+    s = end(after(s, "start_update", facts, CONFIG, NOW))  # the third one failed in another way
+    step, reason = next_step(s, facts, CONFIG, NOW)
+    assert step == "hand_over" and "refused" not in reason and "push_refused" not in to_json(s)
+
+
+def test_a_refusal_after_the_first_push_counts_only_for_an_update():
+    _, s = conflicted()
+    heads = dict(s.heads) | {"functions": "9" * 40}
+    half = {"record": (dict(s.prs), heads), "complete": False, "base": NEW}
+    s = replace(s, started=NOW, attempts=1)
+    assert end(replace(s, updating=True), "lock", **half).push_refused == "lock"
+    # A round that stopped half way is a failed round, and a new one follows.
+    assert end(replace(s, status="fixing"), "lock", **half).push_refused == ""
+
+
+def test_an_unknown_cause_in_the_record_stops_nothing():
+    s = reviewing()
+    assert from_json(to_json(s) | {"push_refused": "of a newer version"}) == s
 
 
 def test_a_conflict_in_code_goes_to_claude_in_a_normal_round():

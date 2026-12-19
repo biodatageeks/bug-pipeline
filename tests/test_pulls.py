@@ -25,6 +25,7 @@ from bugpipe.proof import patch_digest
 from bugpipe.pulls import (
     ORDER,
     PR_MARKER,
+    GitError,
     HeadMoved,
     InvalidLock,
     NeedsLock,
@@ -933,6 +934,46 @@ def test_the_command_writes_the_record_and_names_the_next_lockfile(world, monkey
     args[-1] = str(folder / "work-3")
     assert main(args, world.hub, world.remote) == 1
     assert outputs.read_text().endswith("moved=polars-bio\n")
+
+
+def test_a_refused_push_names_its_cause_from_the_fixed_list(world, monkeypatch, capsys):
+    s = a_set(world)
+    pr = {"title": "Keep the last row", "problem": "It drops a row.", "changes": ["Read to the end."]}
+    test = {"repo": "polars-bio", "kind": "python", "crate": None, "file": "tests/test_new.py", "name": "test_new"}
+    raw = {"prs": {"polars-bio": pr}, "tests": [test], "siblings": [], "replies": [], "give_up": None}
+    folder = world.root / "cause"
+    (folder / "patches").mkdir(parents=True)
+    patch = world.patch("polars-bio", FIXES["polars-bio"])
+    (folder / "patches/polars-bio.patch").write_bytes(patch.read_bytes())
+    (folder / "fix.json").write_text(json.dumps(raw))
+    (folder / "set.json").write_text(json.dumps(to_json(s)))
+    outputs = folder / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    args = [
+        "push", "--set", str(folder / "set.json"), "--answer", str(folder / "fix.json"),
+        "--patches", str(folder / "patches"), "--record", str(folder / "heads.json"), "--login", LOGIN, "--work", str(folder / "work"),
+    ]  # fmt: skip
+    world.hub.off_master.add(s.base["formats"])
+    assert main(args, world.hub, world.remote) == 1
+    assert outputs.read_text() == "refused=base\n" and "is not on its master" in capsys.readouterr().err
+    # An error of git or GitHub is no refusal, and neither is a commit of somebody else: the scan sees that one.
+    for error, said in (
+        (GitError("git push failed in formats"), ""), (GhError(1, "GET x"), ""), (ValueError("x"), ""),
+        (InvalidLock("Cargo.lock is not valid TOML"), "refused=lock\n"), (InvalidPatch("x"), "refused=patch\n"),
+        (PublishError("a text that has no name in the list"), "refused=other\n"),
+    ):  # fmt: skip
+        outputs.write_text("")
+        monkeypatch.setattr("bugpipe.pulls.publish_set", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
+        assert main(args, world.hub, world.remote) == 1
+        assert outputs.read_text() == said
+
+
+def test_every_cause_of_a_refused_push_is_in_the_list():
+    from bugpipe.sets import PUSH_REFUSALS
+
+    source = Path("src/bugpipe/pulls.py").read_text()
+    used = set(re.findall(r'cause="([a-z]+)"', source)) | {"other", "lock", "patch"}
+    assert used == set(PUSH_REFUSALS)
 
 
 def test_a_second_set_for_the_issue_gets_its_own_started_comment(world):

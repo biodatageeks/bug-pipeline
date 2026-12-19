@@ -141,8 +141,9 @@ def test_a_lost_record_cannot_take_master_back(world):
     publish(world, moved, a, now)
     head = world.head("polars-bio")
     world.base = old
-    with pytest.raises(PublishError, match="master"):
+    with pytest.raises(PublishError, match="master") as refused:
         publish(world, replace(s, round=2), a, patches)
+    assert refused.value.cause == "newer"
     assert world.head("polars-bio") == head
     # fix-admit carries it to the newest master instead, and then it goes on.
     again, now, _ = carried(world, replace(s, round=2), patches, "again")
@@ -181,8 +182,9 @@ def test_an_update_pushes_only_the_merge_that_the_job_with_the_key_makes_itself(
     other = {r: world.patch(r, {**FIXES[r], **({"polars_bio/evil.py": "x\n"} if r == "polars-bio" else {})})
              for r in patches}  # fmt: skip
     heads = world.head("formats"), world.head("polars-bio")
-    with pytest.raises(PublishError, match="merge"):
+    with pytest.raises(PublishError, match="merge") as refused:
         publish(world, moved, a, other)
+    assert refused.value.cause == "update"
     assert (world.head("formats"), world.head("polars-bio")) == heads
 
 

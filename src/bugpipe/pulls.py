@@ -24,8 +24,9 @@ Command line, for the job with the key:
         [--locks <dir>] [--findings findings.json] --record heads.json --login <app> --work <dir>
 
 Writes `lock=<repo>` (the next lockfile, empty when the round is published) to the step
-outputs, `moved=<repo>` before it fails on somebody else's commit, and heads.json after
-every push: keep it as an artifact.
+outputs, `moved=<repo>` before it fails on somebody else's commit, `refused=<cause>` before it
+fails on one of its checks (a name in PUSH_REFUSALS), and heads.json after every push: keep it as
+an artifact.
 
     python -m bugpipe.pulls land --set set.json --repo <repo> --master <commit> --pins <json> \\
         --lock <repo>.lock.patch --out <dir> --login <app> --work <dir> [--dry-run]
@@ -141,7 +142,11 @@ class InvalidLock(InvalidPatch):
 
 
 class PublishError(Exception):
-    """The set cannot be published as it is. The message is safe to print."""
+    """The set cannot be published as it is. The message is safe to print. `cause`: a name in PUSH_REFUSALS."""
+
+    def __init__(self, text: str, cause: str = "other") -> None:
+        self.cause = cause
+        super().__init__(text)
 
 
 class LandConflict(PublishError):
@@ -446,7 +451,7 @@ def publish_set(
         # A round is the starting point with its patch. On top of a landing commit, that tree
         # would take back what master got since.
         if any(_pins_tags(git.commit_of(c)) for c in (*unrecorded[r], s.heads.get(r)) if c):
-            raise PublishError(f"the PR in {r} was brought up to date with master, so no fix round can go on from it")
+            raise PublishError(f"the PR in {r} was brought up to date with master, so no fix round can go on from it", cause="landing")
     merged = {r: _to_merge(gh.git(r), s, r, found[r], unrecorded[r]) for r in repos}
     # The patches, checked again as the write job did.
     trees = {}
@@ -552,7 +557,7 @@ def _check_base(gh: Pulls, repo: str, base: str) -> None:
         return
     path = f"repos/{gh.config.repos[repo]}/compare/{base}...master?per_page=1"
     if api(gh.runner, "GET", path)["status"] not in ("ahead", "identical"):
-        raise PublishError(f"the starting point in {repo} is not on its master")
+        raise PublishError(f"the starting point in {repo} is not on its master", cause="base")
     gh.on_master.add((repo, base))
 
 
@@ -569,7 +574,7 @@ def _to_merge(git: _Git, s: FixSet, repo: str, found: str | None, unrecorded: Se
     had = [m for c in dict.fromkeys((*unrecorded, s.heads.get(repo))) if c and (m := _merges(git.commit_of(c)))]
     git.history(found, base, *had)
     if not all(git.is_below(m, base) for m in had):
-        raise PublishError(f"the PR in {repo} has a newer master than this round starts from")
+        raise PublishError(f"the PR in {repo} has a newer master than this round starts from", cause="newer")
     return None if git.is_below(base, found) else base
 
 
@@ -577,13 +582,13 @@ def _check_update(git: _Git, repo: str, head: str | None, base: str, tree: str) 
     """That the tree is the merge of the branch with the starting point. Manifests and the lockfile
     may differ, as the branch has the pins of the set: `check_patch` and the lock checks see to them."""
     if head is None:
-        raise PublishError(f"there is no branch to update in {repo}")
+        raise PublishError(f"there is no branch to update in {repo}", cause="update")
     made, paths = merge_tree(git, head, base)
     if any(not merging.is_masters(p) for p in paths):
-        raise PublishError(f"the update in {repo} is no clean merge with master")
+        raise PublishError(f"the update in {repo} is no clean merge with master", cause="update")
     ours, theirs = merging.entries(git._git, made), merging.entries(git._git, tree)
     if any(ours.get(p) != theirs.get(p) and not merging.is_masters(p) for p in ours.keys() | theirs.keys()):
-        raise PublishError(f"the update in {repo} is not the merge with master")
+        raise PublishError(f"the update in {repo} is not the merge with master", cause="update")
 
 
 def _check_merged_lock(git: _Git, before: str, after: str, index: cargo_lock.Index) -> None:
@@ -874,7 +879,7 @@ def _pull_request(gh: Pulls, s: FixSet, repo: str, answer: FixAnswer) -> int:
     if n is None:
         found = gh.open_pulls(repo, name)
         if any((p.get("user") or {}).get("login") != gh.login for p in found):
-            raise PublishError(f"somebody else opened a PR for the branch of the set in {repo}")
+            raise PublishError(f"somebody else opened a PR for the branch of the set in {repo}", cause="pull")
         if not found:
             return gh.open_pull(repo, name, answer.prs[repo].title, pr_text(s, repo, answer, gh.config))
         pr = found[0]
@@ -887,7 +892,7 @@ def _pull_request(gh: Pulls, s: FixSet, repo: str, answer: FixAnswer) -> int:
         or str((head.get("repo") or {}).get("full_name", "")).lower() != gh.config.repos[repo].lower()
         or (pr.get("user") or {}).get("login") != gh.login
     ):
-        raise PublishError(f"the PR in {repo} is not the open PR of the pipeline for this set")
+        raise PublishError(f"the PR in {repo} is not the open PR of the pipeline for this set", cause="pull")
     if not pr.get("draft"):
         gh.to_draft(pr["node_id"])
     return int(pr["number"])
@@ -1430,6 +1435,9 @@ def _push(args: argparse.Namespace, runner: Runner, remote: Callable[[str], str]
         return 0
     except HeadMoved as e:
         _output(moved=e.repo)
+        raise
+    except (PublishError, InvalidAnswer) as e:
+        _output(refused=e.cause if isinstance(e, PublishError) else "lock" if isinstance(e, InvalidLock) else "patch")
         raise
     _output(lock="")
     print(f"Pushed {', '.join(gh.pushed) or 'nothing'}; the PRs {sorted(done.prs.values())} are up to date.")

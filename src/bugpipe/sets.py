@@ -46,6 +46,19 @@ SKIP_TIME = timedelta(hours=3)
 WAIT_TIME = timedelta(hours=6)
 RELEASE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}")  # a final version of polars-bio, and its tag
 
+# Why a push job may refuse a push: what it writes as its output, and the text for the hand-over. Only
+# these texts reach a comment, none of an artifact or a log.
+PUSH_REFUSALS = {
+    "base": "a starting point of the patches is not on `master`",
+    "newer": "a PR has a newer `master` than the one that the run started from",
+    "landing": "a PR was brought up to date with `master` for the merge, so no fix round can go on from it",
+    "update": "the update is not the merge of the PRs with `master`",
+    "pull": "a PR is not the open PR of the pipeline for this set",
+    "lock": "the checks refuse the new Cargo.lock",
+    "patch": "the checks refuse a patch",
+    "other": "the files of the run do not fit the set",
+}
+
 Size = Literal["S", "M"]
 SetStatus = Literal[
     "fixing",  # a fix round is under way, or must be started
@@ -140,6 +153,7 @@ class FixSet:
     updating: bool = False
     # "<repo> <file>": where the last patch conflicts with master, until a push has solved it.
     conflicts: tuple[str, ...] = ()
+    push_refused: str = ""  # why the last run could not push, a name in PUSH_REFUSALS
     # Of a closed set: its issue stays open until a release of polars-bio has the fix, see release.py.
     release_seen: str = ""  # the newest version on PyPI that was looked at; it does not have the fix
     release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
@@ -357,7 +371,7 @@ def after(
             found = ()
         s = replace(s, status="fixing", round=s.round + 1, attempts=0, open_findings=found)
     if step in ("start_fix_round", "start_update", "start_review", "start_land"):
-        s = replace(s, started=now, attempts=s.attempts + 1)
+        s = replace(s, started=now, attempts=s.attempts + 1, push_refused="")
     match step:
         case "start_fix_round":
             return replace(s, fix_starts=(*s.fix_starts, now))
@@ -753,7 +767,8 @@ def _try(s: FixSet, step: Step, reason: str) -> tuple[Step, str]:
     if s.conflicts:
         reason += f": the PRs{_where(s)}"
     if s.attempts >= FAILURES_TO_GIVE_UP:
-        return "hand_over", f"{s.attempts} runs in a row did not work: {reason}"
+        why = f". The last push was refused: {PUSH_REFUSALS[s.push_refused]}" if s.push_refused else ""
+        return "hand_over", f"{s.attempts} runs in a row did not work: {reason}{why}"
     return step, reason
 
 
@@ -943,7 +958,7 @@ def from_json(item: Any) -> FixSet:
 _LANDING_FIELDS = frozenset({
     "approved", "approved_by", "approved_at", "approvals", "merged", "tags", "queued",
     "release_asked", "landed", "land_problem",
-    "reached", "land_error", "stopping", "updating", "conflicts",
+    "reached", "land_error", "stopping", "updating", "conflicts", "push_refused",
     "release_seen", "release_done", "release_refused",
 })  # fmt: skip
 
@@ -1053,6 +1068,8 @@ def _fix_set(item: Any) -> FixSet:
         stopping=_string(item["stopping"]),
         updating=_bool(item["updating"]),
         conflicts=tuple(_conflict(x) for x in _list(item["conflicts"])),
+        # A cause that only a newer version knows is left out: it is a text for a comment, and stops no set.
+        push_refused=item["push_refused"] if item["push_refused"] in [*PUSH_REFUSALS] else "",
         release_seen=_string(item["release_seen"]),
         release_done=_bool(item["release_done"]),
         release_refused=None if item["release_refused"] is None else _time(item["release_refused"]),
