@@ -1,4 +1,4 @@
-approvers = ["mwiewior"]
+approvers = ["mwiewior", "biodatageek"]
 # Labels count only if this App or a name above set them.
 app = "biodatageeks-bug-pipeline[bot]"
 # The slug of the App behind CODEX_REQUEST_TOKEN, which acts as the maintainer. Labels that it sets
