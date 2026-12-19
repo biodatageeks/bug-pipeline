@@ -29,6 +29,10 @@ class StateError(Exception):
     """The record cannot be read, or must not be written now."""
 
 
+class NoRecord(StateError):
+    """The file was never created."""
+
+
 class StateConflict(StateError):
     """Another run changed the record since it was loaded. Load it again and retry."""
 
@@ -53,7 +57,7 @@ class Record:
         except GhError as e:
             if e.status != 404:
                 raise
-            raise StateError(
+            raise NoRecord(
                 f"there is no {self.file} on the branch {BRANCH}; "
                 "if it was never created, run `bugpipe init-state`"
             ) from e

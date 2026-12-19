@@ -124,6 +124,20 @@ def test_a_proof_that_does_not_hold_says_why():
     assert "The proof holds" not in text
 
 
+def test_a_landing_proof_whose_runner_was_lost_was_not_made():
+    """As `landing_evidence` of the hand-over says, see review-task-7, N1."""
+    p = proof()
+    lost = replace(p, checks=(replace(p.checks[0], status="error", file=""), *p.checks[1:]))
+    s = a_set()
+    body = evidence(s, lost, pending(s), URL, CONFIG.repos, patches=DIGEST, moved={"formats": "v1.17.1"})
+    assert "There is no proof for these commits.** Some checks ended without a result" in body
+    assert "does not hold" not in body
+    assert "does not hold" in render(lost)  # in a fix round it counts as a proof that failed
+    bad = replace(lost, checks=(*lost.checks[:-1], replace(lost.checks[-1], status="failed")))
+    body = evidence(s, bad, pending(s), URL, CONFIG.repos, patches=DIGEST, moved={"formats": "v1.17.1"})
+    assert "does not hold" in body
+
+
 def test_a_proof_of_other_commits_does_not_hold():
     planned = tuple(replace(p, commit="b" * 40) for p in plan())
     text = render(Proof(planned, checks(planned), {}))

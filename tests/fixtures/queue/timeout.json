@@ -1,0 +1,72 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 8,
+        "state": "OPEN",
+        "merged": false,
+        "mergeable": "MERGEABLE",
+        "headRefOid": "53f20d4cc854d49cd3f63c105045541c296ea6ef",
+        "isInMergeQueue": false,
+        "mergeCommit": null,
+        "mergeQueueEntry": null,
+        "timelineItems": {
+          "nodes": [
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-19T10:55:30Z",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-19T10:56:03Z",
+              "reason": "manual",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              },
+              "beforeCommit": null
+            },
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-19T10:57:14Z",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-19T11:00:36Z",
+              "reason": "failed_checks",
+              "actor": {
+                "login": "github-merge-queue"
+              },
+              "beforeCommit": {
+                "oid": "ec870816319299c81bceed4ff9a99e2d965414cd"
+              }
+            },
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-19T11:00:38Z",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-19T11:35:42Z",
+              "reason": "checks_timed_out",
+              "actor": {
+                "login": "github-merge-queue"
+              },
+              "beforeCommit": {
+                "oid": "9de09c4af4cfcf03ca589737eb0e369b939f5aec"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -2,15 +2,18 @@ name: fix
 
 # One round of a set of fixes:
 #
-#   admit -> write -> build -> prove -> proof -> push-1 -> lock-1 -> push-2 -> lock-2 -> push-3
+#   admit -> write -> prove (prove.yml) -> push-1 -> lock-1 -> push-2 -> lock-2 -> push-3
 #         -> evidence, tell -> finish
-#   admit -> refuse -> refused (a feature request of a Rust repo: handed over, no round)
+#   admit -> refuse -> refused (a feature request of a Rust repo, or a conflict with master that
+#         no file can show: handed over, no round)
+#   admit -> prove -> push-1 ... -> finish (an update: the last patches on the newest master, as
+#         GitHub cannot merge a PR of the set; scan.yml starts it, and Claude does not run)
 #
 # Four kinds of job never meet. Claude (write) has its login and a token that only reads.
 # The code of a fix is built and run only where there is no secret and no permission
-# (build, prove, lock-N). The PR App's key (push-N, evidence, tell, refuse) runs no AI and no code
+# (prove.yml, lock-N). The PR App's key (push-N, evidence, tell, refuse) runs no AI and no code
 # of a fix. The token that asks Codex is only in review.yml. Jobs with the token of the
-# workflow (admit, proof, finish, refused) run neither AI nor code of a fix; `admit` also has the App's
+# workflow (admit, finish, refused) run neither AI nor code of a fix; `admit` also has the App's
 # key for one token that only reads Actions (the logs of CI). What a job gets from
 # another one is checked by `bugpipe`.
 #
@@ -34,6 +37,10 @@ on:
         description: Only show what would be pushed
         type: boolean
         default: true
+      update:
+        description: Only for scan.yml. No round, but the newest master for the PRs of the set
+        type: boolean
+        default: false
 
 run-name: fix ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}
 
@@ -68,6 +75,13 @@ jobs:
       started: ${{ steps.admit.outputs.started }}
       wheels: ${{ steps.admit.outputs.wheels }}
       refused: ${{ steps.admit.outputs.refused }}
+      refusal: ${{ steps.admit.outputs.refusal }} # rust-feature or conflict
+      # `true` for an update. Then `admit` made the artifact `fix`, and these are what `write` says
+      # for a round.
+      update: ${{ steps.admit.outputs.update }}
+      size: ${{ steps.admit.outputs.size }}
+      checks: ${{ steps.admit.outputs.checks }}
+      build: ${{ steps.admit.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,15 +114,24 @@ jobs:
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
           MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+          UPDATE_FLAG: ${{ inputs.update && '--update' || '' }}
         run: |
           uv run --no-sync --project bug-pipeline bugpipe fix-admit --repo "$REPO" --number "$NUMBER" \
             --out "$RUNNER_TEMP/input" --wheels "$RUNNER_TEMP/wheels" --login "$BOT_LOGIN" \
-            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+            --round "$RUNNER_TEMP/round" \
+            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"} ${UPDATE_FLAG:+"$UPDATE_FLAG"}
       - if: steps.admit.outputs.start == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: input
           path: ${{ runner.temp }}/input
+          if-no-files-found: error
+          retention-days: 30
+      - if: steps.admit.outputs.update == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix
+          path: ${{ runner.temp }}/round
           if-no-files-found: error
           retention-days: 30
       # A feature request of a Rust repo gets no round: `refuse` hands it over.
@@ -130,7 +153,7 @@ jobs:
   # Claude writes the fix in source/, in its sandbox, with a token that only reads.
   write:
     needs: admit
-    if: needs.admit.outputs.start == 'true'
+    if: needs.admit.outputs.start == 'true' && needs.admit.outputs.update != 'true'
     runs-on: ubuntu-24.04
     # 20 minutes to prepare, 150 for Claude, and the checks.
     timeout-minutes: 190
@@ -234,155 +257,24 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The wheels of polars-bio without the fix and with it. No secret, no permission.
-  build:
-    needs: write
-    if: needs.write.outputs.result == 'fix' && needs.write.outputs.wheels == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [start, fix]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: bug-pipeline
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fix
-          path: round
-      # A build of wheels.yml for the same commits is taken as it is.
-      - name: Get the wheels of wheels.yml
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: input-wheels
-          path: wheels
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Build the wheel
-        env:
-          SIDE: ${{ matrix.side }}
-        run: |
-          bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" sources
-          mkdir -p wheels
-          bug-pipeline/scripts/build_wheel.sh sources "wheel/$SIDE" wheels
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.side }}
-          path: wheel
-          if-no-files-found: error
-          retention-days: 7
-
-  # One job for each check of the proof: the script and each new test, without the fix and
-  # with it. No secret, no permission.
+  # build, prove and proof: the wheels and the checks, without any secret or permission.
   prove:
-    needs: [write, build]
-    if: >-
-      !cancelled() && needs.write.outputs.result == 'fix' &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.check.kind == 'python' && 40 || 90 }}
+    needs: [admit, write]
+    if: "!cancelled() && (needs.write.outputs.result == 'fix' || needs.admit.outputs.update == 'true')"
     permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        check: ${{ fromJSON(needs.write.outputs.checks) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: bug-pipeline
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fix
-          path: round
-      - if: needs.write.outputs.wheels == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: wheel-${{ matrix.check.side }}
-          path: prepared/wheels
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Get the sources
-        env:
-          SIDE: ${{ matrix.check.side }}
-        run: bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" "prepared/$SIDE"
-      - if: matrix.check.kind == 'script'
-        name: Run the script of the report
-        env:
-          SIDE: ${{ matrix.check.side }}
-          FOLDER: ${{ matrix.check.folder }}
-          REPO: ${{ matrix.check.repo }}
-          CRATE: ${{ matrix.check.crate }}
-          REPEAT: ${{ matrix.check.repeat }}
-        run: bug-pipeline/scripts/reproduce.sh "$SIDE" prepared round/read "runs/$FOLDER"
-      - if: matrix.check.kind != 'script'
-        name: Run the new test
-        env:
-          SIDE: ${{ matrix.check.side }}
-          FOLDER: ${{ matrix.check.folder }}
-          TEST_REPO: ${{ matrix.check.repo }}
-          TEST_KIND: ${{ matrix.check.kind }}
-          TEST_CRATE: ${{ matrix.check.crate }}
-          TEST_FILE: ${{ matrix.check.test_file }}
-          TEST_NAME: ${{ matrix.check.name }}
-        run: bug-pipeline/scripts/run_new_test.sh "$SIDE" prepared "runs/$FOLDER"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: run-${{ matrix.check.folder }}
-          path: runs
-          if-no-files-found: error
-          retention-days: 30
-
-  # Whether the proof holds. Reads the outputs as data. No permission.
-  proof:
-    needs: [write, prove]
-    if: "!cancelled() && needs.write.outputs.result == 'fix'"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions: {}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: bug-pipeline
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-      # On its own, because it builds the package and no token may be around then.
-      - name: Install bugpipe
-        run: uv sync --locked --no-dev --project bug-pipeline
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fix
-          path: round
-      # A check without its artifact is missing, and the proof does not hold.
-      - continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: run-*
-          merge-multiple: true
-          path: proof/runs
-      - id: proof
-        name: Collect the proof
-        run: uv run --no-sync --project bug-pipeline bugpipe fix-proof --plan round/plan.json --runs proof/runs --out proof
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: proof
-          path: proof
-          if-no-files-found: error
-          retention-days: 30
+    uses: ./.github/workflows/prove.yml
+    with:
+      wheels: ${{ needs.write.outputs.wheels == 'true' || needs.admit.outputs.build == 'true' }}
+      checks: ${{ needs.write.outputs.checks || needs.admit.outputs.checks }}
 
   # The pushes, in stages: a repo that pins another one needs its Cargo.lock first, and cargo
   # runs only in a job without a secret (lock-N). Also when the proof does not hold: the PRs
   # then show why, and the next round gets it as a finding.
   push-1:
-    needs: [write, proof]
-    if: "!cancelled() && !inputs.dry_run && needs.write.outputs.result == 'fix'"
+    needs: [admit, write, prove]
+    if: >-
+      !cancelled() && !inputs.dry_run &&
+      (needs.write.outputs.result == 'fix' || needs.admit.outputs.update == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions: {}
@@ -432,8 +324,11 @@ jobs:
           retention-days: 30
 
   lock-1:
-    needs: push-1
-    if: needs.push-1.outputs.lock != ''
+    needs: [admit, push-1]
+    # In an update `write` is skipped, and success() counts that as no success.
+    if: >-
+      !cancelled() && needs.push-1.outputs.lock != '' &&
+      (success() || needs.admit.outputs.update == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
@@ -520,8 +415,10 @@ jobs:
           retention-days: 30
 
   lock-2:
-    needs: push-2
-    if: needs.push-2.outputs.lock != ''
+    needs: [admit, push-2]
+    if: >-
+      !cancelled() && needs.push-2.outputs.lock != '' &&
+      (success() || needs.admit.outputs.update == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
@@ -609,9 +506,9 @@ jobs:
 
   # The comment with the proof on each PR, after the last push.
   evidence:
-    needs: [proof, push-1, push-2, push-3]
+    needs: [prove, push-1, push-2, push-3]
     if: >-
-      !cancelled() && needs.proof.result == 'success' &&
+      !cancelled() && needs.prove.outputs.proof == 'success' &&
       (needs.push-1.result == 'success' && needs.push-1.outputs.lock == '' ||
       needs.push-2.result == 'success' && needs.push-2.outputs.lock == '' ||
       needs.push-3.result == 'success' && needs.push-3.outputs.lock == '')
@@ -739,8 +636,9 @@ jobs:
       - name: Hand the issue over
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          REFUSAL: ${{ needs.admit.outputs.refusal }}
         run: |
-          uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result rust-feature \
+          uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result "$REFUSAL" \
             --login "$BOT_LOGIN"
 
   # After `refuse`, so that the label goes first: if it failed, the set waits and is tried again in 6 hours.
@@ -773,7 +671,7 @@ jobs:
 
   # Also after a failure or a cancelled run, so that the set goes on.
   finish:
-    needs: [admit, write, proof, push-1, push-2, push-3, evidence, tell]
+    needs: [admit, write, prove, push-1, push-2, push-3, evidence, tell]
     if: always() && !inputs.dry_run && needs.admit.outputs.start == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -808,9 +706,10 @@ jobs:
           STARTED: ${{ needs.admit.outputs.started }}
           # Without an answer of Claude the set waits, and no round is counted as failed.
           RESULT: >-
-            ${{ needs.write.result == 'success' && needs.write.outputs.result ||
+            ${{ needs.admit.outputs.update == 'true' && 'fix' ||
+            needs.write.result == 'success' && needs.write.outputs.result ||
             needs.write.outputs.waiting == 'true' && 'waiting' || 'failed' }}
-          SIZE: ${{ needs.write.outputs.size }}
+          SIZE: ${{ needs.write.outputs.size || needs.admit.outputs.size }}
           TOLD: ${{ needs.tell.outputs.told }}
         run: |
           mkdir -p heads proof

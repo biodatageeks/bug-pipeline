@@ -16,8 +16,10 @@ import pytest
 
 from bugpipe.cli import CONFIG_FILE
 from bugpipe.codex import answer_marker
+from bugpipe.comment import DISCLAIMER
 from bugpipe.config import load_config
 from bugpipe.fix_answer import FixAnswer, PrText, Reply
+from bugpipe.github import GhError, api
 from bugpipe.patch import InvalidPatch
 from bugpipe.proof import patch_digest
 from bugpipe.pulls import (
@@ -26,6 +28,7 @@ from bugpipe.pulls import (
     HeadMoved,
     InvalidLock,
     NeedsLock,
+    PublishError,
     Pulls,
     check_lock,
     hand_over_text,
@@ -38,7 +41,7 @@ from bugpipe.pulls import (
 from bugpipe.repin import repin
 from bugpipe.reviews import Finding
 from bugpipe.sets import FixSet, new_set, to_json
-from fake_gh import FakeGh, pages
+from fake_gh import FakeGh, http_error, pages
 from source_repo import TAKE_PATCH, git, git_env
 
 CONFIG = load_config(CONFIG_FILE)
@@ -134,6 +137,11 @@ class Hub(FakeGh):
         self.review_comments = {}  # (repo, number) -> comments on lines
         self.ids = iter(range(1000, 100_000))
         self.poster = LOGIN
+        self.tags = {}  # (repo, tag) -> its commit
+        self.off_master = set()  # commits that are not in the history of master
+        self.refuse_label = False
+        self.label_events = {}  # (repo, number) -> events of labels, as in REST
+        self.removed = []  # (repo, number, label)
 
     def answer(self, method, path, payload):
         if path == "graphql":
@@ -150,6 +158,10 @@ class Hub(FakeGh):
         repo, rest = self.short[m[1]], m[2]
         if (method, rest) == ("GET", ""):
             return {"default_branch": "master"}
+        if method == "GET" and (found := re.fullmatch(r"/git/ref/tags/(.+)", rest)):
+            return {"object": {"type": "commit", "sha": self.tags[repo, found[1]]}}
+        if method == "GET" and (found := re.fullmatch(r"/compare/([0-9a-f]{40})\.\.\.master\?per_page=1", rest)):
+            return {"status": "diverged" if found[1] in self.off_master else "ahead"}
         if method == "GET" and rest.startswith("/pulls?"):
             query = parse_qs(urlsplit(path).query)
             owner, _, ref = query["head"][0].partition(":")
@@ -160,14 +172,22 @@ class Hub(FakeGh):
             ]  # fmt: skip
         if (method, rest) == ("POST", "/pulls"):
             n = 100 + sum(r == repo for r, _ in self.pulls)
-            assert payload["draft"] is True and payload["base"] == "master"
+            # Only the bump is no draft: nobody has to finish it.
+            assert payload["draft"] is (payload["head"] != "pipeline/bump-formats") and payload["base"] == "master"
             self.pulls[repo, n] = {
-                "number": n, "node_id": f"PR_{repo}_{n}", "state": "open", "draft": True,
+                "number": n, "node_id": f"PR_{repo}_{n}", "state": "open", "draft": payload["draft"],
                 "title": payload["title"], "body": payload["body"],
-                "head": {"ref": payload["head"], "repo": {"full_name": m[1]}},
+                "head": {"ref": payload["head"], "repo": {"full_name": m[1]}}, "base": {"ref": payload["base"]},
                 "user": {"login": self.poster},
             }  # fmt: skip
             return self.pulls[repo, n]
+        if method == "GET" and (found := re.fullmatch(r"/issues/(\d+)/events\?per_page=100", rest)):
+            return pages(self.label_events.get((repo, int(found[1])), []))
+        if method == "DELETE" and (found := re.fullmatch(r"/issues/(\d+)/labels/(.+)", rest)):
+            if self.refuse_label:
+                return http_error(502, "Bad Gateway")
+            self.removed.append((repo, int(found[1]), found[2]))
+            return []
         if found := re.fullmatch(r"/pulls/(\d+)", rest):
             pr = self.pulls[repo, int(found[1])]
             if method == "PATCH":
@@ -538,6 +558,33 @@ def test_a_retry_adopts_the_push_of_an_earlier_run_that_was_never_recorded(world
     assert world.record()["heads"] == {"polars-bio": head} and world.record()["complete"]
 
 
+def test_a_base_that_is_not_on_master_is_refused_before_anything_is_written(world):
+    s = a_set(world)
+    patches = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"])}
+    world.hub.off_master.add(s.base["polars-bio"])
+    with pytest.raises(PublishError, match="starting point in polars-bio is not on its master"):
+        publish(world, s, answer(patches), patches)
+    assert world.pushes() == [] and not world.hub.pulls and not world.hub.comments
+
+
+def test_no_answer_about_the_base_is_no_refusal(world, monkeypatch):
+    s = a_set(world)
+    patches = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"])}
+    real = api
+
+    def down(runner, method, path, *a, **kw):
+        if "/compare/" in path:
+            raise GhError(1, "compare", 502)
+        return real(runner, method, path, *a, **kw)
+
+    monkeypatch.setattr("bugpipe.pulls.api", down)
+    with pytest.raises(GhError):
+        publish(world, s, answer(patches), patches)
+    assert world.pushes() == []
+    monkeypatch.undo()  # the next run of the same set works
+    assert publish(world, s, answer(patches), patches).heads["polars-bio"] == world.head("polars-bio")
+
+
 def test_unrecorded_pushes_in_repos_that_pin_each_other_are_adopted_across_the_lockfile_stages(world):
     """Each stage of the retry sees its own commit on top of the lost one, and pushes nothing twice."""
     s, _, _, lost = round_one(world)
@@ -807,7 +854,12 @@ def test_texts_of_the_set_say_how_to_go_on(world):
     ready = ready_text(replace(done, status="full_ci"), CONFIG)
     assert ready.startswith(set_marker("announce_ready-1")) and "approved:merge" not in ready
     assert "merges them by hand" in ready
+    assert ready.endswith("A maintainer reviews them and merges them by hand, in this order.\n\n" + DISCLAIMER + "\n")
     assert_inert(ready)
+    # Only with landing on, the label is offered.
+    offered = ready_text(replace(done, status="full_ci"), CONFIG, landing=True)
+    assert "adds the label `approved:merge` to the first one, or merges them by hand, in this order." in offered
+    assert_inert(offered)
     before = len(world.hub.comments["polars-bio", 7])
     assert set_comment(world.pulls(), done, "hand_over-1", hand)
     assert not set_comment(world.pulls(), done, "hand_over-1", hand)
@@ -939,7 +991,7 @@ def test_a_push_that_stops_half_way_is_the_pipeline_s_and_the_next_round_pushes_
         publish_set(world.pulls(), s, answer(patches), patches)
     first = world.head("formats")
     pushed = loop.read_heads(world.root / "heads.json", s)
-    assert pushed == loop.Pushed({"formats": 100}, {"formats": first}, pushed.digest, complete=False)
+    assert pushed == loop.Pushed({"formats": 100}, {"formats": first}, pushed.digest, complete=False, base=dict(world.base))
     # As fix-finish records it: a proof never counts for a round that was not pushed in full.
     (s,) = finish_fix(
         [s], "polars-bio", 7, started=s.started, run=9, result="fix", record=(pushed.prs, pushed.heads),

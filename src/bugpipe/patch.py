@@ -18,7 +18,7 @@ import tempfile
 import tomllib
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -359,6 +359,32 @@ def _added_lines(data: bytes) -> dict[str, list[str]]:
             line[1:].decode("utf-8", "replace") for line in hunks.split(b"\n") if line.startswith(b"+")
         ]
     return out
+
+
+# `git merge` writes these, each with seven signs.
+_MARK = re.compile(r"(?:<{7}|>{7}|\|{7})(?: |$)|={7}\r?$")
+_PLAIN = re.compile(r"[^A-Za-z0-9._+/-]")
+
+
+def conflict_name(repo: str, path: str) -> str:
+    """A file with a conflict, as a set keeps it. The name is text of the repo: what is not in a
+    usual name becomes a `?`, so that it means nothing in a prompt or a comment."""
+    return f"{repo} {_PLAIN.sub('?', path)[:200]}"
+
+
+def has_marks(content: bytes) -> bool:
+    """Whether git has written a whole conflict into the text."""
+    if _is_binary(content):
+        return False
+    found = {line[:7] for line in content.decode("utf-8", "replace").split("\n") if _MARK.match(line)}
+    return {"<" * 7, "=" * 7, ">" * 7} <= found
+
+
+def check_markers(repo: str, patch: bytes, conflicts: Sequence[str]) -> None:
+    """Raises InvalidPatch if a file that had conflict marks, see `conflict_name`, still has one."""
+    for path, lines in _added_lines(patch).items():
+        if conflict_name(repo, path) in conflicts and any(_MARK.match(line) for line in lines):
+            raise InvalidPatch(f"there are still conflict marks in {conflict_name(repo, path)}")
 
 
 def _check_case(names: list[str], new: set[str]) -> None:

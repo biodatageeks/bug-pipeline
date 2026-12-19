@@ -15,6 +15,9 @@ A run may push and then end without its record, so the set does not know its com
 commits are the App's, with the trailers of the set: the next push adopts them, and pushes on
 top of them. Any other commit on the branch stops the round with HeadMoved.
 
+When upstream has made its release, `push_landing` merges master into the next PR and moves
+its pins to the tag, without a new review. So it proves that nothing else changes.
+
 Command line, for the job with the key:
 
     python -m bugpipe.pulls push --set set.json --answer fix.json --patches <dir> \\
@@ -23,6 +26,13 @@ Command line, for the job with the key:
 Writes `lock=<repo>` (the next lockfile, empty when the round is published) to the step
 outputs, `moved=<repo>` before it fails on somebody else's commit, and heads.json after
 every push: keep it as an artifact.
+
+    python -m bugpipe.pulls land --set set.json --repo <repo> --master <commit> --pins <json> \\
+        --lock <repo>.lock.patch --out <dir> --login <app> --work <dir> [--dry-run]
+
+Pushes the landing commit of the PR in <repo>: that commit of master, and the tags in <json>.
+Writes <dir>/heads.json after the push, or <dir>/problem.txt if a person has to
+decide. With neither, a later run may work.
 """
 
 import argparse
@@ -32,6 +42,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -39,14 +50,18 @@ from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import quote
 
+from bugpipe import bump, cargo_lock
+from bugpipe import merge_tree as merging
 from bugpipe.codex import Answer, answer_marker
-from bugpipe.comment import DISCLAIMER
+from bugpipe.comment import DISCLAIMER, block, clean_output, fit
 from bugpipe.config import Config, load_config
 from bugpipe.fix_answer import FixAnswer, free_text, parse_fix, render_pr_body
 from bugpipe.github import GhError, GitHub, Runner, WrongLogin, _run, api, run_gh
-from bugpipe.patch import InvalidPatch, check_patch
+from bugpipe.merge_checks import BASE
+from bugpipe.merge_tree import is_manifest as _is_manifest
+from bugpipe.patch import _DIFF, InvalidPatch, check_markers, check_patch
 from bugpipe.cargo_graph import _CRATE_PREFIX
-from bugpipe.repin import _PIN, REPOS, _dependency_lines, repin
+from bugpipe.repin import _PIN, _RELEASE, _TAG, REPOS, _dependency_lines, newer_tag, repin
 from bugpipe.proof import patch_digest
 from bugpipe.reviews import Finding
 from bugpipe.sets import FixSet, branch, comment_key, from_json
@@ -60,10 +75,16 @@ CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 PR_MARKER = "<!-- bug-pipeline:pr -->"
 SET_TRAILER = "Bug-pipeline-set"
 ROUND_TRAILER = "Bug-pipeline-round"
+BASE_TRAILER = "Bug-pipeline-base"  # the commit of master that a commit of a round merges
+LAND_TRAILER = "Bug-pipeline-landing"  # one line for each repo that the commit pins by tag
+BUMP_TRAILER = "Bug-pipeline-bump"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 # The most commits of the pipeline that a branch may have above the set's record. A run pushes
 # one to a repo, and after FAILURES_TO_GIVE_UP runs that failed, a person decides.
 _UNRECORDED = 10
+
+# The depth that git takes for a whole history.
+_ALL = 2**31 - 1
 
 # Characters of Claude's texts.
 REASON_BUDGET = 3_000
@@ -84,13 +105,22 @@ mutation($id: ID!) {
 
 
 class HeadMoved(Exception):
-    """Somebody else pushed to a branch of the set, or made it. Nothing was pushed after that."""
+    """Somebody else pushed to a branch of the set or the bump, or made it. Nothing was pushed after that."""
 
-    def __init__(self, repo: str, found: str | None) -> None:
+    def __init__(self, repo: str, found: str | None, whose: str = "set") -> None:
         self.repo = repo
         self.found = found
         what = "somebody else pushed to" if found else "somebody else deleted"
-        super().__init__(f"{what} the branch of the set in {repo}")
+        super().__init__(f"{what} the branch of the {whose} in {repo}")
+
+
+class AlreadyThere(Exception):
+    """Master pins the release of the bump already, or a newer one. `left`: the open PR and the
+    commit of an earlier run, if there is one."""
+
+    def __init__(self, tag: str, left: tuple[int, str] | None) -> None:
+        self.left = left
+        super().__init__(f"{BASE} of {bump.REPO} has the pins of {tag} already")
 
 
 class NeedsLock(Exception):
@@ -112,6 +142,16 @@ class InvalidLock(InvalidPatch):
 
 class PublishError(Exception):
     """The set cannot be published as it is. The message is safe to print."""
+
+
+class LandConflict(PublishError):
+    """Master and the PR changed the same place in `paths`: a person has to decide. The message
+    has no path, because a name in the repo is text of others."""
+
+    def __init__(self, repo: str, paths: Sequence[str]) -> None:
+        self.repo = repo
+        self.paths = list(paths)
+        super().__init__(f"the PR in {repo} conflicts with master, files: {len(self.paths)}")
 
 
 class GitError(Exception):
@@ -182,6 +222,18 @@ class _Git:
         if wanted:
             self._git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", self.url, *wanted)
 
+    def history(self, *commits: str) -> None:
+        """Fetch the commits with all that is below them, also where `fetch` got only the top."""
+        args = ("--quiet", "--no-tags", "--no-write-fetch-head", f"--depth={_ALL}")
+        self._git("fetch", *args, self.url, *dict.fromkeys(commits))
+
+    def diff(self, start: str, end: str, *paths: str) -> bytes:
+        """From commit to commit, as take_patch.sh writes a patch."""
+        return self._git("diff", *_DIFF, start, end, "--", *paths).stdout
+
+    def is_below(self, commit: str, top: str) -> bool:
+        return self._git("merge-base", "--is-ancestor", commit, top, check=False).returncode == 0
+
     def has(self, commit: str) -> bool:
         return self._git("cat-file", "-e", f"{commit}^{{commit}}", check=False).returncode == 0
 
@@ -208,6 +260,9 @@ class _Git:
                 raise refused("git cannot apply a patch to the starting point")
         return self._out("write-tree")
 
+    def blob(self, sha: str) -> bytes:
+        return self._git("cat-file", "blob", sha).stdout
+
     def read(self, tree: str, path: str) -> str | None:
         found = self._git("ls-tree", "-z", tree, "--", path).stdout.decode().rstrip("\0")
         if not found:
@@ -224,12 +279,15 @@ class _Git:
         out = self._git("diff-tree", "-r", "-z", "--name-only", "--no-renames", a, b).stdout.decode()
         return [p for p in out.split("\0") if p]
 
-    def commit(self, tree: str, parent: str, message: str, name: str, email: str) -> str:
+    def commit(
+        self, tree: str, parent: str, message: str, name: str, email: str, merged: str | None = None
+    ) -> str:
         who = {
             "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
             "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
         }  # fmt: skip
-        return self._out("commit-tree", tree, "-p", parent, "-F", "-", stdin=message.encode(), env=who)
+        parents = ("-p", parent, "-p", merged) if merged else ("-p", parent)
+        return self._out("commit-tree", tree, *parents, "-F", "-", stdin=message.encode(), env=who)
 
     def push(self, commit: str, name: str, expected: str | None) -> bool:
         """Push only if the branch is still at `expected`, or does not exist for None."""
@@ -300,10 +358,10 @@ class Pulls:
         head = quote(f"{owner}:{name}", safe="")
         return api(self.runner, "GET", f"repos/{self._full(repo)}/pulls?head={head}&state=open&per_page=100")
 
-    def open_pull(self, repo: str, name: str, title: str, body: str) -> int:
-        """Open a draft. Never tried again: after an error, the next try looks for it first."""
+    def open_pull(self, repo: str, name: str, title: str, body: str, draft: bool = True) -> int:
+        """Open a PR to the default branch. Never tried again: after an error, the next try looks for it first."""
         start = api(self.runner, "GET", f"repos/{self._full(repo)}")["default_branch"]
-        payload = {"title": title, "head": name, "base": start, "body": body, "draft": True}
+        payload = {"title": title, "head": name, "base": start, "body": body, "draft": draft}
         posted = api(self.runner, "POST", f"repos/{self._full(repo)}/pulls", payload)
         self._own(posted)
         return int(posted["number"])
@@ -345,8 +403,15 @@ def publish_set(
     patches: Mapping[str, Path],
     locks: Mapping[str, Path] | None = None,
     findings: Sequence[Finding] = (),
+    *,
+    index: cargo_lock.Index = cargo_lock.crates_index,
 ) -> FixSet:
     """Push the patches of this round, open or edit the PRs, and answer Codex.
+
+    A branch that does not have the set's starting point yet gets it as the second parent of the
+    commit: so the PR is up to date with that commit of master. Its content is the starting point
+    with the patch, as always. If the set is updating, no AI has seen the result, so each tree must
+    also be the merge of the branch with the starting point, as git makes it here.
 
     `patches` has the checked patch of every repo of the set, against its starting point.
     `locks` has the patches of scripts/lock_pins.sh, `findings` the open findings that the
@@ -369,10 +434,16 @@ def publish_set(
     # pipeline's own, pushed by a run whose end was not recorded (or by an earlier call).
     found, unrecorded = {}, {}
     for r in repos:
+        _check_base(gh, r, s.base[r])
         git = gh.git(r)
         found[r] = git.remote_head(name)
         git.fetch(s.base[r], s.heads.get(r), found[r])
         unrecorded[r] = _check_remote(git, s, r, found[r], gh.identity())
+        # A round is the starting point with its patch. On top of a landing commit, that tree
+        # would take back what master got since.
+        if any(_pins_tags(git.commit_of(c)) for c in (*unrecorded[r], s.heads.get(r)) if c):
+            raise PublishError(f"the PR in {r} was brought up to date with master, so no fix round can go on from it")
+    merged = {r: _to_merge(gh.git(r), s, r, found[r], unrecorded[r]) for r in repos}
     # The patches, checked again as the write job did.
     trees = {}
     for r in repos:
@@ -382,6 +453,9 @@ def publish_set(
         trees[r] = git.build(s.base[r], [data[r]])
         if trees[r] != facts.tree:
             raise InvalidPatch("the patch gives another tree than when it was checked")
+        check_markers(r, data[r], s.conflicts)
+        if s.updating:
+            _check_update(git, r, found[r], s.base[r], trees[r])
 
     # Before the push, so that a review of the new commits sees the answers.
     _answer(gh, s, answer, findings)
@@ -393,7 +467,7 @@ def publish_set(
     for r in repos:
         # Codex looks again only at a new commit, so a reply moves too. An adopted repo gets
         # another head than the record has, so those that pin it move with it.
-        if r not in same or r in replied or unrecorded[r] or any(e in moving for e in _pinned(r, repos)):
+        if r not in same or merged[r] or r in replied or unrecorded[r] or any(e in moving for e in _pinned(r, repos)):
             moving.append(r)
     if not moving:
         # Every round pushes, or the reviews would still be those of the last one. The last
@@ -407,7 +481,7 @@ def publish_set(
         if r in moving:
             pins = {e: heads[e] for e in _pinned(r, repos)}
             tree = trees[r]
-            if r in same and not any(e in moving for e in pins):
+            if r in same and not merged[r] and not any(e in moving for e in pins):
                 tree = git.commit_of(s.heads[r]).tree  # an empty commit: the pins stay as they are
             elif pins:
                 if r not in locks:
@@ -415,13 +489,16 @@ def publish_set(
                     _record(gh, done, digest, lock=r, pins=pins)
                     raise NeedsLock(r, pins, done)
                 tree = _with_lock(git, trees[r], s.base[r], data[r], locks[r].read_bytes(), pins)
+                if merged[r]:
+                    _check_merged_lock(git, trees[r], tree, index)
             # On the branch as it is: the record's head, or the pipeline's commits above it.
             parent = found[r] or s.base[r]
             had = git.commit_of(earlier) if earlier else None
-            if had and had.tree == tree and _of_this_round(had.message, s):
+            if had and not merged[r] and had.tree == tree and _of_this_round(had.message, s):
                 heads[r] = earlier  # this round's content is there already
             else:
-                commit = git.commit(tree, parent, _message(s, answer.prs[r].title), *gh.identity())
+                message = _message(s, answer.prs[r].title, merged[r])
+                commit = git.commit(tree, parent, message, *gh.identity(), merged=merged[r])
                 if not git.push(commit, name, found[r]):
                     now = git.remote_head(name)
                     if now != found[r]:
@@ -450,9 +527,75 @@ def _pinned(repo: str, repos: Sequence[str]) -> list[str]:
     return [e for e in _PINS[repo] if e in repos]
 
 
-def _message(s: FixSet, title: str) -> str:
+def _message(s: FixSet, title: str, merged: str | None = None) -> str:
     # No number of an issue: every push would be listed on the issue.
-    return f"{title}\n\n{SET_TRAILER}: {s.issue_repo} {s.number}\n{ROUND_TRAILER}: {s.round}\n"
+    base = f"{BASE_TRAILER}: {merged}\n" if merged else ""
+    return f"{title}\n\n{SET_TRAILER}: {s.issue_repo} {s.number}\n{ROUND_TRAILER}: {s.round}\n{base}"
+
+
+def _merges(had: _Commit) -> str | None:
+    """The commit of master that a commit of a round merged, as `_message` names it."""
+    start = f"{BASE_TRAILER}: "
+    named = [x.removeprefix(start) for x in had.message.splitlines() if x.startswith(start)]
+    return named[0] if len(had.parents) == 2 and named == [had.parents[1]] else None
+
+
+def _check_base(gh: Pulls, repo: str, base: str) -> None:
+    """That the starting point is on master. It comes from an artifact and is merged into the branch,
+    and Claude's review shows only what differs from it. Without an answer of GitHub this raises
+    GhError, which is no refusal: the next run asks again. 1 call."""
+    path = f"repos/{gh.config.repos[repo]}/compare/{base}...master?per_page=1"
+    if api(gh.runner, "GET", path)["status"] not in ("ahead", "identical"):
+        raise PublishError(f"the starting point in {repo} is not on its master")
+
+
+def _to_merge(git: _Git, s: FixSet, repo: str, found: str | None, unrecorded: Sequence[str]) -> str | None:
+    """The set's starting point if the branch does not have it yet.
+
+    The other way round, what the branch has of master must be below the starting point: else the
+    tree of the round would take back what master got since. That happens if an update was pushed
+    and its record was lost.
+    """
+    if found is None:
+        return None
+    base = s.base[repo]
+    had = [m for c in dict.fromkeys((*unrecorded, s.heads.get(repo))) if c and (m := _merges(git.commit_of(c)))]
+    git.history(found, base, *had)
+    if not all(git.is_below(m, base) for m in had):
+        raise PublishError(f"the PR in {repo} has a newer master than this round starts from")
+    return None if git.is_below(base, found) else base
+
+
+def _check_update(git: _Git, repo: str, head: str | None, base: str, tree: str) -> None:
+    """That the tree is the merge of the branch with the starting point. Manifests and the lockfile
+    may differ, as the branch has the pins of the set: `check_patch` and the lock checks see to them."""
+    if head is None:
+        raise PublishError(f"there is no branch to update in {repo}")
+    made, paths = merge_tree(git, head, base)
+    if any(not merging.is_masters(p) for p in paths):
+        raise PublishError(f"the update in {repo} is no clean merge with master")
+    ours, theirs = merging.entries(git._git, made), merging.entries(git._git, tree)
+    if any(ours.get(p) != theirs.get(p) and not merging.is_masters(p) for p in ours.keys() | theirs.keys()):
+        raise PublishError(f"the update in {repo} is not the merge with master")
+
+
+def _check_merged_lock(git: _Git, before: str, after: str, index: cargo_lock.Index) -> None:
+    """What a landing asks of a lockfile beside `check_lock`. `before` has that of master."""
+    old, new = git.read(before, "Cargo.lock"), git.read(after, "Cargo.lock")
+    if old is None or new is None:
+        return
+    try:
+        cargo_lock.check_form(old, new)
+        for wait in (15, 30, None):
+            try:
+                cargo_lock.check_crates(old, new, index)
+                break
+            except cargo_lock.NoIndex:  # it says nothing about the lockfile
+                if wait is None:
+                    raise
+                time.sleep(wait)
+    except cargo_lock.BadLock as e:
+        raise InvalidLock(str(e)) from None
 
 
 def _of_this_round(message: str, s: FixSet) -> bool:
@@ -473,6 +616,31 @@ def _of_this_set(had: _Commit, s: FixSet, app: tuple[str, str]) -> bool:
         and re.fullmatch(r"[0-9]{1,4}", rounds[0]) is not None
         and 1 <= int(rounds[0]) <= s.round
     )
+
+
+def _landing_message(s: FixSet, tags: Mapping[str, str]) -> str:
+    pinned = [f"{r} {tags[r]}" for r in ORDER if r in tags]
+    trailers = [f"{SET_TRAILER}: {s.issue_repo} {s.number}", *(f"{LAND_TRAILER}: {x}" for x in pinned)]
+    return "\n".join([f"Merge master and pin {' and '.join(pinned)}", "", *trailers]) + "\n"
+
+
+def _landed_tags(had: _Commit) -> dict[str, str]:
+    """The tags in the trailers of a landing commit, or none if one has another form."""
+    start = f"{LAND_TRAILER}: "
+    pinned = [x.removeprefix(start).split(" ") for x in had.message.splitlines() if x.startswith(start)]
+    well_formed = all(len(x) == 2 and x[0] in REPOS and _TAG.fullmatch(x[1]) for x in pinned)
+    return {repo: tag for repo, tag in pinned} if well_formed else {}
+
+
+def _pins_tags(had: _Commit) -> bool:
+    """Whether it is a landing commit as `_landing_message` writes it: a merge, with the tags."""
+    return len(had.parents) == 2 and bool(_landed_tags(had))
+
+
+def _landed(had: _Commit, s: FixSet, app: tuple[str, str]) -> bool:
+    """Whether the pipeline made the commit to land this set."""
+    of_set = f"{SET_TRAILER}: {s.issue_repo} {s.number}" in had.message.splitlines()
+    return had.author == app and had.committer == app and of_set and _pins_tags(had)
 
 
 def _check_remote(git: _Git, s: FixSet, repo: str, found: str | None, app: tuple[str, str]) -> list[str]:
@@ -508,7 +676,9 @@ def own_commits(
         if len(chain) == _UNRECORDED:
             return []
         had = read(at)
-        if len(had.parents) != 1 or not _of_this_set(had, s, app):
+        # The first parent of a merge is the PR's head before it, the second is master's.
+        of_round = (len(had.parents) == 1 or _merges(had)) and _of_this_set(had, s, app)
+        if not of_round and not _landed(had, s, app):
             return []
         chain.append(at)
         at = had.parents[0]
@@ -538,10 +708,6 @@ def _unpinned(text: str, repos: Sequence[str]) -> str:
         for i in _dependency_lines(text, REPOS[repo]):
             lines[i] = _PIN.sub("pin", lines[i])
     return "".join(lines)
-
-
-def _is_manifest(path: str) -> bool:
-    return path == "Cargo.toml" or path.endswith("/Cargo.toml")
 
 
 def _changed(git: _Git, tree: str, head: str, pinned: Sequence[str]) -> bool:
@@ -588,8 +754,11 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 _DEPENDENCY = re.compile(r"(?P<name>\S+)(?: (?P<version>\S+))?(?: \((?P<source>.+)\))?")
 
 
-def check_lock(old: str, new: str, pins: Mapping[str, str]) -> None:
+def check_lock(
+    old: str, new: str, pins: Mapping[str, str], tags: Mapping[str, str] | None = None
+) -> None:
     """Cargo.lock may only change as `cargo update -p` of the crates of the pinned repos does.
+    `pins` has the commit of each repo, and `tags` the tag of those that are pinned by one.
 
     Upstream master can be ahead of the old pin, so the crates of a pinned repo may get new
     versions and new dependencies. What can be checked without cargo is checked here:
@@ -601,6 +770,9 @@ def check_lock(old: str, new: str, pins: Mapping[str, str]) -> None:
     """
     if not all(repo in REPOS and _COMMIT.fullmatch(sha) for repo, sha in pins.items()):
         raise ValueError("pins must name formats or functions and a commit")
+    tags = tags or {}
+    if not all(repo in pins and _TAG.fullmatch(tag) for repo, tag in tags.items()):
+        raise ValueError("tags must name a pinned repo and a tag")
     try:
         before, after = tomllib.loads(old), tomllib.loads(new)
     except ValueError:
@@ -608,7 +780,8 @@ def check_lock(old: str, new: str, pins: Mapping[str, str]) -> None:
     if {k: v for k, v in before.items() if k != "package"} != {k: v for k, v in after.items() if k != "package"}:
         raise InvalidLock("Cargo.lock changes more than its packages")
     urls = {repo: f"git+https://github.com/biodatageeks/{REPOS[repo]}.git" for repo in pins}
-    wanted = {repo: f"{urls[repo]}?rev={sha}#{sha}" for repo, sha in pins.items()}
+    ref = {repo: f"tag={tags[repo]}" if repo in tags else f"rev={sha}" for repo, sha in pins.items()}
+    wanted = {repo: f"{urls[repo]}?{ref[repo]}#{sha}" for repo, sha in pins.items()}
 
     def owner(package: dict[str, Any]) -> str | None:
         # By its source or by its name, as cargo_graph counts them: a copy from crates.io
@@ -748,7 +921,7 @@ def _answer(gh: Pulls, s: FixSet, answer: FixAnswer, findings: Sequence[Finding]
 
 
 def _record(
-    gh: Pulls, s: FixSet, digest: str, lock: str | None = None, pins: Mapping[str, str] | None = None, complete: bool = False
+    gh: Pulls, s: FixSet, digest: str | None, lock: str | None = None, pins: Mapping[str, str] | None = None, complete: bool = False
 ) -> None:
     """heads.json: what is pushed and opened so far, for the job that records the set."""
     if gh.record is None:
@@ -756,12 +929,343 @@ def _record(
     data = {
         "issue_repo": s.issue_repo, "number": s.number, "round": s.round,
         "prs": dict(s.prs), "heads": dict(s.heads), "lock": lock, "pins": dict(pins or {}),
-        "complete": complete, "digest": digest,
+        "complete": complete, "digest": digest, "base": dict(s.base),
     }  # fmt: skip
     gh.record.parent.mkdir(parents=True, exist_ok=True)
     temporary = gh.record.with_name(gh.record.name + ".new")
     temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     temporary.replace(gh.record)
+
+
+# --- landing: the pins move to a release tag ---
+
+_REGULAR = ("100644", "100755")  # the modes of a file that is no link
+_PATHS_SHOWN, _PATH_SHOWN = 20, 200  # of a conflict: files, and characters of each
+DIFF_SHOWN = 50_000  # characters of the diff of a dry run
+
+
+def merge_tree(git: _Git, head: str, master: str) -> tuple[str, list[str]]:
+    """The tree of the merge, and the paths with a conflict. Needs the history of both."""
+    try:
+        return merging.merge(git._git, head, master)
+    except merging.MergeError as e:
+        raise GitError(str(e)) from None
+
+
+def push_landing(
+    gh: Pulls, s: FixSet, repo: str, master: str, tags: Mapping[str, str], lock: bytes,
+    *, index: cargo_lock.Index = cargo_lock.crates_index, dry_run: bool = False,
+) -> str:  # fmt: skip
+    """Push the landing commit of the PR in `repo` and return it: `master` merged into the
+    set's head, with the pins of the repos in `tags` moved to these tags.
+
+    `lock` is the patch of scripts/land_merge.sh, from a job that ran cargo, so nothing of it is
+    trusted. Nobody reviews the commit, so the merge is computed again, and it is required that
+    - a conflict is in manifests and Cargo.lock only, which are master's (else LandConflict);
+    - the approved head had changed only pins in the manifests;
+    - `lock` moves exactly the pins, none of them back, and locks them as `check_lock` and
+      cargo_lock.py say; `index` asks crates.io.
+    Raises HeadMoved if the branch is not at the set's head. NoIndex, GitError and GhError say
+    nothing about the PR: a later call may work.
+
+    If the branch has a landing commit on top of the head, an earlier call pushed it and its
+    answer was lost. It passes the same checks, with its own tags and commit of master, and is
+    returned: nothing is pushed, also if master or the tag has moved on since. The same goes for a
+    head that is such a commit itself, with these tags and without a conflict with `master`: only
+    its proof is still to be made.
+
+    A dry run checks the same, and neither pushes nor writes heads.json.
+    """
+    if not tags or not all(r in _PINS[repo] and _TAG.fullmatch(tag) for r, tag in tags.items()):
+        raise PublishError(f"there is no release tag to pin in {repo}, or one of a repo that it does not pin")
+    git, name, head = gh.git(repo), branch(s), s.heads.get(repo)
+    if head is None or not _COMMIT.fullmatch(master):
+        raise PublishError(f"the set has no head in {repo}, or master is not a commit")
+    found = git.remote_head(name)
+    if found is None:
+        raise HeadMoved(repo, found)
+    earlier = None
+    if found != head:  # only the commit of an earlier call may be there
+        git.fetch(found)
+        earlier = git.commit_of(found)
+        if not _landed(earlier, s, gh.identity()) or earlier.parents[0] != head:
+            raise HeadMoved(repo, found)
+        master, tags = earlier.parents[1], _landed_tags(earlier)
+        if earlier.message != _landing_message(s, tags) or not set(tags) <= set(_PINS[repo]):
+            raise HeadMoved(repo, found)
+
+    newest = git.remote_head(api(gh.runner, "GET", f"repos/{gh.config.repos[repo]}")["default_branch"])
+    if newest is None:
+        raise GitError(f"the default branch of {repo} is missing")
+    git.history(head, newest)
+    if not git.is_below(master, newest):
+        if earlier:
+            raise HeadMoved(repo, found)
+        raise PublishError(f"the commit to merge is not on the default branch of {repo}")
+    recorded = False
+    if not earlier:
+        had = git.commit_of(head)
+        recorded = _landed(had, s, gh.identity()) and had.message == _landing_message(s, tags)
+        if recorded and not merge_tree(git, head, master)[1]:
+            earlier, (head, master) = had, had.parents
+    commits = {r: gh.hub.tag_commit(r, tag) for r, tag in tags.items()}
+
+    if earlier:
+        try:
+            before = _landing_base(git, repo, head, master, tags)
+            _check_landing(git, repo, before, earlier.tree, tags, commits, index)
+        except (InvalidLock, PublishError):
+            if recorded:
+                raise
+            raise HeadMoved(repo, found) from None  # it only looks like one
+    else:
+        before = _landing_base(git, repo, head, master, tags)
+        tree = git.build(before, [lock], InvalidLock)
+        _check_landing(git, repo, before, tree, tags, commits, index)
+        commit = git.commit(tree, head, _landing_message(s, tags), *gh.identity(), merged=master)
+        if dry_run:
+            return commit
+        if not git.push(commit, name, head):
+            now = git.remote_head(name)
+            if now == head:
+                raise GitError(f"git push failed in {repo}")
+            if now != commit:  # else it arrived, and only the answer got lost
+                raise HeadMoved(repo, now)
+        gh.pushed.append(repo)
+        found = commit
+    if dry_run:
+        return found
+    # No digest: the proof of this head is made later, and no earlier one may count for it.
+    _record(gh, replace(s, heads=dict(s.heads) | {repo: found}), None, complete=True)
+    return found
+
+
+def landing_problem(e: Exception) -> str:
+    """Why a person has to decide about a landing, for a comment. The names of files are text of
+    the repo: what is not in a usual name becomes a `?`."""
+    if not isinstance(e, LandConflict):
+        return str(e)
+    names = [f"`{re.sub(r'[^A-Za-z0-9._+/-]', '?', p)[:_PATH_SHOWN]}`" for p in e.paths[:_PATHS_SHOWN]]
+    more = len(e.paths) - len(names)
+    return f"the PR in {e.repo} conflicts with master in {', '.join(names)}" + (f" and {more} more" if more else "")
+
+
+def _landing_base(git: _Git, repo: str, head: str, master: str, tags: Mapping[str, str]) -> str:
+    """The tree of the merge, with the manifests and Cargo.lock of master."""
+    merged, paths = merge_tree(git, head, master)
+    if others := [p for p in paths if not merging.is_masters(p)]:
+        raise LandConflict(repo, others)
+    _check_head(git, repo, head, master, list(tags))
+    return merging.with_masters(git._git, merged, master)
+
+
+def _check_landing(
+    git: _Git, repo: str, before: str, after: str, tags: Mapping[str, str], commits: Mapping[str, str],
+    index: cargo_lock.Index,
+) -> None:  # fmt: skip
+    """That the tree `after` moves only the pins of `before`, as `push_landing` says."""
+    olds, news = merging.entries(git._git, before), merging.entries(git._git, after)
+    for path in olds.keys() | news.keys():
+        if olds.get(path) == news.get(path):
+            continue
+        if not merging.is_masters(path) or path not in olds or path not in news:
+            raise InvalidLock("the lockfile patch changes other files than the manifests and Cargo.lock")
+        if olds[path][0] != news[path][0] or olds[path][0] not in _REGULAR:
+            raise InvalidLock("the lockfile patch changes a mode or a link")
+    if olds.get("Cargo.lock", ("", ""))[0] not in _REGULAR:
+        raise InvalidLock("master has no Cargo.lock")
+    used: set[str] = set()
+    for path, (mode, sha) in olds.items():
+        if not _is_manifest(path) or mode not in _REGULAR:
+            continue
+        old = git.blob(sha)
+        text = _text(old)
+        used |= {r for r in tags if text is not None and _dependency_lines(text, REPOS[r])}
+        if text is not None and any(_is_older(tag, text, r) for r, tag in tags.items()):
+            raise PublishError(f"a release tag to pin in {repo} is older than the one that master pins")
+        try:
+            wanted = old if text is None else _repinned(text, tags).encode()
+        except ValueError:
+            raise InvalidLock("a manifest of master has a dependency without a pin") from None
+        if git.blob(news[path][1]) != wanted:
+            raise InvalidLock("a manifest does not pin exactly the release tags, or changes more")
+    if used != set(tags):
+        raise PublishError(f"no manifest of {repo} uses a repo that is to be pinned")
+    old_lock, new_lock = (_text(git.blob(x["Cargo.lock"][1])) for x in (olds, news))
+    if old_lock is None or new_lock is None:
+        raise InvalidLock("Cargo.lock is not text")
+    try:
+        # check_lock leaves the rest to cargo, because in a fix round the reviews see the result.
+        cargo_lock.check_form(old_lock, new_lock)
+        check_lock(old_lock, new_lock, commits, tags)
+        cargo_lock.check_crates(old_lock, new_lock, index)
+    except cargo_lock.BadLock as e:
+        raise InvalidLock(str(e)) from None
+
+
+# --- the bump: the same for the release of formats alone, in a PR of its own ---
+
+
+def _bump_message(tag: str) -> str:
+    return f"{bump.title(tag)}\n\n{BUMP_TRAILER}: {bump.UPSTREAM} {tag}\n"
+
+
+def _bump_tag(had: _Commit, app: tuple[str, str]) -> str | None:
+    """The release to which this commit of the pipeline moves functions, None if it is no such commit."""
+    start = f"{BUMP_TRAILER}: {bump.UPSTREAM} "
+    tags = [x.removeprefix(start) for x in had.message.splitlines() if x.startswith(start)]
+    ours = had.author == app and had.committer == app and len(had.parents) == 1 and len(tags) == 1
+    return tags[0] if ours and had.message == _bump_message(tags[0]) else None
+
+
+def _check_bump(gh: Pulls, git: _Git, tag: str, master: str, tree: str, newest: str, index: cargo_lock.Index) -> None:
+    """That `tree` is `master` with the formats pins moved to `tag` and locked, and nothing else."""
+    if not git.is_below(master, newest):
+        raise PublishError(f"the commit under the bump is not on {BASE} of {bump.REPO}")
+    if not gh.hub.release_on_master(bump.UPSTREAM, tag):
+        raise PublishError(bump.not_reviewed(tag))
+    before = git.commit_of(master).tree
+    if tree == before:
+        raise PublishError(f"{BASE} of {bump.REPO} has the pins of {tag} already")
+    commits = {bump.UPSTREAM: gh.hub.tag_commit(bump.UPSTREAM, tag)}
+    _check_landing(git, bump.REPO, before, tree, {bump.UPSTREAM: tag}, commits, index)
+
+
+def _has_pins(git: _Git, tree: str, tag: str) -> bool:
+    """Whether all formats pins of the tree are this release or newer ones."""
+    found = []
+    for path, (mode, sha) in merging.entries(git._git, tree).items():
+        if _is_manifest(path) and mode in _REGULAR and (text := _text(git.blob(sha))) is not None:
+            lines = text.splitlines()
+            found += [_PIN.search(lines[i]) for i in _dependency_lines(text, REPOS[bump.UPSTREAM])]
+    tags = [m[4] if m and m[1] == "tag" and _RELEASE.fullmatch(m[4]) else None for m in found]
+    return bool(tags) and all(t is not None and not bump.is_newer(tag, t) for t in tags)
+
+
+def _bump_crates(git: _Git, old: str, new: str) -> list[tuple[str, list[str], list[str]]]:
+    """The crates from crates.io that differ between the lockfiles of two trees."""
+    texts = [git.blob(merging.entries(git._git, tree)["Cargo.lock"][1]).decode() for tree in (old, new)]
+    return cargo_lock.moved_crates(*texts)
+
+
+def _with_newest(git: _Git, commit: str | None) -> str:
+    """The newest commit of master, fetched with the history of both."""
+    newest = git.remote_head(BASE)
+    if newest is None:
+        raise GitError(f"the branch {BASE} of {bump.REPO} is missing")
+    git.history(*(c for c in (newest, commit) if c))
+    return newest
+
+
+def check_bump(gh: Pulls, tag: str, head: str, *, index: cargo_lock.Index = cargo_lock.crates_index) -> None:
+    """Find again that `head` is exactly the bump to `tag`, as `push_bump` pushes it: this PR
+    merges without an approval. Raises PublishError or InvalidLock if not. NoIndex, GitError and
+    GhError say nothing about the commit."""
+    git = gh.git(bump.REPO)
+    newest = _with_newest(git, head)
+    had = git.commit_of(head)
+    if _bump_tag(had, gh.identity()) != tag:
+        raise PublishError("the commit is not one that the pipeline made for this release")
+    _check_bump(gh, git, tag, had.parents[0], had.tree, newest, index)
+
+
+def push_bump(
+    gh: Pulls, tag: str, master: str, head: str | None, lock: bytes,
+    *, index: cargo_lock.Index = cargo_lock.crates_index, dry_run: bool = False,
+) -> tuple[int | None, str]:  # fmt: skip
+    """Push the bump as one commit on top of `master`, open its PR or bring it up to date, and
+    return the PR and the commit. `lock` is from a job that ran cargo, as in `push_landing`, and
+    passes the same checks.
+
+    `head`: the recorded head of the open PR. The branch must be there, or at another bump that the
+    pipeline made (a run whose end was not recorded, an earlier PR). Else it raises HeadMoved. The
+    commit replaces what is there, unless it is the same. A dry run pushes and opens nothing.
+    Raises AlreadyThere if master got the pins in another way since the scan.
+    """
+    if not _RELEASE.fullmatch(tag) or not _COMMIT.fullmatch(master):
+        raise PublishError("there is no release to pin, or master is not a commit")
+    git, app = gh.git(bump.REPO), gh.identity()
+    found = git.remote_head(bump.BRANCH)
+    if found is None and head:
+        raise HeadMoved(bump.REPO, None, "bump")
+    newest = _with_newest(git, found)
+    had = git.commit_of(found) if found else None
+    if had and found != head and not _bump_tag(had, app):
+        raise HeadMoved(bump.REPO, found, "bump")
+    before = git.commit_of(master).tree
+    if _has_pins(git, before, tag):
+        there = gh.open_pulls(bump.REPO, bump.BRANCH) if found else []
+        raise AlreadyThere(tag, (int(there[0]["number"]), found) if found and there else None)
+    tree = git.build(before, [lock], InvalidLock)
+    _check_bump(gh, git, tag, master, tree, newest, index)
+    if found and had and (had.tree, had.parents, _bump_tag(had, app)) == (tree, (master,), tag):
+        commit = found  # an earlier call pushed it
+    else:
+        commit = git.commit(tree, master, _bump_message(tag), *app)
+    if dry_run:
+        return None, commit
+    if commit != found:
+        if not git.push(commit, bump.BRANCH, found):
+            now = git.remote_head(bump.BRANCH)
+            if now == found:
+                raise GitError(f"git push failed in {bump.REPO}")
+            if now != commit:  # else it arrived, and only the answer got lost
+                raise HeadMoved(bump.REPO, now, "bump")
+        gh.pushed.append(bump.REPO)
+    return _bump_pull(gh, tag, _bump_crates(git, before, tree)), commit
+
+
+def _bump_pull(gh: Pulls, tag: str, crates: list[tuple[str, list[str], list[str]]]) -> int:
+    title, body = bump.title(tag), bump.pr_text(tag, gh.config, crates)
+    there = gh.open_pulls(bump.REPO, bump.BRANCH)
+    if any((p.get("user") or {}).get("login") != gh.login or (p.get("base") or {}).get("ref") != BASE for p in there):
+        raise PublishError("the branch of the bump has a PR that the pipeline did not open like this")
+    if not there:
+        return gh.open_pull(bump.REPO, bump.BRANCH, title, body, draft=False)
+    n = int(there[0]["number"])
+    if there[0].get("title") != title:
+        # The earlier bump stopped, and a newer release goes on. What a person set stays and stops this one too.
+        # Before the title changes, so that the next run tries it again if it fails.
+        events = gh.hub.label_events(bump.REPO, n)
+        if events.labelled_by.get("needs-human") == gh.login and "needs-human" not in events.removed_by:
+            gh.hub.remove_label(bump.REPO, n, "needs-human")
+    if (there[0].get("title"), (there[0].get("body") or "").replace("\r\n", "\n").strip()) != (title, body.strip()):
+        gh.edit_pull(bump.REPO, n, title, body)
+    return n
+
+
+def _is_older(tag: str, manifest: str, repo: str) -> bool:
+    """Whether the manifest pins a newer release of the repo. A commit has no order."""
+    lines = manifest.splitlines()
+    pinned = [m[4] for i in _dependency_lines(manifest, REPOS[repo]) if (m := _PIN.search(lines[i])) and m[1] == "tag"]
+    if not _RELEASE.fullmatch(tag):
+        return False
+    return any(_RELEASE.fullmatch(p) and newer_tag(tag, p) != tag for p in pinned)
+
+
+def _check_head(git: _Git, repo: str, head: str, master: str, pinned: Sequence[str]) -> None:
+    """The manifests become master's. So the approved head may not have changed more than the
+    pins in them: that would be lost, and nobody would see it."""
+    bases = git._out("merge-base", "--all", head, master).split()
+    if len(bases) != 1:
+        raise PublishError(f"the PR in {repo} and master have more than one last common commit")
+    olds, news = merging.entries(git._git, bases[0]), merging.entries(git._git, head)
+    for path in olds.keys() | news.keys():
+        old, new = olds.get(path), news.get(path)
+        if not _is_manifest(path) or old == new:
+            continue
+        if old and new and old[0] == new[0] and old[0] in _REGULAR:
+            before, after = _text(git.blob(old[1])), _text(git.blob(new[1]))
+            if before is not None and after is not None and _unpinned(before, pinned) == _unpinned(after, pinned):
+                continue
+        raise PublishError(f"the PR in {repo} changed more than the pins in a manifest")
+
+
+def _text(data: bytes) -> str | None:
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
 
 
 # --- texts ---
@@ -832,14 +1336,21 @@ def started_text(s: FixSet, config: Config, first: Mapping[str, str] | None = No
     ]) + "\n"  # fmt: skip
 
 
-def ready_text(s: FixSet, config: Config) -> str:
-    """For the step `announce_ready`."""
+def ready_text(s: FixSet, config: Config, landing: bool = False) -> str:
+    """For the step `announce_ready`. Only with `landing` it offers the label `approved:merge`:
+    without, the label does nothing."""
+    ending = (
+        "A maintainer reviews them and adds the label `approved:merge` to the first one, or merges "
+        "them by hand, in this order."
+        if landing
+        else "A maintainer reviews them and merges them by hand, in this order."
+    )
     return "\n\n".join([
         set_marker(comment_key(s, "announce_ready")),
         "The automatic fix is ready for a maintainer. CI, the proof and both reviews are green "
         "on the newest commits of these pull requests:",
         "\n".join(_pr_list(s, config)),
-        "A maintainer reviews them and merges them by hand, in this order.",
+        ending,
         DISCLAIMER,
     ]) + "\n"  # fmt: skip
 
@@ -918,6 +1429,74 @@ def _push(args: argparse.Namespace, runner: Runner, remote: Callable[[str], str]
     return 0
 
 
+def _land(args: argparse.Namespace, runner: Runner, remote: Callable[[str], str] | None) -> int:
+    args.out.mkdir(parents=True, exist_ok=True)  # before anything that may be a problem
+    s = from_json(json.loads(args.set.read_text(encoding="utf-8")))
+    pins = json.loads(args.pins)
+    if not isinstance(pins, dict) or not all(isinstance(tag, str) for tag in pins.values()):
+        raise PublishError("the pins have an unknown form")
+    # Missing if the job with cargo found a conflict. That is not believed: this one merges too.
+    lock = args.lock.read_bytes() if args.lock.is_file() else b""
+    gh = Pulls(
+        load_config(CONFIG_FILE), args.login, runner, work=args.work, remote=remote,
+        token=os.environ.get("GH_TOKEN"), record=args.out / "heads.json",
+    )  # fmt: skip
+    repo = args.repo
+    if s.heads.get(repo) != args.head:  # the file comes from an artifact, the head from `admit`
+        raise ValueError(f"set.json has another head of the PR in {repo} than the first job found")
+    try:
+        commit = push_landing(gh, s, repo, args.master, pins, lock, dry_run=args.dry_run)
+    except InvalidLock:
+        if not lock:
+            print("The job with cargo found a conflict, and this one finds none.", file=sys.stderr)
+            return 1
+        raise
+    if args.dry_run:
+        tags = " and ".join(f"{name} {tag}" for name, tag in pins.items())
+        _show(
+            f"The landing commit in {repo} merges `{args.master}` of master into `{s.heads[repo]}` and moves "
+            f"the pins to {tags}. On top of the merge it changes", lock,
+        )  # fmt: skip
+    did = "Would push" if args.dry_run else "Pushed" if gh.pushed else "Found the earlier commit"
+    print(f"{did} {commit} in {repo}.")
+    return 0
+
+
+def _bump(args: argparse.Namespace, runner: Runner, remote: Callable[[str], str] | None) -> int:
+    args.out.mkdir(parents=True, exist_ok=True)
+    gh = Pulls(
+        load_config(CONFIG_FILE), args.login, runner, work=args.work, remote=remote, token=os.environ.get("GH_TOKEN")
+    )
+    lock = args.lock.read_bytes()
+    try:
+        number, commit = push_bump(gh, args.tag, args.master, args.head or None, lock, dry_run=args.dry_run)
+    except AlreadyThere as e:
+        print(f"Nothing to push: {e}.")
+        if not args.dry_run:
+            pr, head = e.left or (None, None)
+            record = {"tag": args.tag, "pr": pr, "head": head, "already": True}
+            (args.out / "bump.json").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        return 0
+    if args.dry_run:
+        what = f"The bump is one commit on `{args.master}` of {BASE} and moves the {bump.UPSTREAM} pins to {args.tag}."
+        _show(f"{what} It changes", lock)
+        print(f"Would push {commit}.")
+        return 0
+    record = {"tag": args.tag, "pr": number, "head": commit}
+    (args.out / "bump.json").write_text(json.dumps(record) + "\n", encoding="utf-8")
+    print(f"{'Pushed' if gh.pushed else 'Found the earlier commit'} {commit}, in the PR {number} of {bump.REPO}.")
+    return 0
+
+
+def _show(what: str, patch: bytes) -> None:
+    """The commit of a dry run, in the summary of the run."""
+    from bugpipe.cli import _append
+
+    text = clean_output(patch.decode("utf-8", "replace")).strip("\n")
+    text, cut = fit(text, DIFF_SHOWN, DIFF_SHOWN + 100, keep_end=False)
+    _append("GITHUB_STEP_SUMMARY", f"{what}{' (cut)' if cut else ''}:\n\n{block(text, 'diff')}\n")
+
+
 def main(
     argv: list[str] | None = None, runner: Runner = run_gh, remote: Callable[[str], str] | None = None
 ) -> int:
@@ -932,12 +1511,38 @@ def main(
     p.add_argument("--record", type=Path, required=True, help="heads.json, to keep as an artifact")
     p.add_argument("--login", required=True)
     p.add_argument("--work", type=Path, required=True, help="an empty folder")
+    p.set_defaults(call=_push)
+    p = commands.add_parser("land", help="push the landing commit of a PR")
+    p.add_argument("--set", type=Path, required=True, help="the set as sets.to_json writes it")
+    p.add_argument("--repo", choices=[r for r in ORDER if r in _PINS], required=True, help="whose PR gets the commit")
+    p.add_argument("--head", required=True, help="the head of the PR, as the first job found it")
+    p.add_argument("--master", required=True, help="the commit of master to merge")
+    p.add_argument("--pins", required=True, help='the tags to pin, as {"<repo>": "<tag>"}')
+    p.add_argument("--lock", type=Path, required=True, help="the patch of land_merge.sh; it may be missing")
+    p.add_argument("--out", type=Path, required=True, help="for heads.json or problem.txt")
+    p.add_argument("--login", required=True)
+    p.add_argument("--work", type=Path, required=True, help="an empty folder")
+    p.add_argument("--dry-run", action="store_true", help="check and show the commit, and push nothing")
+    p.set_defaults(call=_land)
+    p = commands.add_parser("bump", help="push the bump of the formats pins in functions and open its PR")
+    p.add_argument("--tag", required=True, help="the release to pin")
+    p.add_argument("--master", required=True, help="the commit of master to start from")
+    p.add_argument("--head", default="", help="the recorded head of the open PR, empty if there is none")
+    p.add_argument("--lock", type=Path, required=True, help="the patch of land_merge.sh")
+    p.add_argument("--out", type=Path, required=True, help="for bump.json or problem.txt")
+    p.add_argument("--login", required=True)
+    p.add_argument("--work", type=Path, required=True, help="an empty folder")
+    p.add_argument("--dry-run", action="store_true", help="check and show the commit, and push nothing")
+    p.set_defaults(call=_bump)
     args = parser.parse_args(argv)
     try:
-        return _push(args, runner, remote)
+        return args.call(args, runner, remote)
     except (HeadMoved, PublishError, InvalidAnswer, GhError, GitError, WrongLogin, ValueError, OSError) as e:
         # InvalidPatch and InvalidLock are InvalidAnswer. No message holds text of others.
         print(e, file=sys.stderr)
+        if args.command in ("land", "bump") and isinstance(e, (HeadMoved, PublishError, InvalidLock)):
+            # The others, like NoIndex and GitError, say nothing about the PR.
+            (args.out / "problem.txt").write_text(landing_problem(e) + "\n", encoding="utf-8")
         return 1
 
 

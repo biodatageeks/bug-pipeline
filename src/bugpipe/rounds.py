@@ -1,5 +1,5 @@
-"""The steps of fix.yml and review.yml that are not GitHub's: who may start, what Claude
-gets, what its answer becomes, and how a run is recorded.
+"""The steps of fix.yml, review.yml and land.yml that are not GitHub's: who may start, what
+Claude gets, what its answer becomes, and how a run is recorded.
 
 Free text here comes from Claude, Codex or a reporter. It is written to files and to
 artifacts, never to the step outputs or the log.
@@ -8,18 +8,20 @@ artifacts, never to the step outputs or the log.
 import json
 import re
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from bugpipe import merge_tree as merging
 from bugpipe import proof as proofs
 from bugpipe.cargo_graph import used_crates
 from bugpipe.config import Config
 from bugpipe.github import CheckRun, GhError
 from bugpipe.fix_answer import FixAnswer, check_set, parse_fix
 from bugpipe.evidence import evidence, load_proof
+from bugpipe.land import next_repo, wanted_pins
 from bugpipe.loop import (
     ORDER,
     PROOF_ARTIFACT,
@@ -29,10 +31,21 @@ from bugpipe.loop import (
     read_facts,
     read_heads,
 )
-from bugpipe.patch import LIMITS, InvalidPatch, PatchFacts, TooLarge, check_patch, parts
+from bugpipe.patch import (
+    LIMITS,
+    InvalidPatch,
+    PatchFacts,
+    TooLarge,
+    check_markers,
+    check_patch,
+    conflict_name,
+    has_marks,
+    parts,
+)
+from bugpipe.pulls import GitError, Pulls
 from bugpipe.review_answer import ClaudeReview, parse_review
 from bugpipe.reviews import Finding
-from bugpipe.sets import _FIXING, CODEX_ASK_AGAIN, FixSet, after, new_set, rounds_left, run_ended, to_json
+from bugpipe.sets import _FIXING, CODEX_ASK_AGAIN, FixSet, after, new_set, next_step, rounds_left, run_ended, to_json
 from bugpipe.verdict import ISSUE_REPOS, InvalidAnswer, _load
 
 UPSTREAM = ("formats", "functions")
@@ -65,14 +78,22 @@ def admit_fix(
     base: Mapping[str, str] | None,
     config: Config,
     now: datetime,
+    update: bool = False,
 ) -> tuple[list[FixSet], Admitted]:
     """Whether a fix run may start, and the sets with its start recorded.
+
+    `update`: a run that only brings the set up to date with master. Only the scan starts one.
 
     The scan records a run before it starts it, so a run of the scan only checks that.
     A person's run is recorded here: in a set that exists a new round, or a new set.
     `size` is the size label of the issue, `base` the newest commits.
     """
     s = _find(sets, repo, number)
+    if update:
+        started = s is not None and s.updating and s.started is not None and s.status in ("reviewing", "full_ci")
+        if manual or not started:
+            return sets, Admitted(None, "the scan did not record an update of this set")
+        return sets, Admitted(s, "an update started by the scan")
     if not manual:
         if s is None or s.status != "fixing" or s.started is None:
             return sets, Admitted(None, "the scan did not record a start of this set")
@@ -81,6 +102,10 @@ def admit_fix(
         return sets, Admitted(None, "the set of this issue is closed, and an issue gets one set only")
     if s is not None and s.status == "needs_human":
         return sets, Admitted(None, "the set waits for a person: remove the label needs-human first")
+    if s is not None and (s.status == "landing" or s.stopping):
+        return sets, Admitted(None, "the set is landing")
+    if s is not None and any(repo not in s.merged for repo in s.queued):
+        return sets, Admitted(None, "a PR of the set is in the merge queue")
     if s is not None and s.started is not None:
         return sets, Admitted(None, "a run of this set is under way")
     if rounds_left(sets, config, now) <= 0:
@@ -240,7 +265,8 @@ def local_repos(s: FixSet, judged: Sequence[str]) -> list[str]:
 def case_set(s: FixSet, judged: Sequence[str]) -> dict[str, Any]:
     """case/set.json: one file for both prompts."""
     repos = [r for r in ORDER if r in s.prs] or [r for r in ORDER if r in judged] or [s.issue_repo]
-    return {"repos": repos, "size": s.size, "local": local_repos(s, judged)}
+    marked = [dict(zip(("repo", "file"), x.split(" ", 1), strict=True)) for x in s.conflicts]
+    return {"repos": repos, "size": s.size, "local": local_repos(s, judged)} | ({"conflicts": marked} if marked else {})
 
 
 def judge_file(raw: str) -> dict[str, Any]:
@@ -250,6 +276,48 @@ def judge_file(raw: str) -> dict[str, Any]:
         "size": data["size"], "repos": data["repos"], "summary": lines(data["summary"]),
         "cause": data["cause"], "fix": data["fix"],
     }  # fmt: skip
+
+
+# --- the patches on a newer master ---
+
+
+@dataclass(frozen=True)
+class Carried:
+    conflicts: tuple[str, ...]  # see FixSet.conflicts: files in which git has put conflict marks
+    blocked: tuple[str, ...]  # conflicts that marks cannot show, so that a person has to solve them
+
+
+def carry(gh: Pulls, old: Mapping[str, str], new: Mapping[str, str], patches: Mapping[str, Path], out: Path,
+          tries: Callable[[Callable[[], None]], None] = lambda fetch: fetch()) -> Carried:
+    """Write the patches, which start from `old`, for the starting points `new` into `out`.
+
+    Each is merged as git merges a branch that has the patch and nothing else. It has no pins, so
+    the pins of the set cannot conflict with those of master: whatever conflicts is a real one.
+    Then the new patch has git's marks around both sides.
+    """
+    out.mkdir(parents=True)
+    marked: list[str] = []
+    blocked: list[str] = []
+    for repo, patch in patches.items():
+        git, start, end = gh.git(repo), old[repo], new[repo]
+        tries(lambda git=git, start=start, end=end: git.fetch(start, end))
+        if start == end:
+            shutil.copyfile(patch, out / f"{repo}.patch")
+            continue
+        who = ("bug-pipeline", "bug-pipeline@invalid")
+        side = git.commit(git.build(start, [patch.read_bytes()]), start, "the fix", *who)
+        try:
+            tree, found = merging.conflicts(git._git, side, end, start)
+        except merging.MergeError as e:
+            raise GitError(str(e)) from None
+        entries = merging.entries(git._git, tree)
+        for path, kinds in sorted(found.items()):
+            mode, sha = entries.get(path, ("", ""))
+            shown = kinds == {"CONFLICT (contents)"} and mode in ("100644", "100755")
+            shown = shown and has_marks(git.blob(sha))
+            (marked if shown else blocked).append(conflict_name(repo, path))
+        (out / f"{repo}.patch").write_bytes(git.diff(end, tree))
+    return Carried(tuple(marked), tuple(blocked))
 
 
 # --- Claude's answer ---
@@ -282,6 +350,8 @@ def check_fix(
         for size in ("S", "M") if s.size == "S" else ("M",):
             try:
                 facts = {repo: check_patch(repo, patch, clean / repo, size) for repo, patch in patches.items()}
+                for repo, patch in patches.items():
+                    check_markers(repo, patch.read_bytes(), s.conflicts)
                 check_set(answer, facts, size, used)
             except TooLarge as e:
                 if e.needs == "L" or size == "M":
@@ -355,10 +425,142 @@ def write_round(out: Path, s: FixSet, checked: Checked, patches: Mapping[str, Pa
     # Exactly what `python -m bugpipe.pulls push` reads and puts into heads.json.
     kept = {r: p.read_bytes() for r in ORDER if (p := out / "patches" / f"{r}.patch").is_file()}
     matrix = proof_plan(s, checked.answer, repeat, crate, proofs.patch_digest(kept))
+    _write_plan(out, matrix)
+    return matrix
+
+
+def _write_plan(out: Path, matrix: Sequence[Mapping[str, Any]]) -> None:
     plan = [{k: v for k, v in m.items() if k != "crate"} for m in matrix]
     proofs.parse_plan(json.dumps(plan))  # the same checks as the job that reads it
     (out / "plan.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
-    return matrix
+
+
+# --- who may start a landing run ---
+
+EXPIRED = "the files of the last fix round have expired: GitHub keeps them for 30 days"
+
+
+@dataclass(frozen=True)
+class Landing:
+    """The landing commit that a run of land.yml makes."""
+
+    repo: str
+    master: str  # the commit of master that it merges
+    pins: Mapping[str, str]  # upstream repo -> release tag
+    ends: Mapping[str, str]  # repo of the set -> the commit that the proof tests, before the push
+
+
+@dataclass(frozen=True)
+class AdmittedLanding:
+    landing: Landing | None
+    reason: str
+    s: FixSet  # with the run recorded
+    before: FixSet
+
+
+def admit_landing(r: Reader, s: FixSet, manual: bool, config: Config, now: datetime) -> AdmittedLanding:
+    """Whether the set may get a landing commit now. The scan has recorded the run that it
+    started. One that a person started (`manual`) is recorded here."""
+
+    def no(why: str) -> AdmittedLanding:
+        return AdmittedLanding(None, why, s, s)
+
+    if s.status != "landing" or s.stopping:
+        return no("the set is not landing")
+    if manual and s.started is not None:
+        return no("a run of this set is under way")
+    if not manual and s.started is None:
+        return no("the scan has recorded no start of this run")
+    f = read_facts(r, s, config, now, landing=True).facts
+    if f.land is None:
+        return no("the set has no PR")
+    # As the scan decided it, but this run itself is no reason to wait.
+    idle, f = replace(s, started=None, attempts=s.attempts if manual else 0), replace(f, running=False)
+    step, why = next_step(idle, f, config, now)
+    if step != "start_land":
+        return no(why)
+    repo = next_repo(s, {**s.merged, **f.land.merged})
+    assert repo is not None  # start_land is about the next PR
+    master = r.newest(repo)
+    # The pins of exactly the commit that is merged.
+    pins = wanted_pins(s, replace(f.land, master_pins={repo: r.pins(repo, master)}), repo)
+    started = after(s, "start_land", f, config, now) if manual else s
+    return AdmittedLanding(_landing(r, s, repo, master, pins), why, started, s)
+
+
+def dry_landing(r: Reader, s: FixSet) -> AdmittedLanding:
+    """The landing commit that the set would get if its upstream PRs were merged and in the
+    newest releases. Nothing is recorded."""
+
+    def no(why: str) -> AdmittedLanding:
+        return AdmittedLanding(None, why, s, s)
+
+    for repo in (x for x in ORDER if x in s.prs and x not in s.merged):
+        names = [x for x in UPSTREAM if x in s.prs and ORDER.index(x) < ORDER.index(repo)]
+        if not names:
+            continue
+        pins = {x: tag for x in names if (tag := r.newest_tag(x))}
+        if len(pins) < len(names):
+            return no("an upstream repo has no release")
+        return AdmittedLanding(_landing(r, s, repo, r.newest(repo), pins), "a dry run", s, s)
+    return no("the set needs no landing commit")
+
+
+def _landing(r: Reader, s: FixSet, repo: str, master: str, pins: Mapping[str, str]) -> Landing:
+    ends = {x: r.tag_commit(x, pins[x]) if x in pins else s.heads[x] for x in ORDER if x in s.prs}
+    return Landing(repo, master, dict(pins), ends)
+
+
+# --- the proof of a landing commit ---
+
+_TEST_PATHS = ("tests/**", "testing/**", "datafusion/*/tests/**", "datafusion/*/testing/**")  # as patch._TEST
+_LOCK_PATHS = ("**/Cargo.lock", "**/uv.lock", "**/poetry.lock")  # in no patch of the proof, as in take_patch.sh
+
+
+def land_round(gh: Pulls, s: FixSet, ends: Mapping[str, str], last: Path, out: Path, repeat: int, crate: str | None,
+               tries: Callable[[Callable[[], None]], None]) -> tuple[list[dict[str, Any]], bool, str]:
+    """The artifact `fix` for the proof of a landing commit: the matrix, whether it needs wheels,
+    and the digest of its patches.
+
+    `last` is the artifact `fix` of the last round, with the script, the answer and its tests. Each
+    patch is new: from the starting point of the repo to its commit in `ends`. These diffs hold
+    other people's merged work too, so `check_patch` does not fit them, and nothing is pushed
+    from them. `tries` runs a fetch again if it fails.
+    """
+    raw = _text_of(last / "fix.json")
+    findings = [str(x["id"]) for x in json.loads(_text_of(last / "findings.json"))]
+    answer = parse_fix(raw, frozenset(ISSUE_REPOS), frozenset(findings))
+    out.mkdir(parents=True)
+    (out / "set.json").write_text(json.dumps(to_json(s)), encoding="utf-8")
+    for name in ("fix.json", "findings.json"):
+        shutil.copyfile(last / name, out / name)
+    (out / "read").mkdir()
+    for script in (last / "read").glob("script.*"):
+        shutil.copyfile(script, out / "read" / script.name)
+    kept = {}
+    for repo in (r for r in ORDER if r in s.prs):
+        git, base, end = gh.git(repo), s.base[repo], ends[repo]
+        tries(lambda git=git, base=base, end=end: git.fetch(base, end))
+        tests = git.diff(base, end, *(f":(glob){p}" for p in _TEST_PATHS), *_without(_LOCK_PATHS))
+        rest = git.diff(base, end, *_without(_TEST_PATHS + _LOCK_PATHS))
+        folder = out / "proofset" / repo
+        folder.mkdir(parents=True)
+        (folder / "commit").write_text(base + "\n", encoding="utf-8")
+        (folder / "tests.patch").write_bytes(tests)
+        (folder / "rest.patch").write_bytes(rest)
+        kept[repo] = tests + rest
+    digest = proofs.patch_digest(kept)
+    matrix = proof_plan(s, answer, repeat, crate, digest)
+    _write_plan(out, matrix)
+    return matrix, needs_wheels(s, answer), digest
+
+
+def _without(paths: Sequence[str]) -> list[str]:
+    return [f":(exclude,glob){p}" for p in paths]
+
+
+def _text_of(file: Path) -> str:
+    return file.read_text(encoding="utf-8")
 
 
 # --- the end of a fix run ---
@@ -378,12 +580,14 @@ def finish_fix(
     told: bool,
     config: Config,
     now: datetime,
+    base: Mapping[str, str] | None = None,
+    complete: bool = True,
 ) -> list[FixSet]:
     """The sets after a fix run. Only the run that this set started counts.
 
     `result` is that of the job `write`: fix, give_up, too_large, refused, waiting (no answer
     from Claude) or failed. `record` are the PRs and heads of a push that finished, `told`
-    whether the App has told a person that the set stops.
+    whether the App has told a person that the set stops. `base`: what the pushed patches start from.
     """
     s = _find(sets, repo, number)
     if s is None or s.started != started:
@@ -392,7 +596,7 @@ def finish_fix(
         changed = run_ended(s, now, blocked=True)
     elif record is not None:
         prs, heads = record
-        changed = run_ended(s, now, prs, heads)
+        changed = run_ended(s, now, prs, heads, base=base, complete=complete)
         changed = replace(changed, evidence="passed" if holds else "failed", fix_run=run, size=size)
     else:
         changed = run_ended(s, now)
@@ -408,6 +612,18 @@ def finish_review(
     if s is None or s.started != started:
         return sets
     changed = run_ended(s, now, blocked=waiting)
+    return [changed if x is s else x for x in sets]
+
+
+def update_conflicts(
+    sets: list[FixSet], repo: str, number: int, *, started: datetime, conflicts: Sequence[str], now: datetime
+) -> list[FixSet]:
+    """The sets after `fix-admit` found that the patch conflicts with master. An update ends with it,
+    and a fix round follows. A round that has started goes on and knows the files."""
+    s = _find(sets, repo, number)
+    if s is None or s.started != started:
+        return sets
+    changed = replace(run_ended(s, now) if s.updating else s, updating=False, conflicts=tuple(conflicts))
     return [changed if x is s else x for x in sets]
 
 

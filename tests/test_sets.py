@@ -821,7 +821,7 @@ def test_a_record_from_before_a_field_was_added():
 
 def test_a_record_with_fields_of_a_newer_version():
     newer = json.loads(text_of(FULL, fix_set(number=1)))
-    newer[0] |= {"release_seen": "0.38.0", "updating": True, "conflicts": ["formats Cargo.lock"], "tags": {}}
+    newer[0] |= {"later": "0.38.0", "later_flag": True, "later_list": ["formats Cargo.lock"], "later_map": {}}
     gh = FakeGh({LOAD: file_json(json.dumps(newer)), PUT: {"content": {"sha": "def"}}})
     record = Sets(runner=gh)
     loaded = record.load_sets()
@@ -833,10 +833,10 @@ def test_a_record_with_fields_of_a_newer_version():
     assert json.loads(base64.b64decode(payload["content"])) == json.loads(text_of(FULL, fix_set(number=1, round=2)))
 
 
-@pytest.mark.parametrize("change", [{"status": "landing"}, {"stopped_in": "landing"}])
+@pytest.mark.parametrize("change", [{"status": "parked"}, {"stopped_in": "parked"}])
 def test_a_status_of_a_newer_version_is_refused_by_name(change):
     record = Sets(runner=FakeGh({LOAD: file_json(changed(**change))}))
-    with pytest.raises(StateError, match=r"functions #345: this version does not know the status 'landing'"):
+    with pytest.raises(StateError, match=r"functions #345: this version does not know the status 'parked'"):
         record.load_sets()
 
 
@@ -844,7 +844,7 @@ def test_a_field_that_is_missing_is_named():
     item = json.loads(text_of(FULL))[0]
     del item["heads"], item["prs"]
     with pytest.raises(ValueError, match="a set lacks prs, heads"):
-        module.from_json(item | {"release_seen": "0.38.0"})
+        module.from_json(item | {"later": "0.38.0"})
 
 
 def test_what_could_not_be_loaded_again_is_not_saved():
@@ -982,3 +982,246 @@ def test_a_person_lets_a_set_with_a_dispute_go_on():
 
 def test_an_enhancement_with_a_size_is_not_fixed():
     assert module.size_to_fix(issue(labels=("enhancement", "size:S")), CONFIG) is None
+
+
+# --- the approval of the merge ---
+
+LANDED = {"functions": "m1"}
+
+
+def approved(**change):
+    return facts(approval="valid", approval_by="mary", approval_at=NOW, **change)
+
+
+def test_a_valid_label_is_used_only_by_a_ready_set():
+    for status, green in (("reviewing", "mark_ready"), ("full_ci", "announce_ready")):
+        assert next_step(fix_set(status), approved(), CONFIG, NOW)[0] == green
+        assert next_step(fix_set(status), facts(), CONFIG, NOW)[0] == green
+    for state in ("valid", "stranger", "too_early"):
+        step = next_step(fix_set("full_ci"), facts(approval=state), CONFIG, NOW)[0]
+        assert step == "announce_ready"
+    assert next_step(fix_set("ready"), facts(), CONFIG, NOW)[0] == "wait"
+    for state in ("none", "withdrawn", "taken"):
+        assert next_step(fix_set("ready"), facts(approval=state), CONFIG, NOW)[0] == "wait"
+
+
+def test_approve_copies_the_heads_and_names_the_approver():
+    s = fix_set("ready", updated=NOW - 2 * HOUR)
+    assert next_step(s, approved(), CONFIG, NOW) == ("approve", "mary approved the merge")
+    landing = after(s, "approve", approved(), NOW)
+    assert landing.status == "landing"
+    assert (landing.approved, landing.approved_by, landing.approved_at) == (PUSHED, "mary", NOW)
+    assert landing.approvals == 1 and landing.heads == PUSHED
+    # The key is the label event: the same event is never answered twice, a new one is.
+    assert comment_key(s, "approve", NOW) == "approve-1797508800"
+    assert comment_key(landing, "approve", NOW) == comment_key(s, "approve", NOW)
+    assert comment_key(s, "approve", NOW + MINUTE) != comment_key(s, "approve", NOW)
+    with pytest.raises(ValueError, match="time of the label event"):
+        comment_key(s, "approve")
+
+
+def test_a_changed_head_hands_over_instead_of_approving():
+    s = fix_set("ready")
+    step, why = next_step(s, approved(heads=PUSHED | {"functions": "x"}), CONFIG, NOW)
+    assert (step, "functions" in why) == ("hand_over", True)
+
+
+@pytest.mark.parametrize("state", ["stranger", "too_early"])
+def test_a_label_that_does_not_count_is_refused_once_for_each_time_it_was_set(state):
+    s = fix_set("ready")
+    seen = facts(approval=state, approval_by="eve", approval_at=NOW)
+    step, why = next_step(s, seen, CONFIG, NOW)
+    assert step == "refuse_approval" and "eve" in why
+    refused = after(s, "refuse_approval", seen, NOW)
+    assert refused.status == "ready" and refused.approved == {}
+    assert comment_key(refused, "refuse_approval", NOW) == "refuse_approval-1797508800"
+    assert refused.approvals == 1
+
+
+def test_a_landing_set_without_the_facts_of_its_landing_stops():
+    s = fix_set("landing", approved=PUSHED, merged=LANDED)
+    for seen in (facts(), facts(prs_open=ONE_CLOSED, prs_merged=frozenset({"functions"}))):
+        assert next_step(s, seen, CONFIG, NOW) == ("hand_over", "landing is switched off")
+    assert next_step(s, facts(prs_open=ALL_CLOSED, prs_merged=frozenset(PUSHED)), CONFIG, NOW)[0] == "close"
+    assert next_step(s, facts(issue_open=False), CONFIG, NOW)[0] == "close"
+
+
+def test_landing_counts_for_open_sets_and_not_for_fixing_sets():
+    landing = [fix_set("landing", number=n) for n in (1, 2, 3)]
+    issue = OpenIssue(
+        "functions", 9, "reporter", NOW - HOUR, frozenset({"confirmed", "size:S"}),
+        labelled_by={"confirmed": CONFIG.app, "size:S": CONFIG.app},
+    )  # fmt: skip
+    assert [f.number for f in sets_to_start([issue], landing, CONFIG, NOW)] == [9]
+    full = [fix_set("landing", number=n) for n in range(1, 9)]
+    assert sets_to_start([issue], full, CONFIG, NOW) == []
+
+
+def test_a_set_that_stopped_in_landing_goes_on_as_ready_and_keeps_what_it_did():
+    s = fix_set(
+        "landing", approved=PUSHED, approved_by="mary", approved_at=NOW, approvals=1,
+        merged=LANDED, tags={"functions": "v1.2.3"}, queued={"functions": NOW}, release_asked={"formats": NOW},
+    )  # fmt: skip
+    stopped = after(s, "hand_over", facts(heads=PUSHED | {"functions": "x"}), NOW)
+    assert (stopped.status, stopped.stopped_in) == ("needs_human", "landing")
+    letting_go = facts(removed_by={"needs-human": "mary"})
+    assert next_step(stopped, letting_go, CONFIG, NOW)[0] == "wait"  # a set that is ready waits
+    resumed = after(stopped, "wait", letting_go, NOW)
+    assert resumed.status == "ready" and resumed.approved == {} and resumed.stopped_in is None
+    # What was merged and released stays, and what was asked for. The queue belonged to the old approval.
+    assert (resumed.merged, resumed.tags, resumed.queued) == (s.merged, s.tags, {})
+    assert resumed.release_asked == s.release_asked
+    # It needs a new approval.
+    assert next_step(resumed, letting_go, CONFIG, NOW)[0] == "wait"
+
+
+def test_the_new_fields_survive_a_round_trip():
+    s = fix_set(
+        "landing", approved=PUSHED, approved_by="mary", approved_at=NOW, approvals=2, merged=LANDED,
+        tags={"formats": "v1"}, queued={"functions": NOW}, release_asked={"formats": NOW}, land_problem="x",
+        landed={"polars-bio": "p2"}, reached={"merged functions": NOW}, land_error="y", stopping="z",
+    )  # fmt: skip
+    assert Sets(runner=FakeGh({LOAD: file_json(text_of(s))})).load_sets() == [s]
+
+
+def test_a_record_without_the_fields_of_the_approval_loads():
+    old = json.loads(text_of(FULL))
+    for name in ("approved", "approved_by", "approved_at", "approvals", "merged", "tags", "queued",
+                 "release_asked", "landed", "land_problem",
+                 "reached", "land_error", "stopping"):  # fmt: skip
+        assert name not in old[0]  # a set without an approval does not even write them
+    loaded = Sets(runner=FakeGh({LOAD: file_json(json.dumps(old))})).load_sets()
+    assert loaded == [FULL]
+    assert (loaded[0].approved, loaded[0].approvals, loaded[0].land_problem) == ({}, 0, "")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"approved": {"other": "x"}}, {"approvals": -1}, {"approved_by": 1}, {"approved_at": "2026-12-17T12:00:00"},
+        {"tags": {"polars-bio": "v1"}}, {"queued": {"functions": "yesterday"}}, {"land_problem": None},
+        {"reached": {"merged formats": "x"}}, {"reached": []}, {"land_error": 1}, {"stopping": None},
+    ],
+)  # fmt: skip
+def test_a_damaged_field_of_the_approval_is_never_replaced(change):
+    record = Sets(runner=FakeGh({LOAD: file_json(changed(**change))}))
+    with pytest.raises(StateError, match="sets.json"):
+        record.load_sets()
+
+
+# --- resuming a landing set (review round 1) ---
+
+OLD_KEYS = {
+    "issue_repo", "number", "size", "status", "round", "base", "prs", "heads", "open_findings", "updated",
+    "started", "attempts", "fix_starts", "blocked", "codex_asked", "resumed_round", "stopped_in",
+    "hand_overs", "moved", "evidence", "fix_run", "resolved",
+}  # fmt: skip
+ONE_MERGED = dict(prs_open=ONE_CLOSED, prs_merged=frozenset({"functions"}))
+
+
+def resumed(**change):
+    """What a landing set that stopped after the merge of its first PR is when it goes on."""
+    s = fix_set("landing", approved=PUSHED, approved_by="mary", approved_at=NOW - 2 * HOUR, approvals=1, merged=LANDED)
+    stopped = after(s, "hand_over", facts(), NOW - HOUR)
+    return replace(after(stopped, "wait", facts(removed_by={"needs-human": "mary"}), NOW), **change)
+
+
+def test_a_resumed_set_with_a_merged_pr_takes_a_new_approval():
+    s = resumed()
+    assert (s.status, s.merged) == ("ready", LANDED)
+    new = dict(approval_by="mary", approval_at=NOW)
+    assert next_step(s, facts(approval="valid", **new, **ONE_MERGED), CONFIG, NOW)[0] == "approve"
+    assert next_step(s, facts(approval="stranger", **new, **ONE_MERGED), CONFIG, NOW)[0] == "refuse_approval"
+    assert next_step(s, facts(**ONE_MERGED), CONFIG, NOW)[0] == "wait"
+    # The merged PR's head is no foreign push either.
+    assert next_step(s, facts(heads=PUSHED | {"functions": "merge-commit"}, **ONE_MERGED), CONFIG, NOW)[0] == "wait"
+
+
+def test_a_pr_that_a_person_merged_in_a_set_that_never_landed_behaves_as_before():
+    s = fix_set("ready")
+    seen = facts(approval="valid", approval_by="mary", approval_at=NOW, **ONE_MERGED)
+    assert next_step(s, seen, CONFIG, NOW) == ("wait", "a person is merging the PRs")
+    assert next_step(s, replace(seen, prs_open=ONE_CLOSED, heads=PUSHED | {"polars-bio": "x"}), CONFIG, NOW)[0] == "wait"
+
+
+def test_a_label_that_is_not_newer_than_the_last_approval_is_not_a_new_approval():
+    s = resumed()  # approved at NOW - 2 * HOUR, stopped at NOW - HOUR
+    for at in (NOW - HOUR, NOW - 2 * HOUR + MINUTE, NOW - 2 * HOUR):
+        old = facts(approval="valid", approval_by="mary", approval_at=at)
+        assert next_step(s, old, CONFIG, NOW)[0] == "refuse_approval"  # and that says why
+    new = facts(approval="valid", approval_by="mary", approval_at=NOW - HOUR + MINUTE)
+    assert next_step(s, new, CONFIG, NOW)[0] == "approve"
+
+
+def test_a_set_without_an_approval_is_written_with_the_old_keys():
+    assert set(module.to_json(fix_set("ready"))) == OLD_KEYS
+    assert set(module.to_json(new_set("formats", 2, "M", {}, NOW))) == OLD_KEYS
+    landing = module.to_json(resumed(approved={}, approved_by="", approved_at=None, approvals=0, merged={}))
+    assert set(landing) == OLD_KEYS
+    full = module.to_json(resumed())
+    assert set(full) - OLD_KEYS == {"approved_by", "approved_at", "approvals", "merged"}
+    assert module.from_json(full) == resumed()
+    assert module.from_json(module.to_json(fix_set("ready"))) == fix_set("ready")
+
+
+def test_needs_human_always_stops_a_landing_set_and_a_ready_set_is_not_approved_first():
+    landing = fix_set("landing", approved=PUSHED)
+    stop = facts(issue_labels=NEEDS_HUMAN, review_accepted=True)
+    assert next_step(landing, stop, CONFIG, NOW)[0] == "hand_over"
+    assert next_step(landing, replace(stop, review_accepted=False), CONFIG, NOW)[0] == "hand_over"
+    ready = fix_set("ready")
+    seen = facts(issue_labels=NEEDS_HUMAN, approval="valid", approval_by="mary", approval_at=NOW)
+    assert next_step(ready, seen, CONFIG, NOW)[0] == "wait"
+    assert next_step(ready, replace(seen, approval="stranger"), CONFIG, NOW)[0] == "wait"
+    # reviewing and the other states stay as they are.
+    assert next_step(fix_set("reviewing"), replace(stop, review_accepted=True), CONFIG, NOW)[0] == "mark_ready"
+    assert next_step(fix_set("reviewing"), replace(stop, review_accepted=False), CONFIG, NOW)[0] == "hand_over"
+
+
+# --- the end of a run of land.yml ---
+
+PUSHED_HEAD = ("polars-bio", "p2")
+
+
+def landing_run(status="landing", **change):
+    s = fix_set(status, approved=PUSHED, merged=LANDED, attempts=2, started=NOW - HOUR, evidence="passed", **change)
+    return replace(s, updated=NOW - HOUR)
+
+
+@pytest.mark.parametrize("evidence, attempts", [("passed", 0), ("failed", 0), ("missing", 2)])
+def test_a_landing_run_that_pushed_records_its_head_and_the_proof_of_it(evidence, attempts):
+    s = landing_run(land_problem="older")
+    new = module.land_ended(s, NOW, PUSHED_HEAD, evidence, "")
+    assert new.heads == PUSHED | {"polars-bio": "p2"} and new.landed == {"polars-bio": "p2"}
+    assert (new.evidence, new.started, new.attempts, new.updated, new.land_problem) == (evidence, None, attempts, NOW, "")
+    assert new.approved == PUSHED and new.status == "landing"
+
+
+def test_a_landing_run_that_pushed_is_recorded_also_after_a_hand_over():
+    stopped = landing_run("needs_human", stopped_in="landing")
+    new = module.land_ended(stopped, NOW, PUSHED_HEAD, "passed", "")
+    assert new.heads["polars-bio"] == new.landed["polars-bio"] == "p2"
+    assert (new.status, new.stopped_in, new.started) == ("needs_human", "landing", None)
+    assert new.updated == stopped.updated  # the time of the stop tells which merges were the queue's
+    # One that is being handed over stays so.
+    going = module.land_ended(landing_run(stopping="why"), NOW, PUSHED_HEAD, "passed", "")
+    assert going.stopping == "why" and going.landed == {"polars-bio": "p2"}
+
+
+def test_a_landing_run_with_a_problem_stops_the_landing_but_not_the_next_one():
+    new = module.land_ended(landing_run(), NOW, None, "missing", "the PR conflicts with master in src/lib.rs")
+    assert new.land_problem == "the PR conflicts with master in src/lib.rs"
+    assert (new.started, new.heads, new.landed, new.evidence) == (None, PUSHED, {}, "passed")
+    # After a hand-over nobody is left to tell, and a new approval starts without it.
+    late = module.land_ended(landing_run("needs_human", stopped_in="landing"), NOW, None, "missing", "conflict")
+    assert late.land_problem == "" and late.started is None
+
+
+def test_a_landing_run_that_was_lost_still_counts_as_one():
+    new = module.land_ended(landing_run(), NOW, None, "missing", "")
+    assert (new.started, new.attempts, new.land_problem, new.updated) == (None, 2, "", NOW)
+
+
+def test_a_landing_run_records_only_a_head_of_a_pr_of_the_set():
+    with pytest.raises(ValueError, match="no PR"):
+        module.land_ended(landing_run(), NOW, ("formats", "x"), "passed", "")

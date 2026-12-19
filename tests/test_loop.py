@@ -15,9 +15,23 @@ import pytest
 
 from bugpipe import cli, loop, rounds
 from bugpipe.config import load_config
-from bugpipe.github import CheckRun, Comment, GhError, GitHub, Issue, LabelEvents, OpenIssue, PullState, WorkflowRun
+from bugpipe.github import (
+    CheckRun,
+    Comment,
+    GhError,
+    GitHub,
+    Issue,
+    LabelEvents,
+    MergeState,
+    OpenIssue,
+    PullState,
+    QueueRemoval,
+    WorkflowRun,
+)
+from bugpipe.github import Unreadable
+from bugpipe.merge_checks import APPROVAL_CHECK, PINS_CHECK, UNREAD, OpenPull, Report
 from bugpipe.reviews import Finding, Review
-from bugpipe.sets import comment_key, new_set, next_step, run_ended, to_json
+from bugpipe.sets import comment_key, land_ended, new_set, next_step, run_ended, to_json
 from fake_gh import NO_NETWORK, FakeGh, http_error, pages
 
 CONFIG = replace(
@@ -233,12 +247,13 @@ class World(loop.Reader):
     prs: dict = field(default_factory=dict)  # repo -> Pr
     checks_of: dict = field(default_factory=dict)  # commit -> [CheckRun]
     job_logs: dict = field(default_factory=dict)  # check run id -> text; others cannot be read
-    workflow: dict = field(default_factory=lambda: {loop.FIX: [], loop.REVIEW: []})
+    workflow: dict = field(default_factory=lambda: {loop.FIX: [], loop.REVIEW: [], loop.LAND: []})
     stored: dict = field(default_factory=dict)  # run id -> {artifact: {file: text}}
     codex_of: dict = field(default_factory=dict)  # commit -> what Codex found in its review of it
     # Codex's threads: [repo, id, commit, resolved]. Codex never resolves them itself.
     threads: list = field(default_factory=list)
     comments: dict = field(default_factory=dict)  # (repo, number) -> [Comment]
+    pr_labels: dict = field(default_factory=dict)  # (repo, number) -> labels of a PR
     drafts: list = field(default_factory=list)
     branches: dict = field(default_factory=dict)  # repo -> the commit of bugfix/functions-345
     issue_open: bool = True
@@ -247,7 +262,8 @@ class World(loop.Reader):
 
     # Reader
     def issue(self, repo, n):
-        return Issue(n, "a bug", "reporter", "text", frozenset(self.labels_now), self.issue_open, False, False)
+        labels = self.labels_now if (repo, n) == ("functions", 345) else self.pr_labels.get((repo, n), set())
+        return Issue(n, "a bug", "reporter", "text", frozenset(labels), self.issue_open, False, False)
 
     def open_issues(self, repo):
         return []
@@ -295,6 +311,16 @@ class World(loop.Reader):
         if self.codex_of.get(head) != []:
             return ()
         return tuple(id for r, id, commit, resolved in self.threads if r == repo and not resolved and commit != head)
+
+    # Its PRs are not merged by the pipeline: the facts of a landing say that nothing is known yet.
+    def merge_state(self, repo, n):
+        return MergeState(False, None, None, None, ())
+
+    def own_checks(self, repo, commit):
+        return {}
+
+    def runs_under_way(self, repo, commit):
+        return False
 
     def runs(self, file, now):
         return sorted(self.workflow[file], key=lambda r: r.created, reverse=True)
@@ -404,7 +430,6 @@ class Sim:
         self.sets = []
         self.clock = NOW
         world.clock = NOW
-        world.pr_labels = {}
         world.resolved_by_app = []
         world.codex_requests = []
         self.review_findings = list(review_findings)
@@ -476,8 +501,12 @@ class Sim:
         run = w.run(loop.FIX, loop.fix_title("functions", 345), self.clock)
         self.sets = rounds.finish_fix(
             self.sets, "functions", 345, started=s.started, run=run, result="fix", record=record,
-            holds=True, size="S", told=False, config=CONFIG, now=self.clock,
+            size="S", told=False, config=CONFIG, now=self.clock, **self.proven(s, *record),
         )  # fmt: skip
+
+    def proven(self, s, prs, heads):
+        """What `finish` reads from the artifacts of the run: whether the proof holds, and its base."""
+        return {"holds": True}
 
     def review_run(self, ask):
         w = self.world
@@ -658,7 +687,7 @@ def proof_files(s, holds=True, round=None, patch=DIGEST):
             folder = f"{kind}-{side}"
             item = {
                 "kind": kind, "name": name, "test_file": file, "side": side, "repo": "functions",
-                "commit": BASE["functions"], "repeat": 1, "round": round or s.round, "patch": patch,
+                "commit": s.base["functions"], "repeat": 1, "round": round or s.round, "patch": patch,
             }  # fmt: skip
             plan.append(item | {"folder": folder})
             tested = "the commit with the new tests" if side == "start" else "the commit with the patch"
@@ -768,9 +797,10 @@ def test_a_head_that_cannot_be_checked_leaves_out_its_set_only(broken, bad, monk
     monkeypatch.setattr(loop, "Reader", lambda *a: world)
     monkeypatch.setattr(cli, "Sets", lambda **kw: SimpleNamespace(load_sets=lambda: [lost, other]))
     monkeypatch.setattr(cli, "_update_sets", lambda env, change: saved.extend(change([lost, other])))
+    monkeypatch.setattr(cli, "_read_bump", lambda env: (None, False))
     monkeypatch.setattr(cli, "start_workflow", lambda runner, file, inputs: started.append((file, inputs["number"])))
     plan = tmp_path / "plan.json"
-    cli._sets(SimpleNamespace(plan=plan), SimpleNamespace(runner=world.runner, now=NOW))
+    cli._sets(SimpleNamespace(plan=plan, checks=None), SimpleNamespace(runner=world.runner, now=NOW))
     assert saved[0] == lost and saved[1].started == NOW
     assert started == [(loop.FIX, "7")] and json.loads(plan.read_text()) == []
     assert "Left out functions 345: " in capsys.readouterr().out
@@ -845,7 +875,7 @@ def test_a_run_whose_push_stopped_half_way_is_recorded_as_a_failed_round():
     )  # fmt: skip
     ended = loop.find_ended(world, s, NOW + 30 * MINUTE)
     # The proof held, but not for a round that was pushed in full.
-    assert ended == loop.Ended(NOW, run, {"functions": 400}, {"functions": sha("f1")}, "failed")
+    assert ended == loop.Ended(NOW, run, {"functions": 400}, {"functions": sha("f1")}, "failed", complete=False)
     after_run = loop.apply_ended(s, ended, NOW + 30 * MINUTE)
     assert (after_run.status, after_run.heads, after_run.evidence) == ("reviewing", {"functions": sha("f1")}, "failed")
 
@@ -1360,3 +1390,1579 @@ def test_fix_finish_finds_the_heads_of_one_artifact_or_several(tmp_path):
         (many / f"heads-{n}").mkdir(parents=True)
         (many / f"heads-{n}" / "heads.json").write_text(json.dumps(record | stage))
     assert pushed_heads(many, s).prs == {"polars-bio": 541, "functions": 400}  # the last stage
+
+
+# --- the approval of the merge ---
+
+LABEL_TIME = (NOW + timedelta(hours=1)).isoformat()
+
+
+def ready_world():
+    """A world whose set is ready. The first PR, the one that gets the label, is in functions."""
+    world = World()
+    sim = Sim(world, review_findings=[0])
+    sim.scan(new=[("functions", 345, "S")])
+    for _ in range(6):
+        sim.full_ci()
+        sim.scan()
+        if sim.the_set().status == "ready":
+            break
+    assert sim.the_set().status == "ready" and loop.lead(sim.the_set()) == "functions"
+    return world, sim
+
+
+def approval(world, by, hours=1):
+    at = NOW + timedelta(hours=hours)
+    world.pr_labels[("functions", 400)] = {loop.APPROVE}
+    world.events = LabelEvents({"confirmed": APP, "size:S": "mary", loop.APPROVE: by}, {}, {loop.APPROVE: at})
+
+
+def plan_for(sim, landing=True):
+    """The scan of a ready set with the label read, as scan.yml does it."""
+    w, s = sim.world, sim.the_set()
+    w._runs = {}
+    facts = loop.read_facts(w, s, CONFIG, sim.clock, landing=landing)
+    return loop.plan([s], {("functions", 345): (s, facts)}, {}, CONFIG, sim.clock, landing=landing), facts
+
+
+def test_the_label_of_an_approver_after_the_push_approves_the_set():
+    world, sim = ready_world()
+    approval(world, "mary")
+    planned, seen = plan_for(sim)
+    assert (seen.facts.approval, seen.facts.approval_by) == ("valid", "mary")
+    (action,) = planned.actions
+    assert action.step == "approve" and action.add == () and action.remove == ()
+    repo, n, key, text = action.comment
+    assert (repo, n, key) == ("functions", 345, f"approve-{int((NOW + timedelta(hours=1)).timestamp())}")
+    assert "`mary`" in text and "biodatageeks/datafusion-bio-functions#400" in text
+    s = sim.the_set()
+    assert all(f"`{head}`" in text for head in s.heads.values())
+    # The comment is carried out, and the set is recorded as landing with a copy of the heads.
+    actions = loop.actions_from_json(loop.actions_json(planned.actions))
+    done = loop.carry_out(writer(world), actions, sim.clock)
+    (landing,) = loop.record_done([s], actions, done, CONFIG, sim.clock)
+    assert (landing.status, landing.approved, landing.approved_by) == ("landing", s.heads, "mary")
+    assert len(comments_on_the_issue(world)) == 2  # the announcement, and this one
+
+
+def test_without_the_switch_no_approval_is_read_or_planned():
+    world, sim = ready_world()
+    approval(world, "mary")
+    planned, seen = plan_for(sim, landing=False)
+    assert seen.facts.approval == "none" and planned.actions == []
+    # Even facts that carry an approval do nothing.
+    s = sim.the_set()
+    facts = replace(loop.read_facts(world, s, CONFIG, sim.clock, landing=True).facts)
+    assert facts.approval == "valid"
+    assert loop.plan([s], {("functions", 345): (s, loop.Seen(facts, None, {}))}, {}, CONFIG, sim.clock).actions == []
+
+
+@pytest.mark.parametrize(
+    "by, hours, why",
+    [("mary via biodatageeks-codex-request", 1, "`mary via"), ("stranger", 1, "`stranger`"), ("mary", -1, "before")],
+)
+def test_a_label_that_does_not_count_is_removed_and_explained_once(by, hours, why):
+    world, sim = ready_world()
+    approval(world, by, hours)
+    world.pr_labels[("functions", 400)] = {loop.APPROVE}
+    planned, _ = plan_for(sim)
+    (action,) = planned.actions
+    assert action.step == "refuse_approval"
+    assert action.remove == (("functions", 400, loop.APPROVE),)
+    repo, n, key, text = action.comment
+    assert (repo, n, key) == ("functions", 400, f"refuse_approval-{int((NOW + timedelta(hours=hours)).timestamp())}")
+    assert why in text and "Only `mary` can approve" in text  # the names that count
+    actions = loop.actions_from_json(loop.actions_json(planned.actions))
+    done = loop.carry_out(writer(world), actions, sim.clock)
+    assert done == [0] and world.pr_labels[("functions", 400)] == set()
+    # The record is lost: the same key is planned again and posts nothing new.
+    again = loop.carry_out(writer(world), actions, sim.clock)
+    assert again == [0] and len(world.comments[("functions", 400)]) == 1
+    (still,) = loop.record_done([sim.the_set()], actions, done, CONFIG, sim.clock)
+    assert still.status == "ready" and still.approvals == 1
+    assert still.approvals == 1
+
+
+def test_the_label_before_the_set_is_ready_is_neither_used_nor_removed():
+    world = World()
+    sim = Sim(world, review_findings=[0])
+    sim.scan(new=[("functions", 345, "S")])
+    approval(world, "stranger")
+    for _ in range(4):
+        s = sim.the_set()
+        if s.status == "ready":
+            break
+        world._runs = {}
+        facts = loop.read_facts(world, s, CONFIG, sim.clock, landing=True).facts
+        assert facts.approval == "none"
+        sim.full_ci()
+        planned = sim.scan()
+        assert all(a.step not in ("approve", "refuse_approval") and a.remove == () for a in planned.actions)
+    # Set before the last push, it counts as soon as the set is ready.
+    approval(world, "mary")
+    planned, _ = plan_for(sim)
+    assert [a.step for a in planned.actions] == ["approve"]
+
+
+def test_a_label_that_somebody_took_away_while_landing_is_put_back():
+    world, sim = ready_world()
+    s = replace(sim.the_set(), status="landing", approved=dict(sim.the_set().heads), approvals=1)
+    sim.sets = [s]
+    world.events = LabelEvents({loop.APPROVE: "mary"}, {loop.APPROVE: "a-collaborator"}, {loop.APPROVE: NOW})
+    planned, seen = plan_for(sim)
+    assert seen.facts.approval == "taken"
+    (action,) = planned.actions
+    assert (action.step, action.add) == ("labels", (("functions", 400, loop.APPROVE),))
+    # If an approver withdraws it, or the App itself took it away, it is not put back: the set stops.
+    for who, state in (("mary", "withdrawn"), (APP, "none")):
+        world.events = LabelEvents({loop.APPROVE: "mary"}, {loop.APPROVE: who}, {loop.APPROVE: NOW})
+        planned, seen = plan_for(sim)
+        assert (seen.facts.approval, [a.step for a in planned.actions]) == (state, ["hand_over", "clean_up"])
+    # While landing the pipeline's own commits are younger than the label: it stays valid.
+    approval(world, "mary", hours=-5)
+    assert plan_for(sim)[1].facts.approval == "valid"
+    assert [x.step for x in plan_for(sim)[0].actions] == []
+
+
+def test_the_facts_of_an_approval_survive_their_artifact():
+    world, sim = ready_world()
+    approval(world, "mary")
+    facts = plan_for(sim)[1].facts
+    again = loop.facts_from_json(json.loads(json.dumps(loop.facts_json(facts))))
+    assert again == facts and again.approval_at == NOW + timedelta(hours=1)
+
+
+def test_a_label_that_the_events_show_but_the_pr_does_not_have_is_not_there():
+    world, sim = ready_world()
+    approval(world, "stranger")
+    world.pr_labels[("functions", 400)] = set()  # deleted from the repository, say
+    planned, seen = plan_for(sim)
+    assert seen.facts.approval == "none" and planned.actions == []
+
+
+def test_a_refusal_and_an_approval_are_posted_once_for_each_label_event():
+    world, sim = ready_world()
+    approval(world, "stranger", hours=1)
+    planned, _ = plan_for(sim)
+    actions = loop.actions_from_json(loop.actions_json(planned.actions))
+    loop.carry_out(writer(world), actions, sim.clock)  # the record is lost
+    world.pr_labels[("functions", 400)] = {loop.APPROVE}  # and the label was set again, by the same one
+    planned, _ = plan_for(sim)
+    loop.carry_out(writer(world), loop.actions_from_json(loop.actions_json(planned.actions)), sim.clock)
+    assert len(world.comments[("functions", 400)]) == 1  # the same event
+    approval(world, "stranger", hours=2)
+    planned, _ = plan_for(sim)
+    loop.carry_out(writer(world), loop.actions_from_json(loop.actions_json(planned.actions)), sim.clock)
+    assert len(world.comments[("functions", 400)]) == 2  # another event
+
+
+def test_the_announcement_offers_the_label_only_with_landing_on():
+    world, sim = ready_world()
+    s = replace(sim.the_set(), status="full_ci")
+    sim.sets = [s]
+    for landing, offered in ((False, False), (True, True)):
+        facts = loop.read_facts(world, s, CONFIG, sim.clock, landing=landing).facts
+        planned = loop.plan([s], {("functions", 345): (s, loop.Seen(facts, None, {}))}, {}, CONFIG, sim.clock, landing=landing)
+        (action,) = [a for a in planned.actions if a.step == "announce_ready"]
+        assert ("approved:merge" in action.comment[3]) is offered
+
+
+# --- landing: three sets of formats that are approved together ---
+
+PAIRS = {299: (306, 542), 301: (307, 545), 302: (308, 544)}  # issue -> its PRs in formats and polars-bio
+QUEUE_BOT = "github-merge-queue[bot]"
+BOTH_CHECKS = {"bug-pipeline/approval": "success", "bug-pipeline/pins": "success"}
+
+
+@dataclass
+class LandPr:
+    issue: int
+    head: str
+    pins: dict = field(default_factory=dict)
+    merged: str | None = None
+    merged_at: datetime | None = None
+    open: bool = True
+    mergeable: bool | None = True
+    removals: tuple = ()
+
+
+class LandWorld(loop.Reader):
+    """GitHub for sets that are landing: merge queues, releases and tags."""
+
+    def __init__(self):
+        self.config = CONFIG
+        self.clock = NOW
+        self.prs = {}
+        self.queue = {"formats": [], "polars-bio": []}
+        self.labels_on = {}  # (repo, number) -> labels
+        self.events = {}  # (repo, number) -> {label: (who, when, set)}
+        self.talk = {}
+        self.closed = []
+        self.deleted = []
+        self.tags = []  # (tag, commits of formats in it)
+        self.release_log = []  # WorkflowRun
+        self.asked = 0
+        self.lists_releases = True  # GitHub may list a run late
+        self.releases_work = True
+        self.master_pin = "v1.17.1"
+        for n, numbers in PAIRS.items():
+            for repo, pr in zip(("formats", "polars-bio"), numbers, strict=True):
+                self.prs[repo, pr] = LandPr(n, sha(f"{pr}"), {"formats": "a" * 40} if repo == "polars-bio" else {})
+
+    def label(self, repo, n, name, who, present=True):
+        self.events.setdefault((repo, n), {})[name] = (who, self.clock, present)
+        here = self.labels_on.setdefault((repo, n), set())
+        (here.add if present else here.discard)(name)
+
+    # Reader
+    def issue(self, repo, n):
+        labels = frozenset(self.labels_on.get((repo, n), ()))
+        return Issue(n, "a bug", "reporter", "text", labels, (repo, n) not in self.closed, False, False)
+
+    def labels(self, repo, n):
+        events = self.events.get((repo, n), {})
+        return LabelEvents(
+            {k: who for k, (who, _, on) in events.items() if on},
+            {k: who for k, (who, _, on) in events.items() if not on},
+            {k: at for k, (_, at, on) in events.items() if on},
+        )
+
+    def fix_prs(self, repo, n):
+        return []
+
+    def pull(self, repo, n):
+        p = self.prs[repo, n]
+        return PullState(p.open, p.merged is not None, p.head, False, f"{repo} {n}")
+
+    def checks(self, repo, commit):
+        return [check("ci-ok")]
+
+    def ready_at(self, repo, n):
+        return NOW - MINUTE
+
+    def commit_time(self, repo, commit):
+        return NOW - timedelta(days=1)
+
+    def unrecorded(self, s, repo, head):
+        return False
+
+    def resolvable(self, repo, n, head, now):
+        return ()
+
+    def runs(self, file, now):
+        return []
+
+    def merge_state(self, repo, n):
+        p = self.prs[repo, n]
+        return MergeState((repo, n) in self.queue[repo], p.mergeable, p.merged, p.merged_at, p.removals)
+
+    def own_checks(self, repo, commit):
+        return BOTH_CHECKS
+
+    def runs_under_way(self, repo, commit):
+        return False
+
+    def release_runs(self, repo, since):
+        assert repo == "formats"
+        return [r for r in self.release_log if not r.done or r.created >= since] if self.lists_releases else []
+
+    def release_with(self, repo, commit):
+        return next((tag for tag, commits in reversed(self.tags) if commit in commits), None)
+
+    def pins(self, repo, commit):
+        assert repo == "polars-bio"
+        return {"formats": self.master_pin} if commit == "master" else self.pr_of(commit).pins
+
+    def newest(self, repo):
+        return "master"
+
+    def pr_of(self, head):
+        return next(p for p in self.prs.values() if p.head == head)
+
+    # what GitHub does between two scans
+    def go_on(self):
+        for repo, waiting in self.queue.items():
+            assert len(waiting) <= 1  # the pipeline queues one PR after another
+            for key in list(waiting):
+                waiting.remove(key)
+                p = self.prs[key]
+                if p.mergeable is False:
+                    p.removals += (QueueRemoval(self.clock, "merge_conflict", QUEUE_BOT),)
+                    continue
+                p.merged, p.merged_at, p.open = f"merge-{key[1]}", self.clock, False
+                if repo == "polars-bio":
+                    self.master_pin = p.pins["formats"]
+        for i, r in enumerate(self.release_log):
+            if not r.done and self.lists_releases:
+                self.release_log[i] = replace(r, done=True, worked=self.releases_work)
+                if self.releases_work:
+                    merged = {p.merged for (repo, _), p in self.prs.items() if repo == "formats" and p.merged}
+                    self.tags.append((f"v1.17.{len(self.tags) + 2}", merged))
+
+
+class LandHub:
+    """The calls of loop.Writer, on a LandWorld."""
+
+    def __init__(self, world):
+        self.world = world
+
+    def add_labels(self, repo, n, labels):
+        for name in labels:
+            self.world.label(repo, n, name, APP)
+
+    def label_events(self, repo, n):
+        return self.world.labels(repo, n)
+
+    def remove_label(self, repo, n, label):
+        if label in self.world.labels_on.get((repo, n), ()):
+            self.world.label(repo, n, label, APP, present=False)
+
+    def comments(self, repo, n):
+        return list(self.world.talk.get((repo, n), []))
+
+    def is_own(self, comment, marker):
+        return comment.author == APP and comment.body.startswith(marker)
+
+    def post_comment(self, repo, n, marker, body):
+        self.world.talk.setdefault((repo, n), []).append(Comment(1, APP, body))
+
+    def issue(self, repo, n):
+        return self.world.issue(repo, n)
+
+    def pull(self, repo, n):
+        return self.world.pull(repo, n)
+
+    def merge_state(self, repo, n):
+        return self.world.merge_state(repo, n)
+
+    def branch_head(self, repo, name):
+        return next(p.head for (r, _), p in self.world.prs.items() if r == repo and name == f"bugfix/formats-{p.issue}")
+
+    def delete_branch(self, repo, name):
+        self.world.deleted.append((repo, name))
+
+    def enqueue(self, node_id, head):
+        repo, n = node_id.split()
+        if (repo, int(n)) in self.world.queue[repo]:
+            raise GhError(1, "POST graphql")
+        self.world.queue[repo].append((repo, int(n)))
+
+    def dequeue(self, node_id):
+        repo, n = node_id.split()
+        if (repo, int(n)) not in self.world.queue[repo]:
+            raise GhError(1, "POST graphql")
+        self.world.queue[repo].remove((repo, int(n)))
+
+    def start_release(self, repo):
+        assert repo == "formats"
+        self.world.asked += 1
+        self.world.release_log.append(
+            WorkflowRun(9000 + self.world.asked, "bug-pipeline-release", self.world.clock, False, False)
+        )
+
+    def close_issue(self, repo, n):
+        self.world.closed.append((repo, n))
+
+
+class LandSim:
+    """scan.yml and land.yml, until all sets are closed or nothing is to be done."""
+
+    def __init__(self, approved=tuple(PAIRS)):
+        w = self.world = LandWorld()
+        self.writer = loop.Writer.__new__(loop.Writer)
+        self.writer.config, self.writer.hub = CONFIG, LandHub(w)
+        self.log = []  # (issue, step)
+        self.landings = []  # (issue, tag) of each run of land.yml
+        self.switch = True  # LANDING_ENABLED
+        self.all_work = True  # each step of the App has to work
+        self.cured = True  # a landing commit solves the conflict with master
+        self.proofs = []  # how the proofs of the next landing runs end; after them all hold
+        self.pushed = []  # the landing commits
+        self.sets = [
+            replace(
+                new_set("formats", n, "S", {}, NOW), status="ready", started=None, evidence="passed",
+                prs={"formats": a, "polars-bio": b}, heads={"formats": sha(f"{a}"), "polars-bio": sha(f"{b}")},
+            )
+            for n, (a, b) in PAIRS.items()
+        ]  # fmt: skip
+        for n in approved:
+            self.approve(n)
+
+    def approve(self, n):
+        self.world.label("formats", PAIRS[n][0], loop.APPROVE, "mary")
+
+    def set_of(self, n):
+        return next(s for s in self.sets if s.number == n)
+
+    def status(self):
+        return {s.number: s.status for s in self.sets}
+
+    def steps(self, step):
+        return [n for n, x in self.log if x == step]
+
+    def said(self, n):
+        return [c.body for c in self.world.talk.get(("formats", n), [])]
+
+    def scan(self, go_on=True):
+        w = self.world
+        seen = {
+            ("formats", s.number): (s, loop.read_facts(w, s, CONFIG, w.clock, landing=self.switch))
+            for s in self.sets if s.status != "closed"
+        }  # fmt: skip
+        planned = loop.plan(self.sets, seen, {}, CONFIG, w.clock, landing=self.switch)
+        # The job with the App's key leaves out nothing that was just planned.
+        assert loop.recorded(planned.actions, planned.sets) == set(range(len(planned.actions)))
+        assert [s.number for s in planned.sets] == list(PAIRS)  # the order of the record stays
+        self.sets = planned.sets
+        for start in planned.starts:
+            assert start.file == loop.LAND and start.inputs["dry_run"] == "false"
+            self.land_run(int(start.inputs["number"]))
+        actions = loop.actions_from_json(loop.actions_json(planned.actions))
+        errors = {}
+        done = loop.carry_out(self.writer, actions, w.clock, errors)
+        assert len(done) == len(actions) or not self.all_work
+        done, errors = loop.done_from_json(loop.done_json(done, errors), len(actions))
+        self.log += [(actions[i].set["number"], actions[i].step) for i in done]
+        self.sets = loop.record_done(self.sets, actions, done, CONFIG, w.clock + MINUTE, errors)
+        w.clock += 5 * MINUTE
+        if go_on:
+            w.go_on()
+        w.clock += 5 * MINUTE
+        return planned
+
+    def land_run(self, n):
+        """land.yml: the landing commit and the proof of it, as its last job records them."""
+        s = self.set_of(n)
+        assert s.status == "landing" and s.started
+        p = self.world.prs["polars-bio", PAIRS[n][1]]
+        tag = max([s.tags["formats"], self.world.master_pin], key=lambda t: int(t.split(".")[2]))
+        self.landings.append((n, tag))
+        if p.head not in self.pushed or p.pins != {"formats": tag} or not p.mergeable:  # else only the proof is made
+            p.head, p.pins = sha(f"{len(self.landings)}d{n}"), {"formats": tag}
+            self.pushed.append(p.head)
+        p.mergeable = self.cured
+        new = land_ended(s, self.world.clock, ("polars-bio", p.head), self.proofs.pop(0) if self.proofs else "passed", "")
+        self.sets = [new if x is s else x for x in self.sets]
+
+    def run(self, scans=40):
+        for _ in range(scans):
+            self.scan()
+
+
+def test_three_sets_land_with_one_release():
+    sim = LandSim()
+    sim.run()
+    assert sim.status() == dict.fromkeys(PAIRS, "closed")
+    # go_on checks that each queue has one PR at a time.
+    assert sim.steps("enqueue") == [299, 301, 302] * 2
+    assert sim.world.asked == 1
+    assert sim.landings == [(n, "v1.17.2") for n in PAIRS]
+    assert sim.world.closed == []  # that waits for the release of polars-bio, see test_release.py
+    assert len(sim.world.deleted) == 6
+    for n, (a, b) in PAIRS.items():
+        approved, finished = sim.said(n)
+        assert "approved the merge" in approved and finished.startswith(loop.set_marker("finish_landing"))
+        assert f"biodatageeks/datafusion-bio-formats#{a}" in finished and f"biodatageeks/polars-bio#{b}" in finished
+        assert "v1.17.2" in finished and "stays open" in finished and "`fixed-on-master`" in finished
+        assert "fixed-on-master" in sim.world.labels_on["formats", n]
+
+
+def stopped(sim, scans=12):
+    """The last comment on the issue of 299, once its set has stopped."""
+    for _ in range(scans):
+        sim.scan()
+    assert sim.status()[299] == "needs_human"
+    return sim.said(299)[-1]
+
+
+def approve_again(sim):
+    """A person does what the comment says."""
+    sim.world.label("formats", 299, "needs-human", "mary", present=False)
+    sim.scan()
+    assert sim.status()[299] == "ready"
+    sim.world.clock += MINUTE
+    sim.approve(299)
+
+
+def test_a_proof_that_was_not_made_is_made_again_for_the_same_commit():
+    sim = LandSim(approved=(299,))
+    sim.proofs = ["missing", "missing"]
+    sim.run()
+    assert sim.status()[299] == "closed"
+    assert len(sim.landings) == 3 and len(sim.pushed) == 1
+    assert sim.steps("hand_over") == [] and sim.steps("enqueue") == [299, 299]
+
+
+def test_the_third_proof_that_was_not_made_hands_the_set_over_and_a_new_approval_starts_again():
+    sim = LandSim(approved=(299,))
+    sim.proofs = ["missing"] * 3
+    text = stopped(sim)
+    assert len(sim.landings) == 3 and "3 runs in a row" in text and "proof" in text
+    assert "then add `approved:merge`" in text
+    approve_again(sim)
+    sim.run()
+    assert sim.status()[299] == "closed"
+    assert len(sim.landings) == 4 and len(sim.pushed) == 1
+
+
+def test_lost_proofs_count_again_only_after_one_that_was_made():
+    s = LandSim(approved=(299,)).set_of(299)
+    s = replace(s, status="landing", attempts=2, started=NOW)
+    assert land_ended(s, NOW, ("polars-bio", sha("cd")), "missing", "").attempts == 2
+    for made in ("passed", "failed"):
+        assert land_ended(s, NOW, ("polars-bio", sha("cd")), made, "").attempts == 0
+
+
+def test_after_a_proof_that_does_not_hold_the_comment_offers_no_approval():
+    sim = LandSim(approved=(299,))
+    sim.proofs = ["failed"]
+    text = stopped(sim)
+    assert len(sim.landings) == 1 and "the evidence failed" in text
+    assert "a new approval does not help" in text and "then add `approved:merge`" not in text
+    assert "Push a commit" in text and "by hand" in text and "Close this issue" in text
+    # `pulls push` refuses a round on top of a landing commit, so none is offered.
+    assert "round" not in text.split("**Ways on:**")[1]
+    # As it says: the same commit is not tried again.
+    approve_again(sim)
+    assert "a new approval does not help" in stopped(sim) and len(sim.landings) == 1
+
+
+def test_a_person_fixes_the_pr_after_a_proof_that_does_not_hold_and_merges_it_by_hand():
+    sim = LandSim(approved=(299,))
+    sim.proofs = ["failed"]
+    stopped(sim)
+    p = sim.world.prs["polars-bio", 542]
+    p.head = sha("fee")
+    sim.run(2)
+    assert sim.status()[299] == "needs_human"
+    p.merged, p.merged_at, p.open = "by-hand", sim.world.clock, False
+    sim.run(2)
+    assert sim.status()[299] == "closed"
+
+
+def test_ci_that_failed_is_no_reason_to_make_the_proof_again():
+    sim = LandSim(approved=(299,))
+    sim.proofs = ["missing"]
+    while not sim.pushed:
+        sim.scan()
+    sim.world.checks = lambda repo, commit: [
+        check("ci-ok", conclusion="failure" if commit in sim.pushed else "success")
+    ]
+    assert "CI failed" in stopped(sim) and len(sim.landings) == 1
+
+
+def test_a_conflict_in_the_queue_stops_only_its_set():
+    sim = LandSim()
+    sim.world.prs["formats", 307].mergeable = None  # GitHub finds the conflict in the queue only
+    sim.scan()
+    sim.scan()  # 299 is queued and merged
+    sim.world.prs["formats", 307].mergeable = True
+    sim.scan(go_on=False)
+    assert sim.world.queue["formats"] == [("formats", 307)]
+    sim.world.prs["formats", 307].mergeable = False
+    sim.world.go_on()
+    sim.run()
+    assert sim.status() == {299: "closed", 301: "needs_human", 302: "closed"}
+    assert "merge_conflict" in sim.said(301)[-1].replace("\\", "")
+    assert sim.world.asked == 1 and sim.landings == [(299, "v1.17.2"), (302, "v1.17.2")]
+
+
+def test_a_person_takes_a_pr_out_of_the_queue():
+    sim = LandSim()
+    for _ in range(30):
+        sim.scan(go_on=False)
+        if sim.world.queue["polars-bio"] == [("polars-bio", 545)]:
+            break
+        sim.world.go_on()
+    sim.world.queue["polars-bio"].clear()
+    sim.world.prs["polars-bio", 545].removals = (QueueRemoval(sim.world.clock, "manual", "eve"),)
+    sim.run()
+    assert sim.status() == {299: "closed", 301: "needs_human", 302: "closed"}
+    assert "eve" in sim.said(301)[-1]
+    # The label is gone, so that the set is not approved again at once.
+    assert loop.APPROVE not in sim.world.labels_on["formats", 307]
+
+
+def test_a_release_that_fails_twice_stops_all_its_sets_and_they_go_on_after_a_new_approval():
+    sim = LandSim()
+    sim.world.releases_work = False
+    sim.run()
+    assert sim.status() == dict.fromkeys(PAIRS, "needs_human") and sim.world.asked == 2
+    link = "https://github.com/biodatageeks/datafusion-bio-formats/actions/runs/9002"
+    assert all(link in sim.said(n)[-1] for n in PAIRS)
+    # Repaired: each set goes on where it stopped.
+    sim.world.releases_work = True
+    for n in PAIRS:
+        sim.world.label("formats", n, "needs-human", "mary", present=False)
+        sim.approve(n)
+    sim.run()
+    assert sim.status() == dict.fromkeys(PAIRS, "closed") and sim.world.asked == 3
+    assert sim.steps("enqueue") == [299, 301, 302] * 2
+
+
+def test_the_approver_withdraws_after_the_upstream_merge():
+    sim = LandSim(approved=(299,))
+    while sim.set_of(299).tags == {}:
+        sim.scan()
+    sim.world.label("formats", 306, loop.APPROVE, "mary", present=False)
+    sim.run(3)
+    assert sim.status()[299] == "needs_human" and "`mary`" in sim.said(299)[-1]
+    merged = sim.set_of(299).merged
+    assert merged == {"formats": "merge-306"}
+    sim.world.label("formats", 299, "needs-human", "mary", present=False)
+    sim.run(3)
+    assert sim.status()[299] == "ready"  # only a new approval goes on
+    sim.approve(299)
+    sim.scan()
+    again = sim.said(299)[-1]
+    assert "polars-bio#542" in again and "datafusion-bio-formats#306" not in again  # only what is still to be merged
+    sim.run()
+    assert sim.status()[299] == "closed" and sim.world.asked == 1
+    assert sim.steps("enqueue") == [299, 299]
+
+
+def test_a_closed_issue_takes_the_pr_out_of_the_queue():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.scan(go_on=False)
+    assert sim.world.queue["formats"] == [("formats", 306)]
+    sim.world.closed.append(("formats", 299))
+    sim.scan(go_on=False)
+    assert sim.status()[299] == "closed" and sim.world.queue["formats"] == []
+
+
+def test_a_pr_that_github_never_queues_stops_its_set_and_the_others_land(monkeypatch):
+    sim = LandSim()
+    sim.all_work = False
+    real = LandHub.enqueue
+
+    def enqueue(self, node_id, head):
+        if node_id == "formats 306":
+            raise GhError(1, "POST graphql", said="A conversation must be resolved")
+        real(self, node_id, head)
+
+    monkeypatch.setattr(LandHub, "enqueue", enqueue)
+    sim.run(90)
+    assert sim.status() == {299: "needs_human", 301: "closed", 302: "closed"}
+    why = sim.said(299)[-1]
+    assert "6 hours" in why and "A conversation must be resolved" in why
+
+
+def test_a_landing_commit_that_does_not_solve_the_conflict_is_not_repeated_for_ever():
+    sim = LandSim(approved=(299,))
+    sim.cured = False
+    sim.run(100)
+    assert sim.status()[299] == "needs_human" and "6 hours" in sim.said(299)[-1]
+    assert len(sim.landings) < 40
+
+
+@pytest.mark.parametrize("how", ["skip", "switch"])
+def test_skip_and_the_switch_take_the_pr_out_of_the_queue(how):
+    sim = LandSim()
+    sim.scan()
+    sim.scan(go_on=False)
+    assert sim.world.queue["formats"] == [("formats", 306)]
+    if how == "skip":
+        sim.world.label("formats", 299, "pipeline:skip", "mary")
+    else:
+        sim.switch = False
+    sim.scan(go_on=False)
+    assert sim.world.queue["formats"] == []
+    assert ("pipeline:skip" if how == "skip" else "switched off") in sim.said(299)[-1].replace("\\", "")
+    assert loop.APPROVE not in sim.world.labels_on["formats", 306]
+    sim.run()
+    others = "closed" if how == "skip" else "needs_human"
+    assert sim.status() == {299: "needs_human", 301: others, 302: others}
+
+
+def test_a_pr_that_merges_while_its_set_is_stopped_is_recorded(monkeypatch):
+    """It merges after the facts of the scan were read. A person's merge later is no merge of the pipeline."""
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.scan(go_on=False)
+    sim.world.label("formats", 299, "pipeline:skip", "mary")
+    real = LandHub.dequeue
+
+    def dequeue(self, node_id):
+        self.world.go_on()
+        real(self, node_id)
+
+    monkeypatch.setattr(LandHub, "dequeue", dequeue)
+    sim.scan()
+    assert sim.set_of(299).status == "needs_human" and sim.set_of(299).merged == {}
+    sim.scan()
+    assert sim.set_of(299).merged == {"formats": "merge-306"}
+    p = sim.world.prs["polars-bio", 542]
+    p.merged, p.merged_at, p.open = "by-hand", sim.world.clock, False
+    sim.scan()
+    assert sim.status()[299] == "closed"
+
+
+def test_a_merge_is_recorded_by_the_scan_that_finds_the_switch_off():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.scan(go_on=False)
+    sim.world.go_on()
+    sim.switch = False
+    sim.scan(go_on=False)
+    s = sim.set_of(299)
+    assert (s.status, s.merged) == ("needs_human", {"formats": "merge-306"})
+
+
+def test_the_set_that_was_approved_first_lands_first():
+    sim = LandSim(approved=())
+    for n in (302, 299, 301):
+        sim.approve(n)
+        sim.world.clock += MINUTE
+    sim.run()
+    assert sim.steps("enqueue") == [302, 299, 301] * 2
+
+
+def test_a_release_is_not_asked_again_when_the_set_that_asked_stops():
+    sim = LandSim(approved=(299, 301))
+    sim.world.lists_releases = False
+    while sim.world.asked == 0:
+        sim.scan()
+    (asked,) = sim.steps("release")
+    sim.world.label("formats", PAIRS[asked][0], loop.APPROVE, "mary", present=False)
+    sim.scan()
+    assert sim.status()[asked] == "needs_human" and sim.world.asked == 1
+    sim.world.lists_releases = True
+    sim.run()
+    assert sim.world.asked == 1 and sorted(sim.status().values()) == ["closed", "needs_human", "ready"]
+
+
+def test_the_reason_of_a_hand_over_survives_a_failed_comment(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    sim.scan()
+    sim.sets[0] = replace(sim.set_of(299), land_problem="a conflict in src/a.py")
+    real, fails = LandHub.post_comment, [True]
+
+    def post(self, *args):
+        if fails.pop() if fails else False:
+            raise GhError(1, "POST comments", 502)
+        real(self, *args)
+
+    monkeypatch.setattr(LandHub, "post_comment", post)
+    sim.scan()
+    sim.scan()
+    assert sim.status()[299] == "needs_human" and "a conflict in" in sim.said(299)[-1]
+    assert "needs-human" in sim.world.labels_on["formats", 299]
+
+
+STOPPED = "The automatic fix stopped"
+STOP_CALLS = {  # the calls of a hand-over -> the method of the hub, and the label if it sets one
+    "comment": ("post_comment", None),
+    "needs-human": ("add_labels", "needs-human"),
+    "approval": ("remove_label", loop.APPROVE),
+    "dequeue": ("dequeue", None),
+}
+
+
+class Refusing:
+    """GitHub refuses one kind of call, the next `times` ones or always."""
+
+    def __init__(self, monkeypatch, method, label=None, times=10**6, said="Resource not accessible"):
+        self.left, self.tries = times, 0
+        real = getattr(LandHub, method)
+
+        def call(hub, *args):
+            about = args[-1] if label else None
+            if about == label or label in (about or ()):
+                self.tries += 1
+                if self.left > 0:
+                    self.left -= 1
+                    raise GhError(1, method, 403, said=said)
+            return real(hub, *args)
+
+        monkeypatch.setattr(LandHub, method, call)
+
+
+def stuck_in_the_queue(approved=(299,)):
+    """The next scan hands 299 over, with an approval that is still valid."""
+    sim = LandSim(approved=approved)
+    sim.all_work = False
+    sim.scan()
+    sim.scan(go_on=False)
+    assert sim.world.queue["formats"] == [("formats", 306)]
+    sim.world.clock += timedelta(hours=4)
+    return sim
+
+
+def stops(sim, n=299):
+    return [text for text in sim.said(n) if STOPPED in text]
+
+
+@pytest.mark.parametrize("always", [False, True], ids=["once", "always"])
+@pytest.mark.parametrize("call", STOP_CALLS)
+def test_a_stop_that_has_begun_is_never_taken_back(monkeypatch, call, always):
+    sim = stuck_in_the_queue()
+    refused = Refusing(monkeypatch, *STOP_CALLS[call], times=10**6 if always else 1)
+    on_issue, on_pr = (sim.world.labels_on.setdefault(x, set()) for x in (("formats", 299), ("formats", 306)))
+    for scan in range(1, 7):
+        sim.scan(go_on=False)
+        # One refused call holds up none of the others, already in the first scan.
+        works = not always and scan > 1
+        assert len(stops(sim)) == (works or call != "comment")
+        assert ("needs-human" in on_issue) == ("needs-human" in on_pr) or call == "needs-human"
+        assert ("needs-human" in on_issue) == (works or call != "needs-human")
+        assert (loop.APPROVE not in on_pr) == (works or call != "approval")
+        assert (sim.world.queue["formats"] == []) == (works or call != "dequeue")
+        assert refused.tries >= scan or not always  # it is tried again in each scan
+        assert sim.steps("enqueue") == [299] and sim.world.asked == 0
+    refused.left = 0
+    sim.scan(go_on=False)
+    (text,) = stops(sim)
+    assert "4 hours" in text and sim.status()[299] == "needs_human" and sim.set_of(299).stopping == ""
+    assert "needs-human" in on_issue and loop.APPROVE not in on_pr and sim.world.queue["formats"] == []
+    assert sim.scan().actions == []
+    # Only a new approval goes on.
+    sim.world.label("formats", 299, "needs-human", "mary", present=False)
+    sim.run(3)
+    assert sim.status()[299] == "ready" and sim.steps("enqueue") == [299]
+    sim.approve(299)
+    sim.run()
+    assert sim.status()[299] == "closed" and len(stops(sim)) == 1
+
+
+def test_a_stopped_set_s_pr_that_still_merges_is_recorded_and_nothing_follows(monkeypatch):
+    sim = stuck_in_the_queue()
+    Refusing(monkeypatch, "dequeue")
+    sim.scan(go_on=False)
+    sim.scan(go_on=False)
+    sim.world.go_on()
+    sim.run(5)
+    s = sim.set_of(299)
+    assert (s.status, s.merged, s.stopping) == ("needs_human", {"formats": "merge-306"}, "")
+    assert sim.world.asked == 0 and sim.steps("enqueue") == [299] and len(stops(sim)) == 1
+
+
+def test_the_merge_after_a_failed_comment_asks_for_no_release(monkeypatch):
+    sim = stuck_in_the_queue()
+    Refusing(monkeypatch, "post_comment")
+    Refusing(monkeypatch, "dequeue")
+    sim.scan()  # the PR merges
+    sim.run(5)
+    assert sim.set_of(299).status == "landing" and sim.world.asked == 0 and sim.steps("enqueue") == [299]
+
+
+def test_the_last_pr_that_still_merges_does_not_close_the_stopped_set(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    while sim.world.queue["polars-bio"] == []:
+        sim.world.go_on()
+        sim.scan(go_on=False)
+    sim.world.clock += timedelta(hours=4)
+    Refusing(monkeypatch, "dequeue")
+    sim.scan(go_on=False)
+    sim.world.go_on()
+    sim.scan()
+    assert sim.status()[299] == "needs_human"  # not "all PRs are merged", as if a person had done it
+    sim.scan()
+    assert set(sim.set_of(299).merged) == {"formats", "polars-bio"} and len(stops(sim)) == 1
+
+
+def test_the_approval_of_a_set_that_stops_is_not_put_back(monkeypatch):
+    sim = stuck_in_the_queue()
+    Refusing(monkeypatch, "post_comment")
+    Refusing(monkeypatch, *STOP_CALLS["approval"])
+    sim.scan(go_on=False)
+    sim.world.label("formats", 306, loop.APPROVE, "eve", present=False)
+    sim.scan(go_on=False)
+    assert sim.set_of(299).status == "landing" and loop.APPROVE not in sim.world.labels_on["formats", 306]
+
+
+def test_a_stopping_set_that_cannot_be_read_holds_up_no_release(monkeypatch):
+    sim = LandSim(approved=(301,))
+    sim.all_work = False
+    Refusing(monkeypatch, "start_release")
+    while sim.set_of(301).merged == {}:
+        sim.scan()
+    stopping, waits = replace(sim.set_of(299), status="landing", stopping="why"), sim.set_of(301)
+    seen = {("formats", 301): (waits, loop.read_facts(sim.world, waits, CONFIG, sim.world.clock, landing=True))}
+    planned = loop.plan([stopping, waits], seen, {}, CONFIG, sim.world.clock, landing=True)
+    assert [a.step for a in planned.actions] == ["release"]
+    planned = loop.plan([replace(stopping, stopping=""), waits], seen, {}, CONFIG, sim.world.clock, landing=True)
+    assert planned.actions == []
+
+
+def test_other_sets_wait_for_a_stopped_pr_in_the_queue_but_not_for_ever(monkeypatch):
+    sim = stuck_in_the_queue(approved=(299, 301))
+    Refusing(monkeypatch, "dequeue")
+    sim.run(0)
+    for _ in range(3):
+        sim.scan(go_on=False)
+    assert sim.status()[299] == "needs_human" and sim.steps("enqueue") == [299]
+    for _ in range(12):
+        sim.scan(go_on=False)
+    assert sim.steps("enqueue")[:2] == [299, 301] and sim.status()[301] == "landing"
+
+
+def test_a_stopped_set_holds_up_no_release_of_others(monkeypatch):
+    sim = LandSim(approved=(299, 301))
+    sim.all_work = False
+    Refusing(monkeypatch, "enqueue", times=1)
+    sim.scan()
+    while sim.set_of(301).merged == {} and sim.set_of(299).merged == {}:
+        sim.scan()
+    waits, stuck = (301, 299) if sim.set_of(301).merged else (299, 301)
+    sim.world.label("formats", stuck, "pipeline:skip", "mary")
+    Refusing(monkeypatch, "add_labels", "needs-human")
+    sim.run()
+    assert sim.status()[stuck] == "landing" and sim.status()[waits] == "closed"
+
+
+def test_a_label_removed_during_the_landing_is_no_new_approval(monkeypatch):
+    sim = stuck_in_the_queue()
+    sim.approve(299)  # put on again while landing: newer than the approval, older than the stop
+    refused = Refusing(monkeypatch, *STOP_CALLS["approval"])
+    sim.scan(go_on=False)
+    sim.world.label("formats", 299, "needs-human", "mary", present=False)
+    sim.run(4)
+    assert sim.steps("enqueue") == [299] and refused.tries >= 5
+    sim.approve(299)  # a new one: the pipeline does not take it away
+    sim.run()
+    assert sim.status()[299] == "closed"
+
+
+def test_other_work_on_a_stopped_set_does_not_hold_its_queue_up(monkeypatch):
+    sim = stuck_in_the_queue()
+    refused = Refusing(monkeypatch, "dequeue")
+    sim.scan(go_on=False)
+    refused.tries = 0
+    monkeypatch.setattr(LandWorld, "resolvable", lambda *args: ("thread",))
+    sim.world.label("formats", 299, "needs-human", "eve", present=False)
+    sim.scan(go_on=False)
+    assert refused.tries == 2 and "needs-human" in sim.world.labels_on["formats", 299]
+
+
+def test_a_label_that_cannot_be_put_back_ends_the_landing(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    sim.scan()
+    sim.world.label("formats", 299, "pipeline:skip", "eve", present=False)
+    Refusing(monkeypatch, "add_labels", "pipeline:skip")
+    sim.run()
+    assert sim.status()[299] == "needs_human" and len(stops(sim)) == 1
+
+
+def test_a_last_label_that_github_refuses_is_handed_over(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    refused = Refusing(monkeypatch, "add_labels", "fixed-on-master", said="Must have admin rights")
+    sim.run(60)
+    (text,) = stops(sim)
+    for part in ("everything is merged and released", "setting the label fixed-on-master", "Must have admin rights"):
+        assert part in text
+    assert "Merge the other PRs" not in text and "deleting" not in text
+    assert sim.status()[299] == "needs_human" and refused.tries < 40 and len(set(sim.world.deleted)) == 2
+    sim.world.closed.append(("formats", 299))
+    sim.scan()
+    assert sim.status()[299] == "closed"
+
+
+def test_a_second_pr_that_github_never_queues_stops_its_set(monkeypatch):
+    """What the scan of the refused step found is progress once, not in each scan again."""
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    real = LandHub.enqueue
+
+    def enqueue(self, node_id, head):
+        if node_id == "polars-bio 542":
+            raise GhError(1, "POST graphql", said="A conversation must be resolved")
+        real(self, node_id, head)
+
+    monkeypatch.setattr(LandHub, "enqueue", enqueue)
+    sim.run(60)
+    (text,) = stops(sim)
+    assert "putting the PR in polars-bio into the merge queue" in text and "A conversation must" in text
+    assert sim.set_of(299).merged == {"formats": "merge-306"}
+
+
+def test_a_branch_that_cannot_be_deleted_is_named_and_the_set_ends(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    refused = Refusing(monkeypatch, "delete_branch")
+    sim.run(60)
+    (text,) = stops(sim)
+    assert "everything is merged and released" in text and "deleting the branch in formats" in text
+    assert sim.status()[299] == "needs_human" and "remove the label needs-human, which ends the set" in text
+    tries = refused.tries
+    sim.world.label("formats", 299, "needs-human", "mary", present=False)
+    sim.scan()  # the issue stays open, and the branches are left to the person
+    assert sim.status()[299] == "closed" and sim.world.closed == [] and refused.tries == tries
+    assert sim.scan().actions == []
+
+
+def test_the_branch_of_a_set_that_stopped_before_its_release_is_deleted_at_the_end():
+    """The hand-over did not name it, and the next set for the issue would find it."""
+    sim = LandSim(approved=(299,))
+    only = replace(sim.set_of(299), prs={"formats": 306}, heads={"formats": sha("306")})
+    sim.sets = [only if s.number == 299 else s for s in sim.sets]
+    sim.world.releases_work = False
+    sim.run()
+    assert sim.status()[299] == "needs_human" and sim.set_of(299).merged and sim.world.deleted == []
+    # A person repairs the release and closes the issue.
+    sim.world.closed.append(("formats", 299))
+    sim.scan()
+    assert sim.status()[299] == "closed" and sim.world.deleted == [("formats", "bugfix/formats-299")]
+
+
+def test_a_merge_that_is_found_after_a_long_gap_goes_on():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.scan()  # queued, and merged after the scan
+    sim.world.clock += timedelta(hours=7)
+    sim.run()
+    assert sim.status()[299] == "closed" and stops(sim) == []
+
+
+def test_a_hand_over_names_no_old_refusal(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    Refusing(monkeypatch, "enqueue", times=1)
+    sim.run(2)
+    assert "Resource not accessible" in sim.set_of(299).land_error
+    monkeypatch.setattr(LandWorld, "runs_under_way", lambda *args: True)
+    sim.run()
+    (text,) = stops(sim)
+    assert "CI has not finished" in text and "GitHub said" not in text
+
+
+def test_a_release_that_cannot_be_started_is_named(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.all_work = False
+    Refusing(monkeypatch, "start_release")
+    sim.run(50)
+    (text,) = stops(sim)
+    assert "starting the release of formats" in text and "Resource not accessible" in text
+
+
+def test_a_label_that_is_taken_away_again_and_again_does_not_hold_the_set_for_ever():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    for _ in range(45):
+        if sim.set_of(299).status != "landing":
+            break
+        sim.world.label("formats", 306, loop.APPROVE, "eve", present=False)
+        sim.scan()
+    assert sim.status()[299] == "needs_human"
+
+
+def test_a_newer_tag_on_master_is_wanted():
+    sim = LandSim(approved=(299,))
+    sim.world.master_pin = "v1.17.10"
+    sim.run()
+    assert sim.landings == [(299, "v1.17.10")] and sim.status()[299] == "closed"
+
+
+def test_a_release_that_github_lists_late_is_asked_for_once():
+    sim = LandSim(approved=(299,))
+    sim.world.lists_releases = False
+    while sim.world.asked == 0:
+        sim.scan()
+    sim.scan()  # 10 minutes later
+    assert sim.world.asked == 1
+    sim.world.lists_releases = True
+    sim.run()
+    assert sim.world.asked == 1 and sim.status()[299] == "closed"
+
+
+def test_a_set_that_waits_behind_another_one_is_not_handed_over():
+    sim = LandSim(approved=(299, 301))
+    sim.scan()
+    sim.scan(go_on=False)
+    for _ in range(35):  # the PR of 299 is queued again and again, for nearly 6 hours
+        sim.world.queue["formats"].clear()
+        sim.scan(go_on=False)
+    assert sim.status() == {299: "landing", 301: "landing", 302: "ready"}
+    assert 301 not in sim.steps("enqueue")
+    for _ in range(4):
+        sim.world.queue["formats"].clear()
+        sim.scan(go_on=False)
+    # Now it stops, and the one behind it starts with time of its own.
+    assert sim.status() == {299: "needs_human", 301: "landing", 302: "ready"}
+    sim.run()
+    assert sim.status()[301] == "closed"
+
+
+def test_a_label_that_the_app_put_back_goes_on_with_the_landing():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.world.label("formats", 306, loop.APPROVE, "a-collaborator", present=False)
+    sim.scan()
+    assert sim.world.events["formats", 306][loop.APPROVE][0] == APP
+    sim.run()
+    assert sim.status()[299] == "closed"
+
+
+def test_an_old_label_after_a_stop_is_explained_once_and_removed():
+    sim = LandSim(approved=())
+    s = sim.set_of(299)
+    sim.world.label("formats", 306, loop.APPROVE, "mary")
+    sim.sets[0] = replace(s, approved_by="mary", approved_at=sim.world.clock, approvals=1)
+    sim.run(3)
+    (text,) = [c.body for c in sim.world.talk["formats", 306]]
+    assert "already used" in text and "again" in text
+    assert loop.APPROVE not in sim.world.labels_on["formats", 306] and sim.status()[299] == "ready"
+
+
+def test_the_facts_of_a_landing_survive_their_artifact():
+    sim = LandSim(approved=(299,))
+    sim.run(4)
+    s = replace(sim.set_of(299), tags={})
+    f = loop.read_facts(sim.world, s, CONFIG, NOW, landing=True).facts
+    full = replace(f.land, releases={"formats": (WorkflowRun(1, "r", NOW, True, False),)}, queued=frozenset({"formats"}),
+                   busy=frozenset({"formats"}), removed={"formats": "x"})  # fmt: skip
+    for land in (f.land, full, None):
+        there = replace(f, land=land)
+        assert loop.facts_from_json(json.loads(json.dumps(loop.facts_json(there)))) == there
+
+
+def landing_facts(sim):
+    return loop.read_facts(sim.world, sim.set_of(299), CONFIG, sim.world.clock, landing=True).facts
+
+
+def test_a_landing_commit_that_no_record_knows_is_the_pipeline_s_own(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    sim.world.prs["polars-bio", 542].head = sha("d")
+    assert landing_facts(sim).unrecorded == frozenset()
+    monkeypatch.setattr(LandWorld, "unrecorded", lambda self, s, repo, head: (repo, head) == ("polars-bio", sha("d")))
+    assert landing_facts(sim).unrecorded == {"polars-bio"}
+
+
+def test_only_the_newest_ci_ok_decides_for_a_landing(monkeypatch):
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    for checks, state in (
+        ([check("ci-ok"), check("benchmark", conclusion="failure")], "passed"),
+        ([check("ci-ok"), check("ci-ok", conclusion="failure", started=NOW + MINUTE)], "failed"),
+        ([check("ci-ok", conclusion="cancelled"), check("ci-ok", started=NOW + MINUTE)], "passed"),
+        ([check("rust_tests")], "missing"),
+    ):
+        monkeypatch.setattr(LandWorld, "checks", lambda self, repo, commit, checks=checks: checks)
+        assert landing_facts(sim).land.ci_ok["formats"] == state
+
+
+def test_the_first_release_with_the_merge_is_kept():
+    """Else every later release would be wanted, with one more landing commit for each."""
+    sim = LandSim(approved=(299,))
+    while sim.set_of(299).tags == {}:
+        sim.scan()
+    sim.world.tags.append(("v1.17.3", {"merge-306"}))
+    assert landing_facts(sim).land.tags == {"formats": "v1.17.2"}
+
+
+# --- landing: what the job with the App's key does, and refuses ---
+
+
+def landing_action(step, **change):
+    s = replace(
+        new_set("formats", 299, "S", {}, NOW), status="landing", prs={"formats": 306, "polars-bio": 542},
+        heads={"formats": sha("f"), "polars-bio": sha("p")},
+    )  # fmt: skip
+    return replace(loop.Action(to_json(s), step, "why", loop.facts_json(loop.neutral_facts(s))), **change)
+
+
+GOOD_ACTIONS = {
+    "enqueue": landing_action("enqueue", queue=("formats", 306, sha("f"))),
+    "clean_up": landing_action("clean_up", dequeue=(("formats", 306), ("polars-bio", 542))),
+    "close": landing_action("close", dequeue=(("formats", 306),)),
+    "release": landing_action("release", release="formats"),
+    "finish": landing_action("finish_landing", branches=(("formats", "bugfix/formats-299", sha("f")),)),
+}  # fmt: skip
+BAD_ACTIONS = {
+    "another PR": replace(GOOD_ACTIONS["enqueue"], queue=("formats", 307, sha("f"))),
+    "a head that is not recorded": replace(GOOD_ACTIONS["enqueue"], queue=("formats", 306, sha("x"))),
+    "the head of another repo": replace(GOOD_ACTIONS["enqueue"], queue=("formats", 306, sha("p"))),
+    "a repo without a PR": replace(GOOD_ACTIONS["enqueue"], queue=("functions", 306, sha("f"))),
+    "nothing to queue": replace(GOOD_ACTIONS["enqueue"], queue=None),
+    "a queue with another step": replace(GOOD_ACTIONS["enqueue"], step="announce_ready"),
+    "another PR taken out": replace(GOOD_ACTIONS["clean_up"], dequeue=(("formats", 307),)),
+    "taken out of a set that goes on": GOOD_ACTIONS["clean_up"],  # see `stopping` below
+    "taken out in another step": replace(GOOD_ACTIONS["clean_up"], step="hand_over"),
+    "a release of polars-bio": replace(GOOD_ACTIONS["release"], release="polars-bio"),
+    "a release of a repo of no PR": replace(GOOD_ACTIONS["release"], release="functions"),
+    "no release": replace(GOOD_ACTIONS["release"], release=None),
+    "a release with another step": replace(GOOD_ACTIONS["release"], step="hand_over"),
+    "another branch": replace(GOOD_ACTIONS["finish"], branches=(("formats", "master", sha("f")),)),
+}
+GOOD_ACTIONS["clean_up"] = replace(GOOD_ACTIONS["clean_up"], set=GOOD_ACTIONS["clean_up"].set | {"stopping": "why"})
+for name in ("enqueue", "release", "finish"):
+    planned = GOOD_ACTIONS[name]
+    BAD_ACTIONS[f"{name} for a set that is not landing"] = replace(planned, set=planned.set | {"status": "ready"})
+
+
+@pytest.mark.parametrize("action", GOOD_ACTIONS.values(), ids=GOOD_ACTIONS)
+def test_the_actions_of_a_landing_survive_their_artifact(action):
+    assert loop.actions_from_json(loop.actions_json([action])) == [action]
+
+
+@pytest.mark.parametrize("action", BAD_ACTIONS.values(), ids=BAD_ACTIONS)
+def test_an_action_that_is_not_about_its_set_is_refused(action):
+    with pytest.raises(ValueError):
+        loop.actions_from_json(loop.actions_json([action]))
+
+
+def ready_to_queue():
+    sim = LandSim(approved=(299,))
+    sim.scan()
+    return sim, sim.writer, sim.world.queue["formats"], sim.set_of(299)
+
+
+def test_the_writer_queues_only_the_head_it_was_given():
+    _, w, queue, s = ready_to_queue()
+    with pytest.raises(loop.Changed):
+        w.enqueue("formats", 306, sha("x"), s)
+    assert queue == []
+    w.enqueue("formats", 306, sha("306"), s)
+    w.enqueue("formats", 306, sha("306"), s)  # GitHub refuses the second one, and the PR is there
+    assert queue == [("formats", 306)]
+    w.dequeue("formats", 306)
+    w.dequeue("formats", 306)
+    assert queue == []
+
+
+def test_the_writer_reads_the_approval_again():
+    for who, present in (("mary", False), ("eve", False), ("eve", True)):
+        sim, w, queue, s = ready_to_queue()
+        sim.world.label("formats", 306, loop.APPROVE, who, present)
+        with pytest.raises(loop.Changed, match="approval"):
+            w.enqueue("formats", 306, sha("306"), s)
+        assert queue == []
+    _, w, queue, s = ready_to_queue()
+    with pytest.raises(loop.Changed, match="approved"):
+        w.enqueue("formats", 306, sha("306"), replace(s, approved={"formats": sha("old")}))
+    landed = replace(s, approved={"formats": sha("old")}, landed={"formats": sha("306")})
+    w.enqueue("formats", 306, sha("306"), landed)
+    assert queue == [("formats", 306)]
+
+
+def test_the_writer_reports_a_queue_that_did_not_change(monkeypatch):
+    _, w, queue, s = ready_to_queue()
+
+    def refuse(self, *args):
+        raise GhError(1, "POST graphql")
+
+    monkeypatch.setattr(LandHub, "enqueue", refuse)
+    monkeypatch.setattr(LandHub, "dequeue", refuse)
+    with pytest.raises(GhError):
+        w.enqueue("formats", 306, sha("306"), s)
+    queue.append(("formats", 306))
+    with pytest.raises(GhError):
+        w.dequeue("formats", 306)
+
+
+def test_the_list_of_done_steps_is_checked():
+    assert loop.done_from_json(loop.done_json([0, 2], {1: "no"}), 3) == ([0, 2], {1: "no"})
+    for bad in ("[0]", '{"done": [3], "errors": {}}', '{"done": [true], "errors": {}}',
+                '{"done": [], "errors": {"3": "x"}}', '{"done": [], "errors": {"0": 1}}'):  # fmt: skip
+        with pytest.raises(ValueError):
+            loop.done_from_json(bad, 3)
+
+
+def test_only_the_upstream_repos_are_released():
+    sim = LandSim()
+    for repo in ("polars-bio", "bug-pipeline"):
+        with pytest.raises(ValueError):
+            sim.writer.start_release(repo)
+    sim.writer.start_release("formats")
+    assert sim.world.asked == 1
+
+
+def test_a_closed_issue_is_not_closed_again():
+    sim = LandSim()
+    sim.writer.close_issue("formats", 299)
+    sim.writer.close_issue("formats", 299)
+    assert sim.world.closed == [("formats", 299)]
+
+
+# --- runs of land.yml that did not record their end ---
+
+LANDED = {"functions": sha("f1"), "polars-bio": sha("p2")}
+
+
+def landing_set(**change):
+    s = replace(
+        new_set("functions", 345, "S", BASE, NOW), status="landing", started=NOW, attempts=1, fix_run=7,
+        evidence="passed", prs={"functions": 400, "polars-bio": 600},
+        heads={"functions": sha("f1"), "polars-bio": sha("p1")},
+    )  # fmt: skip
+    return replace(s, **change)
+
+
+def land_record(digest=DIGEST, heads=LANDED):
+    data = {
+        "issue_repo": "functions", "number": 345, "round": 1, "prs": {"functions": 400, "polars-bio": 600},
+        "heads": heads, "lock": None, "pins": {}, "complete": True, "digest": digest,
+    }  # fmt: skip
+    return {"heads.json": json.dumps(data)}
+
+
+def lost(files, *which, file=""):
+    """The proof with checks that have no result, as `fix-proof` writes them."""
+    checks = json.loads(files["proof.json"])
+    for i in which:
+        checks[i] |= {"status": "error", "reason": "" if checks[i]["kind"] == "script" else "other", "file": file}
+    return files | {"proof.json": json.dumps(checks)}
+
+
+def test_a_run_of_land_yml_is_under_way():
+    world = World()
+    s = landing_set()
+    assert not loop.running(world, s, NOW)
+    world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE, done=False)
+    assert loop.running(world, s, NOW + 2 * MINUTE)
+    assert loop.find_ended(world, s, NOW + 2 * MINUTE) is None
+    assert not loop.running(world, replace(s, number=346), NOW)
+
+
+@pytest.mark.parametrize(
+    "proof, evidence",
+    [
+        (lambda s: proof_files(s), "passed"),
+        (lambda s: proof_files(s, holds=False), "failed"),
+        (lambda s: proof_files(s, patch="e" * 64), "missing"),  # the proof of the fix round
+        (lambda s: None, "missing"),
+        (lambda s: lost(proof_files(s), 1, 3), "missing"),
+        (lambda s: lost(proof_files(s), 0, 1, 2, 3), "missing"),
+        (lambda s: lost(proof_files(s, holds=False), 0), "failed"),  # another check does not hold
+        (lambda s: lost(proof_files(s), 1, file="rust-start/output.txt"), "failed"),  # it ran, and did not work
+    ],
+)  # fmt: skip
+def test_a_landing_run_that_pushed_but_has_no_finish_is_recorded_by_the_next_scan(proof, evidence):
+    world, s = World(), landing_set()
+    files = {"heads-1": land_record(digest=None), "heads-2": land_record()}
+    if found := proof(s):
+        files[loop.PROOF_ARTIFACT] = found
+    run = world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE, files)
+    later = NOW + 90 * MINUTE
+    ended = loop.find_ended(world, s, later)
+    assert (ended.run, ended.landed, ended.evidence) == (run, ("polars-bio", sha("p2")), evidence)
+    new = loop.apply_ended(s, ended, later)
+    assert new.heads == LANDED and new.landed == {"polars-bio": sha("p2")} and new.evidence == evidence
+    attempts = 1 if evidence == "missing" else 0
+    assert (new.status, new.started, new.attempts, new.fix_run) == ("landing", None, attempts, 7)
+    assert loop.apply_ended(replace(s, started=later), ended, later).landed == {}  # recorded meanwhile
+    # The scan shows its head as the recorded one, so nobody is blamed for it.
+    world.prs = {"functions": Pr(400, sha("f1")), "polars-bio": Pr(600, sha("p2"))}
+    assert loop.look(world, s, CONFIG, later, landing=True)[1].facts.heads == new.heads
+
+
+def test_a_push_without_the_digest_of_its_proof_counts_as_pushed_and_not_as_proven():
+    world, s = World(), landing_set()
+    files = {"heads-1": land_record(digest=None), loop.PROOF_ARTIFACT: proof_files(s)}
+    world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE, files)
+    ended = loop.find_ended(world, s, NOW + 90 * MINUTE)
+    assert (ended.landed, ended.evidence) == (("polars-bio", sha("p2")), "missing")
+
+
+def test_a_run_that_only_made_the_proof_is_recorded_by_the_next_scan():
+    """The landing commit is recorded already, and `pulls land` returned it again."""
+    world, s = World(), landing_set(heads=LANDED, landed={"polars-bio": sha("p2")}, merged={"functions": "m"})
+    s = replace(s, evidence="missing", attempts=2)
+    files = {"heads-1": land_record(digest=None), "heads-2": land_record(), loop.PROOF_ARTIFACT: proof_files(s)}
+    world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE, files)
+    ended = loop.find_ended(world, s, NOW + 90 * MINUTE)
+    assert (ended.landed, ended.evidence) == (("polars-bio", sha("p2")), "passed")
+    new = loop.apply_ended(s, ended, NOW + 90 * MINUTE)
+    assert (new.heads, new.evidence, new.attempts, new.started) == (LANDED, "passed", 0, None)
+
+
+def test_a_landing_run_that_pushed_nothing_counts_as_lost():
+    world, s = World(), landing_set()
+    run = world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE)
+    ended = loop.find_ended(world, s, NOW + 30 * MINUTE)
+    assert (ended.run, ended.landed) == (run, None)
+    new = loop.apply_ended(s, ended, NOW + 30 * MINUTE)
+    assert (new.started, new.attempts, new.status, new.heads) == (None, 1, "landing", s.heads)
+
+
+def test_a_record_that_moves_another_head_too_is_not_taken():
+    world, s = World(), landing_set()
+    files = {"heads-1": land_record(heads=LANDED | {"functions": sha("f9")})}
+    world.run(loop.LAND, loop.land_title("functions", 345), NOW + MINUTE, files)
+    assert loop.find_ended(world, s, NOW + 30 * MINUTE).landed is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "landing"},
+        {"status": "landing", "stopping": "why"},
+        {"status": "ready", "queued": {"functions": NOW}},  # a label was removed by hand
+    ],
+)
+def test_no_fix_round_starts_for_a_set_that_is_landing_or_in_the_queue(change):
+    s = landing_set(**{"started": None} | change)
+    for dry_manual in (True, False):
+        sets, found = rounds.admit_fix(
+            [s], "functions", 345, manual=dry_manual, size="S", base=None, config=CONFIG, now=NOW
+        )
+        assert found.s is None and sets == [s]
+    _, found = rounds.admit_fix([s], "functions", 345, manual=True, size="S", base=None, config=CONFIG, now=NOW)
+    assert "landing" in found.reason or "merge queue" in found.reason
+    merged = replace(s, status="ready", stopping="", queued={"functions": NOW}, merged={"functions": "m"})
+    _, found = rounds.admit_fix([merged], "functions", 345, manual=True, size="S", base=None, config=CONFIG, now=NOW)
+    assert found.s is not None
+
+
+# --- what the job with the App's key takes from the plan ---
+
+
+def test_a_step_is_done_only_for_the_set_as_the_state_branch_has_it():
+    a = GOOD_ACTIONS["enqueue"]
+    recorded = loop.from_json(a.set)
+    assert loop.recorded([a], [recorded]) == {0}
+    assert loop.recorded([a], [replace(recorded, updated=NOW + MINUTE, codex_asked=(NOW,))]) == {0}
+    for other in (
+        [],
+        [replace(recorded, number=300)],
+        [replace(recorded, status="ready")],
+        [replace(recorded, stopping="why")],
+        [replace(recorded, heads=dict(recorded.heads) | {"formats": sha("x")})],
+        [replace(recorded, prs=dict(recorded.prs) | {"formats": 307})],
+    ):
+        assert loop.recorded([a, a], other) == set()
+    # The scan that stops a set may put a label back first, for the set as it was before.
+    stops = [replace(recorded, stopping="why")]
+    assert loop.recorded([replace(a, step="labels", queue=None), a], stops) == {0}
+
+
+def test_a_step_that_is_left_out_is_neither_done_nor_refused():
+    calls = []
+
+    class Writer:
+        def add_labels(self, repo, n, labels):
+            calls.append(n)
+
+    actions = [
+        replace(GOOD_ACTIONS["clean_up"], step="labels", dequeue=(), add=(("formats", n, "x"),)) for n in (1, 2, 3)
+    ]
+    errors = {}
+    assert loop.carry_out(Writer(), actions, NOW, errors, only={0, 2}) == [0, 2]
+    assert calls == [1, 3] and errors == {}
+
+
+# --- the checks that the App reports ---
+
+
+class Reports:
+    """The open PRs as `GitHub.open_pulls` gives them, and the order in which their pins are read."""
+
+    def __init__(self, **pulls):
+        self.pulls = {repo.replace("_", "-"): found for repo, found in pulls.items()}
+        self.asked, self.read = [], []
+
+    def open_pulls(self, repo):
+        self.asked.append(repo)
+        found = self.pulls.get(repo, [])
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def read_pins(self, p):
+        self.read.append((p.repo, p.number))
+        return replace(p, pins_skipped=False)
+
+
+def open_pull(repo, n, head, author="eve", checks=None, **more):
+    return OpenPull(repo, n, head, author, {}, {}, None, checks=checks or {}, **more)
+
+
+def listed(repo, n, head, pins=None, **more):
+    """One whose manifests were not read yet. `pins`: the report that its head has."""
+    checks = {head: {PINS_CHECK: pins}} if pins else None
+    return open_pull(repo, n, head, checks=checks, pins_skipped=True, files={"changedFiles": 0}, **more)
+
+
+def test_the_reports_go_on_after_a_repo_that_cannot_be_read():
+    r = Reports(functions=Unreadable("the open PRs of functions cannot be read: GhError"), formats=[open_pull("formats", 1, sha("1"))])
+    due, lines = loop.due_checks(r, [], CONFIG)
+    assert [(x.repo, x.name, x.conclusion) for x in due] == [("formats", APPROVAL_CHECK, "failure")]
+    assert r.asked == ["formats", "functions", "polars-bio"]
+    assert len(lines) == 1 and "functions cannot be read" in lines[0]
+
+
+def test_nothing_is_reported_twice():
+    red = {sha("1"): {APPROVAL_CHECK: "failure", PINS_CHECK: "success"}}
+    r = Reports(polars_bio=[open_pull("polars-bio", 1, sha("1"), checks=red, pins_skipped=True)])
+    assert loop.due_checks(r, [], CONFIG)[0] == []
+    # The approval of a landing set turns green, and its pins stay.
+    s = landing_set(heads={"polars-bio": sha("1")}, prs={"polars-bio": 1})
+    r.pulls["polars-bio"][0] = replace(r.pulls["polars-bio"][0], author=APP)
+    assert [(x.name, x.conclusion) for x in loop.due_checks(r, [s], CONFIG)[0]] == [(APPROVAL_CHECK, "success")]
+
+
+def test_the_reports_of_a_scan_are_limited_and_landing_sets_come_first():
+    s = landing_set(heads={"polars-bio": sha("ab")}, prs={"polars-bio": 600})
+    many = [open_pull("formats", n, f"{n:040x}") for n in range(1, 100)]
+    own = replace(open_pull("polars-bio", 600, sha("ab"), author=APP), queue_commit=sha("cd"))
+    due, lines = loop.due_checks(Reports(formats=many, polars_bio=[own]), [s], CONFIG)
+    assert len(due) == loop.REPORTS_PER_SCAN == 40
+    assert {x.commit for x in due[:4]} == {sha("ab"), sha("cd")} and {x.repo for x in due[4:]} == {"formats"}
+    assert any("63 more" in line for line in lines)
+
+
+def test_the_time_to_read_manifests_is_limited(monkeypatch):
+    clock = iter([0.0, 1.0, loop.REPORTS_SECONDS + 1.0])
+    monkeypatch.setattr(loop, "monotonic", lambda: next(clock))
+    r = Reports(functions=[listed("functions", n, sha(str(n))) for n in (1, 2, 3)])
+    due, _ = loop.due_checks(r, [], CONFIG)
+    assert r.read == [("functions", 1)]
+    assert [x.commit for x in due if x.name == PINS_CHECK] == [sha("1")]
+
+
+def test_manifests_are_read_for_landing_sets_first_and_for_reports_that_could_not_be_made_last():
+    s = landing_set(heads={"polars-bio": sha("ab")}, prs={"polars-bio": 600})
+    r = Reports(
+        functions=[
+            listed("functions", 1, sha("1"), UNREAD), listed("functions", 2, sha("2")),
+            listed("functions", 3, sha("3"), "failure"), listed("functions", 4, sha("4"), "success"),
+            listed("functions", 5, sha("5"), base="feature"),
+        ],
+        polars_bio=[listed("polars-bio", 599, sha("9")), listed("polars-bio", 600, sha("ab"), UNREAD)],
+    )  # fmt: skip
+    loop.due_checks(r, [s], CONFIG)
+    assert r.read == [("polars-bio", 600), ("functions", 2), ("polars-bio", 599), ("functions", 1)]
+
+
+def test_the_reports_survive_their_artifact_and_nothing_else_does():
+    due = [Report("formats", sha("1"), APPROVAL_CHECK, "success", "fine")]
+    text = loop.reports_json(due)
+    assert loop.reports_from_json(text) == due
+    (item,) = json.loads(text)
+    for bad in (
+        {"repo": "other"}, {"commit": "master"}, {"name": "ci-ok"}, {"conclusion": "neutral"}, {"title": 1}, {"x": 1},
+    ):  # fmt: skip
+        with pytest.raises(ValueError):
+            loop.reports_from_json(json.dumps([item | bad]))
+
+
+@pytest.mark.parametrize("status, reported", [(422, 2), (502, 2), (None, 2), (403, 1), (429, 1)])
+def test_a_refused_report_does_not_hold_up_the_others_but_a_rate_limit_ends_them(status, reported, capsys):
+    due = [Report("formats", sha(str(n)), APPROVAL_CHECK, "failure", "no") for n in (1, 2, 3)]
+    sent = []
+
+    class Hub:
+        def report_check(self, r):
+            if r.commit == sha("2"):
+                raise GhError(1, "POST check-runs", status, said="a stranger's title")
+            sent.append(r.commit)
+
+    assert loop.report_checks(SimpleNamespace(hub=Hub()), due) == reported
+    assert sent == [sha("1"), sha("3")][:reported]
+    out = capsys.readouterr().out
+    assert str(status or "no HTTP status") in out and "stranger" not in out
+    assert ("no more checks" in out) is (reported == 1)
+
+
+def test_the_red_ci_ok_of_a_cancelled_run_is_not_the_answer_of_ci():
+    # The newer run has no ci-ok before all its jobs ended, so the old one is the only one.
+    newer = [check("changes", started=NOW + MINUTE, suite=2)]
+    assert loop.ci_ok_state(cancelled_run() + newer) == "missing"
+    assert loop.ci_ok_state([*cancelled_run(), *newer, check("ci-ok", suite=2)]) == "passed"
+    assert loop.ci_ok_state(cancelled_run()) == "failed"
+    assert loop.ci_ok_state([check("ci-ok"), check("benchmark", conclusion="failure")]) == "passed"

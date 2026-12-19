@@ -1,3 +1,4 @@
+import base64
 import json
 import subprocess
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ from bugpipe.github import (
     GitHub,
     Issue,
     OpenIssue,
+    QueueRemoval,
+    WorkflowRun,
     WrongLogin,
     _call,
     download_artifact,
@@ -756,6 +759,23 @@ def test_check_runs_have_the_job_id_and_the_log_is_text():
     assert args == ["api", "--method", "GET", "--allow-escape-sequences", log]
 
 
+def test_tag_commit_follows_annotated_tags():
+    git = "repos/biodatageeks/datafusion-bio-formats/git"
+    hub, _ = github({
+        ("GET", f"{git}/ref/tags/v1.17.1"): {"object": {"type": "tag", "sha": "a" * 40}},
+        ("GET", f"{git}/tags/{'a' * 40}"): {"object": {"type": "commit", "sha": "b" * 40}},
+        ("GET", f"{git}/ref/tags/v1.17.0"): {"object": {"type": "commit", "sha": "c" * 40}},
+        ("GET", f"{git}/ref/tags/v0"): {"object": {"type": "tree", "sha": "d" * 40}},
+        ("GET", f"{git}/ref/tags/loop"): {"object": {"type": "tag", "sha": "e" * 40}},
+        ("GET", f"{git}/tags/{'e' * 40}"): {"object": {"type": "tag", "sha": "e" * 40}},
+    })  # fmt: skip
+    assert hub.tag_commit("formats", "v1.17.1") == "b" * 40
+    assert hub.tag_commit("formats", "v1.17.0") == "c" * 40
+    for bad in ("v0", "loop"):
+        with pytest.raises(GhError):
+            hub.tag_commit("formats", bad)
+
+
 def test_the_log_is_read_with_its_own_token(monkeypatch):
     seen = []
 
@@ -773,3 +793,151 @@ def test_the_log_is_read_with_its_own_token(monkeypatch):
     GitHub(CONFIG, runner=run_gh).job_log("formats", 5)
     assert "env" not in seen[1][1]
     assert "errors" not in seen[1][1]  # only the log runner replaces bad bytes
+
+
+# --- landing: the merge queue, releases, pins ---
+
+QUEUE = Path(__file__).parent / "fixtures/queue"
+BOTS = {"github-merge-queue", "biodatageeks-bug-pipeline"}
+
+
+def queue_fixture(name):
+    """An answer of GitHub, with what our query asks for: removals only, and the kind of each actor."""
+    answer = json.loads(
+        (QUEUE / f"{name}.json").read_text(),
+        object_hook=lambda n: n | {"__typename": "Bot" if n["login"] in BOTS else "User"} if "login" in n else n,
+    )
+    events = answer["data"]["repository"]["pullRequest"]["timelineItems"]
+    events["nodes"] = [e for e in events["nodes"] if e["__typename"] == "RemovedFromMergeQueueEvent"]
+    return answer
+
+
+def merge_state(name):
+    hub, _ = github({("POST", "graphql"): queue_fixture(name)})
+    return hub.merge_state("formats", 5)
+
+
+def test_merge_state_of_a_merged_pr():
+    answer = queue_fixture("merged")
+    answer["data"]["repository"]["pullRequest"]["mergedAt"] = "2026-12-19T10:56:16Z"
+    hub, _ = github({("POST", "graphql"): answer})
+    found = hub.merge_state("formats", 6)
+    assert (found.merged, found.merged_at) == ("82757b51c9c19b733feedd76092d849c7f2b117c", datetime(2026, 12, 19, 10, 56, 16, tzinfo=UTC))
+    assert (found.queued, found.mergeable) == (False, None)  # UNKNOWN
+
+
+def test_merge_state_of_a_pr_in_the_queue_and_out_of_it():
+    for name in ("queued", "waiting"):
+        assert merge_state(name).queued is True
+    found = merge_state("merge_conflict")
+    assert (found.queued, found.mergeable, found.merged) == (False, False, None)
+    assert found.removals == (
+        QueueRemoval(datetime(2026, 12, 19, 10, 56, 16, tzinfo=UTC), "merge_conflict", "github-merge-queue[bot]"),
+    )
+    assert [(r.reason, r.by) for r in merge_state("removed_by_a_person_and_closed").removals] == [
+        ("manual", "github-merge-queue[bot]"), ("manual", "mwiewior"),
+    ]  # fmt: skip
+    assert merge_state("dequeued").removals[-1].by == CONFIG.app
+
+
+def test_enqueue_names_the_head_and_is_not_repeated():
+    hub, gh = github({("POST", "graphql"): {"data": {"enqueuePullRequest": {"clientMutationId": None}}}})
+    hub.enqueue("node", "c" * 40)
+    hub.dequeue("node")
+    first, second = (" ".join(args) for _, _, args, _ in gh.calls)
+    assert "enqueuePullRequest" in first and "expectedHeadOid" in first and f"head={'c' * 40}" in first
+    assert "dequeuePullRequest" in second and "id=node" in second
+    hub, gh = github({("POST", "graphql"): NO_NETWORK})
+    with pytest.raises(GhError):
+        hub.enqueue("node", "c" * 40)
+    assert len(gh.calls) == 1
+
+
+def test_a_release_is_asked_for_by_an_event():
+    hub, gh = github({("POST", f"{FORMATS}/dispatches"): NO_CONTENT})
+    hub.start_release("formats")
+    assert gh.writes == [("POST", f"{FORMATS}/dispatches", {"event_type": "bug-pipeline-release"})]
+
+
+def test_close_issue():
+    hub, gh = github({("PATCH", ISSUE): issue_json(state="closed")})
+    hub.close_issue("formats", 299)
+    assert gh.writes == [("PATCH", ISSUE, {"state": "closed", "state_reason": "completed"})]
+
+
+def run_json(id, event="repository_dispatch", status="completed", conclusion="success", branch="master", at="10:00:00"):
+    return {
+        "id": id, "display_title": "bug-pipeline-release", "event": event, "status": status, "head_branch": branch,
+        "conclusion": conclusion, "created_at": f"2026-12-19T{at}Z",
+    }  # fmt: skip
+
+
+def test_release_runs_since_a_merge():
+    path = f"{FORMATS}/actions/workflows/release.yml/runs?created=%3E%3D2026-12-18&per_page=100"
+    hub, _ = github({("GET", path): pages({"workflow_runs": [
+        run_json(1, conclusion="failure"),
+        run_json(2, event="workflow_dispatch"),  # a person
+        run_json(3, at="08:00:00"),  # before the merge
+        run_json(4, at="08:00:00", status="in_progress", conclusion=None),  # goes on since before the merge
+        run_json(5, event="pull_request"),  # a PR with its own copy of the workflow
+        run_json(6, branch="other"),
+    ]})})  # fmt: skip
+    merge = datetime(2026, 12, 19, 9, tzinfo=UTC)
+    found = hub.release_runs("formats", merge)
+    assert [(r.id, r.done, r.worked) for r in found] == [(1, True, False), (2, True, True), (4, False, False)]
+    assert isinstance(found[0], WorkflowRun)
+
+
+def test_the_newest_release_with_a_commit():
+    tags = [{"ref": f"refs/tags/{t}"} for t in ("v1.17.9", "v1.17.10", "v2-rc1", "v1.9.1")]
+    merge = "c" * 40
+    for status, found in (("ahead", "v1.17.10"), ("identical", "v1.17.10"), ("behind", None), ("diverged", None)):
+        hub, _ = github({
+            ("GET", f"{FORMATS}/git/matching-refs/tags/v?per_page=100"): pages(tags),
+            ("GET", f"{FORMATS}/compare/{merge}...v1.17.10?per_page=1"): {"status": status},
+        })  # fmt: skip
+        assert hub.release_with("formats", merge) == found
+    hub, _ = github({("GET", f"{FORMATS}/git/matching-refs/tags/v?per_page=100"): pages([])})
+    assert hub.release_with("formats", merge) is None
+
+
+def test_the_manifests_at_a_commit():
+    commit = "c" * 40
+    tree = {"truncated": False, "tree": [
+        {"path": "Cargo.toml", "mode": "100644"}, {"path": "a/Cargo.toml", "mode": "100644"},
+        {"path": "b/Cargo.toml", "mode": "120000"}, {"path": "src/lib.rs", "mode": "100644"},
+    ]}  # fmt: skip
+    text = {"type": "file", "encoding": "base64", "content": base64.b64encode(b"[x]").decode()}
+    answers = {
+        ("GET", f"{FORMATS}/git/trees/{commit}?recursive=1"): tree,
+        ("GET", f"{FORMATS}/contents/Cargo.toml?ref={commit}"): text,
+        ("GET", f"{FORMATS}/contents/a/Cargo.toml?ref={commit}"): text,
+    }
+    assert github(answers)[0].manifests("formats", commit) == ["[x]", "[x]"]
+    cut = answers | {("GET", f"{FORMATS}/git/trees/{commit}?recursive=1"): tree | {"truncated": True}}
+    with pytest.raises(GhError):
+        github(cut)[0].manifests("formats", commit)
+
+
+def test_runs_that_go_on_for_a_commit():
+    path = f"{FORMATS}/actions/runs?head_sha={'c' * 40}&per_page=100"
+    for runs, found in (([], False), ([run_json(1)], False), ([run_json(1), run_json(2, status="queued")], True)):
+        hub, _ = github({("GET", path): pages({"workflow_runs": runs})})
+        assert hub.runs_under_way("formats", "c" * 40) is found
+
+
+def test_an_error_keeps_what_github_said_apart_from_its_message():
+    refused = json.loads((QUEUE / "refused.json").read_text())["enqueue_check_missing"]
+    hub, _ = github({("POST", "graphql"): failure(1, "gh: no\n", json.dumps(refused))})
+    with pytest.raises(GhError) as e:
+        hub.enqueue("node", "c" * 40)
+    assert e.value.said == 'Pull request Required status check "bug-pipeline/approval" is expected.'
+    assert "expected" not in str(e.value)  # it goes into public logs
+    hub, _ = github({("PATCH", ISSUE): http_error(403, "Resource not accessible\n  " + "x" * 400)})
+    with pytest.raises(GhError) as e:
+        hub.close_issue("formats", 299)
+    assert e.value.said.startswith("Resource not accessible x") and len(e.value.said) == 300
+    hub, _ = github({("PATCH", ISSUE): gateway_error(403)})
+    with pytest.raises(GhError) as e:
+        hub.close_issue("formats", 299)
+    assert e.value.said == ""

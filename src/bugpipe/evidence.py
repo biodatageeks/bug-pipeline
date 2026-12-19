@@ -8,21 +8,26 @@ of other commits, or that does not hold, is shown as such and never as green.
 Command line, for the job with the PR App's key, after `python -m bugpipe.pulls push`:
 
     python -m bugpipe.evidence --set set.json --record heads.json --plan plan.json \\
-        --proof proof.json --runs <dir> --run-url <url> --login <app>
+        --proof proof.json --runs <dir> --run-url <url> --login <app> [--land land.json]
+
+With `--land`, after `python -m bugpipe.pulls land`: the proof of a landing commit.
 """
 
 import argparse
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from bugpipe.comment import DISCLAIMER, block, clean_output, fit, plain
 from bugpipe.config import load_config
 from bugpipe.github import GhError, Runner, WrongLogin, run_gh
-from bugpipe.proof import _WANTED, SIDES, Check, InvalidPlan, Planned, load, notes, parse_plan, problems
+from bugpipe.proof import (
+    _WANTED, SIDES, Check, InvalidPlan, Planned, as_wanted, has_no_result, load, notes, parse_plan, problems,
+)  # fmt: skip
 from bugpipe.pulls import CONFIG_FILE, ORDER, Pulls, PublishError
+from bugpipe.repin import _TAG, REPOS
 from bugpipe.reviews import Review
 from bugpipe.sets import Facts, FixSet, from_json, to_json
 
@@ -105,6 +110,18 @@ def proof_state(s: FixSet, proof: Proof | None, patches: str | None) -> tuple[st
     return ("failed" if found else "passed"), found
 
 
+def landing_state(s: FixSet, proof: Proof | None, patches: str | None) -> tuple[str, list[str]]:
+    """As `proof_state`, for a landing commit. There "missing" means that the proof was not made,
+    so that another run may make it: there is none for these patches, or nothing in it fails but
+    checks without a result (a lost runner, no network)."""
+    state, found = proof_state(s, proof, patches)
+    if state == "failed" and proof:
+        made = replace(proof, checks=tuple(as_wanted(c) if has_no_result(c) else c for c in proof.checks))
+        if proof_state(s, made, patches)[0] == "passed":
+            return "missing", found
+    return state, found
+
+
 def _command(c: Check) -> str:
     if c.kind == "script":
         return "`python script.py`" if c.repo == "polars-bio" else "`script.rs`, a program that uses the crate"
@@ -156,7 +173,10 @@ def _review(review: Review | None, heads: Mapping[str, str]) -> str:
     return f"missing: {why}" if why else "missing"
 
 
-def _gates(s: FixSet, facts: Facts, state: str) -> str:
+def _gates(s: FixSet, facts: Facts, state: str, landing: bool) -> str:
+    def review(found: Review | None, heads: Mapping[str, str]) -> str:
+        return "not run again" if landing else _review(found, heads)
+
     full = s.status == "full_ci"
     ci = facts.full_ci if full else facts.ci
     rows = ["| Gate | State |", "| --- | --- |"]
@@ -166,10 +186,10 @@ def _gates(s: FixSet, facts: Facts, state: str) -> str:
         f"| Evidence | {state} |",
         "| Performance | not measured |",
         "| Spec | not checked yet |",
-        f"| Claude's review | {_review(facts.claude, s.heads)} |",
+        f"| Claude's review | {review(facts.claude, s.heads)} |",
     ]
     for repo in (r for r in ORDER if r in s.prs):
-        rows.append(f"| Codex in {repo} | {_review(facts.codex.get(repo), {repo: s.heads.get(repo, '')})} |")
+        rows.append(f"| Codex in {repo} | {review(facts.codex.get(repo), {repo: s.heads.get(repo, '')})} |")
     return "\n".join(rows)
 
 
@@ -226,24 +246,30 @@ def evidence(
     repos: Mapping[str, str] | None = None,
     *,
     patches: str | None = None,
+    moved: Mapping[str, str] | None = None,
 ) -> str:
     """The comment. `repos`: short name -> owner/name, by default those of the settings.
-    `patches`: the `digest` in heads.json of the push; without it no proof counts."""
+    `patches`: the `digest` in heads.json of the push; without it no proof counts. `moved`: for a
+    landing commit, the release tags that it pins."""
     repos = repos or load_config(CONFIG_FILE).repos
-    state, found = proof_state(s, proof, patches)
+    state, found = (landing_state if moved else proof_state)(s, proof, patches)
     head = [MARKER, f"## Evidence of round {s.round:d}"]
+    if moved:
+        tags = " and ".join(f"{repo} {moved[repo]}" for repo in ORDER if repo in moved)
+        head.append(f"Run again after the pins moved to {tags}.")
     if state == "passed":
         head.append("**The proof holds**: the bug shows on the starting point, and not with the fix.")
     elif state == "failed":
         lines = [f"- {plain(x, 500)[0]}" for x in found]
         head.append("\n".join(["**The proof does not hold.**", *lines]))
     else:
-        head.append("**There is no proof for these commits.**")
+        why = " Some checks ended without a result, so the proof was not made." if found else ""
+        head.append("**There is no proof for these commits.**" + why)
     if state != "missing":
         head.append(_checks(s, proof))
         if extra := notes(proof.checks):
             head.append("\n".join(f"- {plain(x, 500)[0]}" for x in extra))
-    head += [_prs(s, facts, repos), _gates(s, facts, state)]
+    head += [_prs(s, facts, repos), _gates(s, facts, state, bool(moved))]
     tail = [f"The checks ran in this [run]({run_url}).", DISCLAIMER]
     fixed = len("\n\n".join(head + tail)) + 4
     if fixed > LIMIT:
@@ -278,6 +304,7 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run_gh) -> int:
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--login", required=True)
+    parser.add_argument("--land", type=Path, help="land.json, if the push was a landing commit")
     args = parser.parse_args(argv)
     try:
         s = from_json(json.loads(args.set.read_text(encoding="utf-8")))
@@ -285,15 +312,25 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run_gh) -> int:
         same = (record.get("issue_repo"), record.get("number"), record.get("round")) == (s.issue_repo, s.number, s.round)
         if not same or record.get("complete") is not True:
             raise PublishError("heads.json is not of a push of this round that finished")
+        if args.land and record["prs"] != dict(s.prs):  # a landing opens none, and the file is from a job without a key
+            raise PublishError("heads.json is about other PRs than those of the set")
         s = from_json(to_json(s) | {"prs": record["prs"], "heads": record["heads"]})
         proof = load_proof(args.plan, args.proof, args.runs)
         digest = record.get("digest")
-        text = evidence(s, proof, pending(s), args.run_url, patches=digest if isinstance(digest, str) else None)
+        facts = pending(s)
+        moved = None
+        if args.land:
+            moved = json.loads(args.land.read_text(encoding="utf-8"))["pins"]
+            if not all(r in REPOS and _TAG.fullmatch(tag) for r, tag in moved.items()):
+                raise PublishError("land.json has a pin of an unknown form")
+            facts = replace(facts, prs_merged=frozenset(s.merged))
+        patches = digest if isinstance(digest, str) else None
+        text = evidence(s, proof, facts, args.run_url, patches=patches, moved=moved)
         put_evidence(Pulls(load_config(CONFIG_FILE), args.login, runner), s, text)
     except (PublishError, GhError, WrongLogin, ValueError, OSError) as e:
         print(e, file=sys.stderr)
         return 1
-    print(f"Evidence written: the proof is {proof_state(s, proof, digest if isinstance(digest, str) else None)[0]}.")
+    print(f"Evidence written: the proof is {(landing_state if moved else proof_state)(s, proof, patches)[0]}.")
     return 0
 
 

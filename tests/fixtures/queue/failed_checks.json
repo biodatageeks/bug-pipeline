@@ -1,0 +1,38 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 5,
+        "state": "OPEN",
+        "merged": false,
+        "mergeable": "MERGEABLE",
+        "headRefOid": "c64b86b38c962d8d167ac58157122b83253ae16c",
+        "isInMergeQueue": false,
+        "mergeCommit": null,
+        "mergeQueueEntry": null,
+        "timelineItems": {
+          "nodes": [
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-19T10:55:29Z",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-19T10:56:50Z",
+              "reason": "failed_checks",
+              "actor": {
+                "login": "github-merge-queue"
+              },
+              "beforeCommit": {
+                "oid": "adf4052472b46f73525eacacd41fddc7ace21b0f"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

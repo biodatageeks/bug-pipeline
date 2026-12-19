@@ -1,0 +1,188 @@
+name: bump
+
+# After a release of formats: one commit on master of functions that moves the formats pins to it,
+# and its PR.
+#
+#   admit -> merge -> push -> finish
+#
+# As in land.yml, the kinds of job never meet: cargo runs only where there is no secret and no
+# permission (merge), and the PR App's key (push) runs no code of a repo. `push` writes the manifests
+# itself and takes only the lockfile from `merge`, which it checks like that of a landing commit. The
+# PR needs no approval, as the fixes in the release have one. So nothing else may change in it.
+#
+# scan.yml records a run before it starts this, and puts the PR into the merge queue after it. A
+# person can start it too, after a bump that stopped before it had a PR. Both need the repository
+# variables PIPELINE_ENABLED and LANDING_ENABLED. A dry run, the default, needs neither: it shows the
+# commit in its summary, and records and pushes nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only show what would be pushed
+        type: boolean
+        default: true
+
+run-name: bump functions${{ inputs.dry_run && ' (dry run)' || '' }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+env:
+  # Anything but a real `false` is a dry run.
+  DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+  # The account that pushes and opens the PR: the PR App.
+  BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+
+jobs:
+  # Checks the switches and the record, and says what the commit is made of.
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    outputs:
+      start: ${{ steps.admit.outputs.start }}
+      started: ${{ steps.admit.outputs.started }}
+      tag: ${{ steps.admit.outputs.tag }} # the release of formats
+      head: ${{ steps.admit.outputs.head }} # of the open PR, if there is one
+      master: ${{ steps.admit.outputs.master }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: admit
+        name: Decide whether the bump may be made
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          LANDING_ENABLED: ${{ vars.LANDING_ENABLED }}
+          # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
+          MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe bump-admit \
+            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+
+  # Cargo reads the manifests of functions here, so this job has nothing to lose.
+  merge:
+    needs: admit
+    if: needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      # The script of a landing: here master is merged with itself, which changes nothing.
+      - name: Move the pins and write the lockfile
+        env:
+          TAG: ${{ needs.admit.outputs.tag }}
+          MASTER: ${{ needs.admit.outputs.master }}
+        run: |
+          printf '{"formats": "%s"}\n' "$TAG" >pins.json
+          bug-pipeline/scripts/land_merge.sh functions "$MASTER" "$MASTER" pins.json lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock
+          path: lock
+          if-no-files-found: error
+          retention-days: 30
+
+  # Takes the commit of master and the release from the outputs of `admit`, and only the lockfile
+  # from `merge`. A dry run gets a token that only reads.
+  push:
+    needs: [admit, merge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lock
+          path: lock
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: datafusion-bio-functions
+          permission-contents: ${{ inputs.dry_run && 'read' || 'write' }}
+          permission-pull-requests: ${{ inputs.dry_run && 'read' || 'write' }}
+      - name: Check the bump, push it and open its PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.admit.outputs.tag }}
+          HEAD: ${{ needs.admit.outputs.head }}
+          MASTER: ${{ needs.admit.outputs.master }}
+        run: |
+          uv run --no-sync --project bug-pipeline python -m bugpipe.pulls bump --tag "$TAG" --head "$HEAD" \
+            --master "$MASTER" --lock lock/functions.lock.patch --out "$RUNNER_TEMP/bump" \
+            --login "$BOT_LOGIN" --work "$RUNNER_TEMP/pulls" ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}
+      # bump.json after a push, or problem.txt if a person has to decide.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bump
+          path: ${{ runner.temp }}/bump
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Also after a failure or a cancelled run, so that a push is always recorded.
+  finish:
+    needs: [admit, merge, push]
+    if: always() && !inputs.dry_run && needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      # None if nothing was pushed and nothing is known about the bump.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bump
+          path: made
+      - name: Record how the run ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.admit.outputs.started }}
+        run: |
+          mkdir -p made
+          uv run --no-sync --project bug-pipeline bugpipe bump-finish --started "$STARTED" --made made

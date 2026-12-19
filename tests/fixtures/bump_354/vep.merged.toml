@@ -1,0 +1,117 @@
+[package]
+name = "datafusion-bio-function-vep"
+version = "0.25.3"
+description = "VEP (Variant Effect Predictor) annotation functions for Apache DataFusion"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+[dependencies]
+datafusion.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+futures.workspace = true
+bytes = "1"
+log.workspace = true
+async-trait = "0.1.88"
+chrono = "0.4"
+smallvec = { version = "1.15.1", optional = true }
+flate2 = "1.1.0"
+coitrees = "0.4.0"
+# preserve_order is load-bearing: the provenance command line is written with its
+# keys in insertion order, and that line is part of a byte-reproducible header.
+# Declared here rather than left to feature unification with another crate.
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Streaming MD5 of plugin build inputs (`plugin_cache::source_verify`).
+md-5 = "0.10"
+tempfile = "3"
+noodles-core = "0.16"
+noodles-fasta = "0.49"
+# Keep these on the same noodles revision already used by datafusion-bio-formats.
+# `noodles-core` is aliased because the FASTA path above still uses 0.16.
+noodles-core-tabix = { package = "noodles-core", git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
+noodles-csi = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
+noodles-tabix = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
+noodles-bgzf = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
+parquet = { version = "=59.3.2", features = ["arrow", "async", "zstd"] }
+# Pin all formats crates to datafusion-bio-formats v1.17.2: the DataFusion 55.2
+# bump (biodatageeks/datafusion-bio-formats#248), the OpenDAL 0.59.5 fix for
+# remote reads that retried forever under tokio 1.54 (#274), the faster
+# FASTQ/FASTA batch writer (#276), the VCF writer keeping the sample columns
+# of all-missing records and the nested FORMAT header types (#296), and the VCF
+# reader fixes for POS 0 (#306), bad scalar values (#307) and repeated header
+# IDs (#308).
+# Every formats crate in this workspace, the pileup crate's included, has to name
+# the same tag or rev, or the lockfile resolves two copies of datafusion-bio-format-core.
+datafusion-bio-format-vcf = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.2" }
+datafusion-bio-format-bed = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.2" }
+datafusion-bio-format-gff = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.2" }
+datafusion-bio-format-core = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.2" }
+datafusion-bio-format-ensembl-cache = { git = "https://github.com/biodatageeks/datafusion-bio-formats.git", tag = "v1.17.2", optional = true }
+indicatif = "0.18.4"
+
+# `libc` is only used by `peak_rss_mb()` (getrusage) on UNIX; scoping it here
+# keeps it out of Windows/MSVC builds, where those symbols don't exist.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+mimalloc = "0.1"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+datafusion-bio-function-ranges = { path = "../bio-function-ranges" }
+noodles-vcf = { git = "https://github.com/biodatageeks/noodles.git", rev = "9b7b2c5b6531373918302d4c07410e583f1b5b5c" }
+env_logger = "0.11"
+tempfile = "3"
+arrow-array = "59.3.2"
+memmap2 = "0.9"
+
+[[example]]
+name = "vcf_batch_stats"
+required-features = []
+
+[[example]]
+name = "build_plugin"
+required-features = ["parquet-cache"]
+
+[[example]]
+name = "annotate_vcf"
+required-features = ["parquet-cache"]
+
+[[example]]
+name = "build_parquet_variation_chrom"
+required-features = ["parquet-cache", "cache-builder"]
+
+[[example]]
+name = "build_parquet_translation_sift_chrom"
+required-features = ["parquet-cache", "cache-builder"]
+
+[[example]]
+name = "build_parquet_context_chrom"
+required-features = ["parquet-cache", "cache-builder"]
+
+[features]
+default = ["parquet-cache"]
+# Parquet cache read runtime (variation/SIFT point-lookups + context scans).
+parquet-cache = [
+    "dep:smallvec",
+]
+cache-builder = ["parquet-cache", "dep:datafusion-bio-format-ensembl-cache"]
+
+# Regression tests that bake per-transcript sequence fixtures via
+# `include_str!(".tmp_*.txt")` are gated behind the raw `cfg(dev_fixtures)`
+# flag (see `[lints.rust]` below), not a Cargo feature. The raw cfg flag is
+# used deliberately so `--all-features` (e.g. the project's
+# `cargo clippy --all-targets --all-features` pre-commit) does NOT enable it:
+# the `.tmp_*` files are regenerated on demand by a local VEP-cache export
+# script and are intentionally not checked in.
+#
+# To run them, regenerate the fixtures locally and pass the cfg through
+# RUSTFLAGS:
+#   RUSTFLAGS="--cfg dev_fixtures" \
+#     cargo test -p datafusion-bio-function-vep --features cache-builder --lib
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dev_fixtures)'] }

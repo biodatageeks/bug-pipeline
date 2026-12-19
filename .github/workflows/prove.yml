@@ -1,0 +1,178 @@
+name: prove
+
+# Whether a fix holds: the script of the report and each new test, without the fix and with it.
+#
+#   build -> prove -> proof
+#
+# fix.yml calls this for a round and land.yml for a landing. It reads the artifact `fix` of the
+# run that calls it, and the wheels of wheels.yml in `input-wheels` if that is there, and keeps
+# the artifact `proof`. The code of a fix is built and run here, so no job has a secret or a
+# permission, and a caller gives none.
+
+on:
+  workflow_call:
+    inputs:
+      wheels:
+        description: Whether a check needs wheels of polars-bio
+        type: boolean
+        required: true
+      checks:
+        description: The matrix of `prove`, as JSON
+        type: string
+        required: true
+    outputs:
+      # Not the result of this workflow: a check that failed fails it, and the proof, which says
+      # so, is there all the same.
+      proof:
+        description: "`success` if the artifact `proof` was kept"
+        value: ${{ jobs.proof.outputs.kept }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The wheels of polars-bio without the fix and with it. No secret, no permission.
+  build:
+    if: inputs.wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [start, fix]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      # A build of wheels.yml for the same commits is taken as it is.
+      - name: Get the wheels of wheels.yml
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: input-wheels
+          path: wheels
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build the wheel
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" sources
+          mkdir -p wheels
+          bug-pipeline/scripts/build_wheel.sh sources "wheel/$SIDE" wheels
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.side }}
+          path: wheel
+          if-no-files-found: error
+          retention-days: 7
+
+  # One job for each check of the proof: the script and each new test, without the fix and
+  # with it. No secret, no permission.
+  prove:
+    needs: build
+    if: "!cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.check.kind == 'python' && 40 || 90 }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(inputs.checks) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      - if: inputs.wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.check.side }}
+          path: prepared/wheels
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Get the sources
+        env:
+          SIDE: ${{ matrix.check.side }}
+        run: bug-pipeline/scripts/fix_sources.sh round/proofset "$SIDE" "prepared/$SIDE"
+      - if: matrix.check.kind == 'script'
+        name: Run the script of the report
+        env:
+          SIDE: ${{ matrix.check.side }}
+          FOLDER: ${{ matrix.check.folder }}
+          REPO: ${{ matrix.check.repo }}
+          CRATE: ${{ matrix.check.crate }}
+          REPEAT: ${{ matrix.check.repeat }}
+        run: bug-pipeline/scripts/reproduce.sh "$SIDE" prepared round/read "runs/$FOLDER"
+      - if: matrix.check.kind != 'script'
+        name: Run the new test
+        env:
+          SIDE: ${{ matrix.check.side }}
+          FOLDER: ${{ matrix.check.folder }}
+          TEST_REPO: ${{ matrix.check.repo }}
+          TEST_KIND: ${{ matrix.check.kind }}
+          TEST_CRATE: ${{ matrix.check.crate }}
+          TEST_FILE: ${{ matrix.check.test_file }}
+          TEST_NAME: ${{ matrix.check.name }}
+        run: bug-pipeline/scripts/run_new_test.sh "$SIDE" prepared "runs/$FOLDER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: run-${{ matrix.check.folder }}
+          path: runs
+          if-no-files-found: error
+          retention-days: 30
+
+  # Whether the proof holds. Reads the outputs as data. No permission.
+  proof:
+    needs: prove
+    if: "!cancelled()"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      kept: ${{ steps.keep.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: round
+      # A check without its artifact is missing, and the proof does not hold.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: run-*
+          merge-multiple: true
+          path: proof/runs
+      - id: proof
+        name: Collect the proof
+        run: uv run --no-sync --project bug-pipeline bugpipe fix-proof --plan round/plan.json --runs proof/runs --out proof
+      - id: keep
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof
+          path: proof
+          if-no-files-found: error
+          retention-days: 30

@@ -4,20 +4,23 @@ Text goes to `gh` through stdin as JSON, never on the command line, and no
 shell is involved.
 """
 
+import base64
 import json
 import os
 import random
 import re
 import subprocess
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import sleep
 from typing import Any
 from urllib.parse import quote
 
 from bugpipe.config import Config
+from bugpipe.merge_checks import OpenPull, Report, conclusion
+from bugpipe.repin import newer_tag
 
 PIPELINE_REPO = "biodatageeks/bug-pipeline"
 WORKFLOW_LOGIN = "github-actions[bot]"  # who writes with the token of a workflow
@@ -210,7 +213,11 @@ query($id: ID!, $endCursor: String) {
 
 
 class GhError(Exception):
-    """A call to `gh` failed. The message never contains the request or the answer."""
+    """A call to `gh` failed. The message never contains the request or the answer.
+
+    `said` is GitHub's own reason, at most 300 characters, or empty. It may hold text of others,
+    such as the title of a PR, so it is shown only where that is made plain.
+    """
 
     def __init__(
         self,
@@ -219,11 +226,13 @@ class GhError(Exception):
         status: int | None = None,
         why: str = "no HTTP status",
         attempts: int = 1,
+        said: str = "",
     ) -> None:
         why = f"HTTP {status}" if status else why
         tries = f" ({attempts} attempts)" if attempts > 1 else ""
         super().__init__(f"gh api failed with exit code {exit_code} ({why}): {call}{tries}")
         self.status = status
+        self.said = said
 
 
 class WrongLogin(Exception):
@@ -350,6 +359,7 @@ class LabelEvents:
     labelled_by: Mapping[str, str]
     removed_by: Mapping[str, str]  # only labels that were removed last
     labelled_at: Mapping[str, datetime]  # when each label was set last
+    closed_by: frozenset[str] = frozenset()  # everybody who closed it once, named in the same way
 
 
 @dataclass(frozen=True)
@@ -359,6 +369,27 @@ class PullState:
     head: str
     draft: bool
     node_id: str
+    author: str = ""  # "<slug>[bot]" for an App
+    branch: str | None = None  # None for a branch of a fork
+    base: str = ""  # the branch it goes into
+
+
+@dataclass(frozen=True)
+class QueueRemoval:
+    """A PR left the merge queue."""
+
+    at: datetime
+    reason: str  # GitHub's word. Also "merged"; "manual" if a person, an App or a closed PR was it
+    by: str  # a bot ends with [bot]
+
+
+@dataclass(frozen=True)
+class MergeState:
+    queued: bool  # in the merge queue now
+    mergeable: bool | None  # None while GitHub does not know
+    merged: str | None  # its commit on master
+    merged_at: datetime | None
+    removals: tuple[QueueRemoval, ...]
 
 
 @dataclass(frozen=True)
@@ -428,7 +459,17 @@ def _call(
             break
         sleep(pauses[attempt - 1] * random.uniform(1, 1.5))
     why = "no HTTP status" + (", probably a network error" if offline else "")
-    raise GhError(result.returncode, f"{method} {path}".strip(), status, why, attempt)
+    raise GhError(result.returncode, f"{method} {path}".strip(), status, why, attempt, _said(result.stdout))
+
+
+def _said(answer: str) -> str:
+    """The reason in the answer of a call that failed, from REST or GraphQL, or empty."""
+    try:
+        data = json.loads(answer)
+        text = data["errors"][0]["message"] if "data" in data else data["message"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        return ""
+    return " ".join(text.split())[:300] if isinstance(text, str) else ""
 
 
 def _method(args: list[str]) -> str:
@@ -598,6 +639,11 @@ def _login(user: dict[str, Any] | None) -> str:
     return user["login"] if user else "ghost"
 
 
+def _is_of(end: dict[str, Any], repo: str) -> bool:
+    """Whether the head of a PR in REST is in this repository, not in a fork or a deleted one."""
+    return str((end.get("repo") or {}).get("full_name", "")).lower() == repo.lower()
+
+
 def _actor(node: dict[str, Any] | None) -> str:
     """The name of an author in GraphQL. A person may have the same login as a bot."""
     return _login(node) + ("[bot]" if node and node["__typename"] == "Bot" else "")
@@ -673,6 +719,92 @@ def _versions(edits: dict[str, Any] | None) -> tuple[Version, ...]:
     )
 
 
+# --- The required checks (merge_checks.py) ---
+
+# The App's checks come with the PRs: a call for each commit in every scan would use up most of
+# the 1000 calls an hour that the token of a workflow has.
+_OPEN_PULLS = """
+fragment own on Commit {
+  oid
+  checkSuites(first: 5, filterBy: {appId: $app}) {
+    nodes { checkRuns(first: 20, filterBy: {checkType: LATEST}) { nodes { databaseId name conclusion title } } }
+  }
+}
+query($owner: String!, $name: String!, $app: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $endCursor, states: OPEN) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        headRefOid
+        headRefName
+        isCrossRepository
+        baseRefName
+        changedFiles
+        timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) {
+          nodes { ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } }
+        }
+        author { __typename login }
+        mergeQueueEntry { headCommit { ...own } }
+        commits(last: 1) { nodes { commit { ...own } } }
+        latestOpinionatedReviews(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { state submittedAt author { __typename login } commit { oid } }
+        }
+        files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } }
+      }
+    }
+  }
+}
+"""
+
+
+def _conclusions(commit: dict[str, Any]) -> dict[str, str]:
+    """name -> what the newest finished check of each name says, from `own` in _OPEN_PULLS."""
+    suites = (commit.get("checkSuites") or {}).get("nodes") or ()
+    runs = [r for x in suites for r in x["checkRuns"]["nodes"] if r["conclusion"]]
+    runs.sort(key=lambda r: r["databaseId"])
+    return {r["name"]: conclusion(r["name"], r["conclusion"].lower(), r.get("title")) for r in runs}
+
+
+# Repos whose Cargo.toml the pins check reads.
+_PIN_REPOS = frozenset({"functions", "polars-bio"})
+
+
+# Most manifests of one PR that are read, one call each; more make its pins red. The size from
+# which the contents API gives no text is 1 MB.
+_MANIFESTS_MAX = 50
+
+
+# --- The merge queue ---
+
+_MERGE_STATE = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      isInMergeQueue
+      mergeable
+      mergedAt
+      mergeCommit { oid }
+      timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes { ... on RemovedFromMergeQueueEvent { createdAt reason actor { __typename login } } }
+      }
+    }
+  }
+}
+"""
+_MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
+RELEASE_EVENT = "bug-pipeline-release"
+
+
+class Unreadable(Exception):
+    """The list of open PRs of a repo could not be read: no report may come from it, none green.
+
+    `open_pulls` raises only this, for every such case (a failed call, an answer of another
+    shape). What is wrong with one PR is in its `OpenPull.unreadable`, and the others go on.
+    """
+
+
 class GitHub:
     """Issues and pull requests of the repositories in the settings.
 
@@ -684,6 +816,8 @@ class GitHub:
         self, config: Config, login: str | None = None, runner: Runner = run_gh, log_runner: Runner | None = None
     ) -> None:
         self._repos = config.repos
+        self._app = config.app
+        self._app_id = config.app_id
         self._login = login
         self._runner = runner
         # Job logs need the permission Actions on the repo of the job: the runner of this token.
@@ -718,13 +852,15 @@ class GitHub:
         )
 
     def _graphql(
-        self, query: str, repo: str, n: int | None = None, paginate: bool = True
+        self, query: str, repo: str, n: int | None = None, paginate: bool = True, app: int | None = None
     ) -> Any:
         owner, name = self._full_name(repo).split("/")
         args = ["api", "graphql", *(["--paginate", "--slurp"] if paginate else [])]
         args += ["-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
         if n is not None:
             args += ["-F", f"number={n:d}"]
+        if app is not None:
+            args += ["-F", f"app={app:d}"]
         return _run(self._runner, "graphql", args)
 
     def open_issues(self, repo: str) -> list[OpenIssue]:
@@ -824,7 +960,7 @@ class GitHub:
         ]
 
     def label_events(self, repo: str, n: int) -> LabelEvents:
-        """All label events of an issue or PR, from REST, which names the App behind each.
+        """All label events of an issue or PR, and who closed it, from REST, which names the App behind each.
 
         GraphQL does not: there a label set with CODEX_REQUEST_TOKEN looks like one of the
         maintainer. An event through any App counts as "<login> via <app>", so never as a
@@ -836,20 +972,24 @@ class GitHub:
         labelled: dict[str, str] = {}
         removed: dict[str, str] = {}
         at: dict[str, datetime] = {}
-        events = [e for page in pages for e in page if e.get("event") in ("labeled", "unlabeled")]
+        closers = set()
+        events = [e for page in pages for e in page if e.get("event") in ("labeled", "unlabeled", "closed")]
         for e in sorted(events, key=lambda e: e["created_at"]):  # the last one of each label stays
-            name = e["label"]["name"]
             who = _login(e["actor"])
             via = (e.get("performed_via_github_app") or {}).get("slug")
             if via and who != f"{via}[bot]":
                 who = f"{who} via {via}"
+            if e["event"] == "closed":
+                closers.add(who)
+                continue
+            name = e["label"]["name"]
             if e["event"] == "labeled":
                 labelled[name] = who
                 at[name] = datetime.fromisoformat(e["created_at"])
                 removed.pop(name, None)
             else:
                 removed[name] = who
-        return LabelEvents(labelled, removed, at)
+        return LabelEvents(labelled, removed, at, frozenset(closers))
 
     def pull(self, repo: str, n: int) -> PullState:
         data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/pulls/{n:d}")
@@ -859,6 +999,9 @@ class GitHub:
             head=data["head"]["sha"],
             draft=bool(data.get("draft")),
             node_id=data["node_id"],
+            author=_login(data.get("user")),
+            branch=data["head"].get("ref") if _is_of(data["head"], self._full_name(repo)) else None,
+            base=(data.get("base") or {}).get("ref", ""),
         )
 
     def check_runs(self, repo: str, commit: str) -> list[CheckRun]:
@@ -888,6 +1031,160 @@ class GitHub:
         """When the commit was made, as its committer says."""
         data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/commits/{commit}")
         return datetime.fromisoformat(data["commit"]["committer"]["date"])
+
+    def tag_commit(self, repo: str, tag: str) -> str:
+        """The commit of a tag. An annotated tag is an object of its own that names it."""
+        path = f"repos/{self._full_name(repo)}/git/ref/tags/{quote(tag, safe='/')}"
+        for _ in range(5):  # a tag may name another tag
+            found = api(self._runner, "GET", path)["object"]
+            if found["type"] == "commit":
+                return str(found["sha"])
+            if found["type"] != "tag":
+                break
+            path = f"repos/{self._full_name(repo)}/git/tags/{found['sha']}"
+        raise GhError(0, f"GET {path}", why="the tag names no commit")
+
+    # --- landing ---
+
+    def merge_state(self, repo: str, n: int) -> MergeState:
+        answer = self._graphql(_MERGE_STATE, repo, n, paginate=False)
+        pr = answer["data"]["repository"]["pullRequest"]
+        merged_at = pr.get("mergedAt")
+        return MergeState(
+            queued=pr["isInMergeQueue"],
+            mergeable=_MERGEABLE.get(pr["mergeable"]),
+            merged=(pr["mergeCommit"] or {}).get("oid"),
+            merged_at=datetime.fromisoformat(merged_at) if merged_at else None,
+            removals=tuple(
+                QueueRemoval(datetime.fromisoformat(e["createdAt"]), e["reason"] or "", _actor(e["actor"]))
+                for e in pr["timelineItems"]["nodes"]
+            ),
+        )
+
+    def enqueue(self, node_id: str, head: str) -> None:
+        """Put a PR into the merge queue, only with this head. An error if it is there already."""
+        query = (
+            "mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: "
+            "{pullRequestId: $id, expectedHeadOid: $head}) { clientMutationId } }"
+        )
+        args = ["api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}", "-f", f"head={head}"]
+        _run(self._runner, "graphql", args)
+
+    def dequeue(self, node_id: str) -> None:
+        """Take a PR out of the merge queue. An error if it is not there."""
+        query = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }"
+        _run(self._runner, "graphql", ["api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}"])
+
+    def runs_under_way(self, repo: str, commit: str) -> bool:
+        """Whether a workflow run for this commit has not ended."""
+        path = f"repos/{self._full_name(repo)}/actions/runs?head_sha={commit}&per_page=100"
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        return any(r["status"] != "completed" for page in pages for r in page["workflow_runs"])
+
+    def release_runs(self, repo: str, since: datetime) -> list[WorkflowRun]:
+        """The runs of release.yml on master since then, and an older one if it still goes on.
+
+        Only those that somebody with write access started: a PR can bring its own copy. An older
+        run that began over a day before is not found, but none takes that long.
+        """
+        day = since - timedelta(days=1)
+        path = (
+            f"repos/{self._full_name(repo)}/actions/workflows/release.yml/runs"
+            f"?created=%3E%3D{day:%Y-%m-%d}&per_page=100"
+        )
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        runs = [
+            WorkflowRun(
+                id=r["id"],
+                title=r["display_title"],
+                created=datetime.fromisoformat(r["created_at"]),
+                done=r["status"] == "completed",
+                worked=r["status"] == "completed" and r["conclusion"] == "success",
+            )
+            for page in pages
+            for r in page["workflow_runs"]
+            if r["event"] in ("repository_dispatch", "workflow_dispatch") and r["head_branch"] == "master"
+        ]
+        return [r for r in runs if not r.done or r.created >= since]
+
+    def release_with(self, repo: str, commit: str) -> str | None:
+        """The newest release tag if it has this commit. Releases are made from master only, so
+        a commit of master that is not in the newest one is in none."""
+        newest = self.newest_tag(repo)
+        if newest is None:
+            return None
+        return newest if self.has_commit(repo, commit, newest) else None
+
+    def release_on_master(self, repo: str, tag: str) -> bool:
+        """Whether the commit of a release is in the history of master: only that was reviewed."""
+        return self.has_commit(repo, self.tag_commit(repo, tag), "master")
+
+    def has_commit(self, repo: str, commit: str, ref: str) -> bool:
+        """Whether the commit is in the history of `ref`: a commit, a tag or a branch. 1 call."""
+        path = f"repos/{self._full_name(repo)}/compare/{commit}...{quote(ref, safe='')}?per_page=1"
+        return api(self._runner, "GET", path)["status"] in ("ahead", "identical")
+
+    def newest_tag(self, repo: str) -> str | None:
+        """The newest release tag, by its number."""
+        path = f"repos/{self._full_name(repo)}/git/matching-refs/tags/v?per_page=100"
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        newest: str | None = None
+        for tag in (ref["ref"].removeprefix("refs/tags/") for page in pages for ref in page):
+            try:
+                newest = newer_tag(newest or tag, tag)
+            except ValueError:  # not a release, such as v2-rc1
+                continue
+        return newest
+
+    def newest_release(self, repo: str) -> str | None:
+        """The tag of the newest release, by its number, that is no draft and no pre-release. 1 call."""
+        path = f"repos/{self._full_name(repo)}/releases?per_page=100"
+        newest: str | None = None
+        for x in api(self._runner, "GET", path):
+            if x["draft"] or x["prerelease"]:
+                continue
+            try:
+                newest = newer_tag(newest or x["tag_name"], x["tag_name"])
+            except ValueError:  # a tag of another form
+                continue
+        return newest
+
+    def locked_tags(self, repo: str, upstream: str) -> frozenset[str]:
+        """The tags from which Cargo.lock on the default branch takes the crates of `upstream`. 1 call."""
+        return frozenset(tag for tag, _ in self.locked_pins(repo, upstream))
+
+    def locked_pins(self, repo: str, upstream: str, ref: str = "") -> frozenset[tuple[str, str]]:
+        """The same at `ref`, each tag with its commit."""
+        at = f"?ref={quote(ref, safe='')}" if ref else ""
+        data = api(self._runner, "GET", f"repos/{self._full_name(repo)}/contents/Cargo.lock{at}")
+        text = base64.b64decode(data["content"]).decode(errors="replace")
+        source = re.escape(f"git+https://github.com/{self._full_name(upstream)}.git?tag=")
+        return frozenset(re.findall(rf'^source = "{source}([^"#]+)#([0-9a-f]{{40}})"$', text, re.M))
+
+    def manifests(self, repo: str, commit: str) -> list[str]:
+        """The text of every Cargo.toml at a commit, without links. 1 call for each, and 1 more."""
+        base = self._full_name(repo)
+        path = f"repos/{base}/git/trees/{commit}?recursive=1"
+        tree = api(self._runner, "GET", path)
+        if tree["truncated"]:
+            raise GhError(0, f"GET {path}", why="the list of files is cut off")
+        texts = []
+        for item in tree["tree"]:
+            if item["path"].rsplit("/", 1)[-1] != "Cargo.toml" or item["mode"] not in ("100644", "100755"):
+                continue
+            data = api(self._runner, "GET", f"repos/{base}/contents/{quote(item['path'])}?ref={commit}")
+            texts.append(base64.b64decode(data["content"]).decode(errors="replace"))
+        return texts
+
+    def start_release(self, repo: str) -> None:
+        """Ask release.yml of the repo for a patch release. GitHub does not name the run."""
+        path = f"repos/{self._full_name(repo)}/dispatches"
+        payload = json.dumps({"event_type": RELEASE_EVENT})
+        _call(self._runner, path, ["api", "--method", "POST", path, "--input", "-"], payload)
+
+    def close_issue(self, repo: str, n: int) -> None:
+        path = f"repos/{self._full_name(repo)}/issues/{n:d}"
+        api(self._runner, "PATCH", path, {"state": "closed", "state_reason": "completed"})
 
     def add_labels(self, repo: str, n: int, labels: Collection[str]) -> None:
         """Add labels to an issue or PR. Unlike set_labels, any label."""
@@ -996,3 +1293,114 @@ class GitHub:
         if not marker or not body.startswith(marker):
             raise ValueError("the comment must start with the marker")
         return login
+
+    # --- The required checks (merge_checks.py) ---
+    def open_pulls(self, repo: str) -> list[OpenPull]:
+        """The open PRs with what the two checks need, apart from the manifests: those come from
+        `read_pins`. Raises only `Unreadable`. 1 call for each 50 open PRs."""
+        try:
+            return [
+                self._open_pull(repo, n)
+                for page in self._graphql(_OPEN_PULLS, repo, app=self._app_id)
+                for n in page["data"]["repository"]["pullRequests"]["nodes"]
+            ]
+        except (GhError, KeyError, TypeError, AttributeError, ValueError) as e:
+            raise Unreadable(f"the open PRs of {repo} cannot be read: {type(e).__name__}") from e
+
+    def _open_pull(self, repo: str, n: dict[str, Any]) -> OpenPull:
+        review = n["latestOpinionatedReviews"]
+        # An approval counts only if it came after the last change of the base branch.
+        moved = [datetime.fromisoformat(e["createdAt"]) for e in n["timelineItems"]["nodes"]]
+        reviews = {
+            _actor(r["author"]).lower(): (r["state"], (r.get("commit") or {}).get("oid") or "")
+            for r in review["nodes"]
+            if r["author"] and r["state"] in ("APPROVED", "CHANGES_REQUESTED")
+            and not (
+                r["state"] == "APPROVED" and moved
+                and (not r.get("submittedAt") or datetime.fromisoformat(r["submittedAt"]) <= max(moved))
+            )
+        }
+        queue = (n.get("mergeQueueEntry") or {}).get("headCommit") or {}
+        commits = [x["commit"] for x in (n.get("commits") or {}).get("nodes") or ()]
+        pinned = repo in _PIN_REPOS
+        return OpenPull(
+            repo, n["number"], n["headRefOid"], _actor(n.get("author")), reviews, {}, queue.get("oid"),
+            n["baseRefName"], None, review["pageInfo"]["hasNextPage"], pins_skipped=pinned,
+            checks={c["oid"]: found for c in (*commits, queue) if (found := _conclusions(c))},
+            files={"files": n["files"], "changedFiles": n["changedFiles"]} if pinned else None,
+            branch=n.get("headRefName") if n.get("isCrossRepository") is False else None,
+        )
+
+    def read_pins(self, p: OpenPull) -> OpenPull:
+        """The PR with its manifests, for a PR with `files`. Raises nothing.
+
+        Calls: 1 for each changed Cargo.toml (up to 50), and 1 if it has over 100 files."""
+        n = {"number": p.number, "headRefOid": p.head, **(p.files or {})}
+        manifests, why, skipped = self._manifests(p.repo, n)
+        return replace(p, manifests=manifests, unreadable=why, pins_skipped=skipped)
+
+    def _manifests(self, repo: str, n: dict[str, Any]) -> tuple[dict[str, str], str | None, bool]:
+        """The Cargo.toml files a PR changes as text at its head: (texts, why not, left out).
+
+        They are read through the base repo, which serves the commits of forks, also deleted ones.
+        Only 404, 414 and 422 are the PR's fault (why not: its pins are red). Any other failure,
+        a rate limit or a server, leaves its pins out of this scan (left out).
+        """
+        try:
+            return self._read_manifests(self._full_name(repo), n)
+        except GhError as e:
+            if e.status in (404, 414, 422):
+                return {}, f"a Cargo.toml cannot be read (HTTP {e.status})", False
+            return {}, None, True
+        except (KeyError, TypeError, ValueError, AttributeError) as e:  # a ValueError is also a bad UTF-8
+            return {}, f"a Cargo.toml cannot be read ({type(e).__name__})", False
+
+    def _read_manifests(self, base: str, n: dict[str, Any]) -> tuple[dict[str, str], str | None, bool]:
+        number, head, files = n["number"], n["headRefOid"], n["files"]["nodes"]
+        if not n["files"]["pageInfo"]["hasNextPage"] and len(files) < n["changedFiles"]:
+            return {}, "the list of changed files is cut off", False
+        if n["files"]["pageInfo"]["hasNextPage"]:
+            path = f"repos/{base}/pulls/{number:d}/files?per_page=100"
+            listed = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+            files = [{"path": f["filename"], "changeType": f["status"].upper()} for pg in listed for f in pg]
+            if len(files) < n["changedFiles"]:
+                return {}, "the list of changed files is cut off (GitHub lists at most 3000)", False
+        names = [
+            f["path"] for f in files
+            if f["path"].rsplit("/", 1)[-1] == "Cargo.toml" and f["changeType"] not in ("DELETED", "REMOVED")
+        ]
+        if len(names) > _MANIFESTS_MAX:
+            return {}, f"{len(names)} Cargo.toml files are changed", False
+        texts = {}
+        for name in names:
+            data = api(self._runner, "GET", f"repos/{base}/contents/{quote(name)}?ref={head}")
+            if not isinstance(data, dict) or data.get("type") != "file" or data.get("encoding") != "base64":
+                return {}, f"{name} is not a file that can be read (a link, a directory, or over 1 MB)", False
+            texts[name] = base64.b64decode(data["content"]).decode()
+        return texts, None, False
+
+    def own_checks(self, repo: str, commit: str) -> dict[str, str]:
+        """name -> conclusion of the newest finished check by the pipeline's App (1 call per page of 100)."""
+        newest: dict[str, tuple[int, str]] = {}
+        for c in self.check_runs(repo, commit):
+            if c.app == self._app.removesuffix("[bot]") and c.conclusion and c.id > newest.get(c.name, (0, ""))[0]:
+                newest[c.name] = (c.id, c.conclusion)
+        return {name: v[1] for name, v in newest.items()}
+
+
+
+    def report_check(self, r: Report) -> None:
+        """Write one finished check run (needs Checks: write). 1 call."""
+        path = f"repos/{self._full_name(r.repo)}/check-runs"
+        api(
+            self._runner,
+            "POST",
+            path,
+            {
+                "name": r.name,
+                "head_sha": r.commit,
+                "status": "completed",
+                "conclusion": r.conclusion,
+                "output": {"title": r.title, "summary": r.title},
+            },
+        )

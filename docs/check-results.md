@@ -408,3 +408,123 @@ only admins may merge into `master` of the three source repositories; that rule 
 - The pipeline App's token can read the old versions of Codex's summary, with text and editor, like the maintainer's: 2 of 2 versions.
 - The PR with all six versions of the summary is in [`tests/fixtures/codex/repaired.json`](../tests/fixtures/codex/repaired.json).
 - Locking the conversation was not tried. Whether Codex has a setting for it cannot be seen from here; its settings are on chatgpt.com.
+
+## 10. The App queues a PR
+
+Checks 10 to 13 were done on 19 December, in this repository. Their branch `land-test` had a ruleset like the one planned for the three
+repos: a PR with 0 approvals, the required checks `ci-ok` (from GitHub Actions) and `bug-pipeline/approval` (from the PR App), and a
+merge queue with squash, one PR per group and a timeout of 30 minutes. On this branch `ci.yml` was a small stand-in that takes a few seconds.
+
+**Question.** Can the PR App report `bug-pipeline/approval` and queue a PR, and which permissions does it need?
+
+**Result.** Yes, with the permissions it has. [One run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478552004) did these steps on
+[PR #4](https://github.com/biodatageeks/bug-pipeline/pull/4), in this order, each with a token of its own:
+
+| Step | Token may write | Answer |
+| --- | --- | --- |
+| `enqueuePullRequest`, no approval check yet | contents, pull requests | `Required status check "bug-pipeline/approval" is expected.` |
+| Report the check | contents, pull requests | `Resource not accessible by integration` (HTTP 403) |
+| Report the check with the workflow's own token | checks | created, by `github-actions` |
+| `enqueuePullRequest` | contents, pull requests | `Required status check "bug-pipeline/approval" was not set by the expected GitHub app.` |
+| Report the check | **checks** | created, by `biodatageeks-bug-pipeline` |
+| `enqueuePullRequest` with another `expectedHeadOid` | contents, pull requests | `expected head oid does not match the current head oid` |
+| `enqueuePullRequest` | pull requests | `Resource not accessible by integration` |
+| `enqueuePullRequest` | **contents** | **queued** |
+| `enqueuePullRequest` again | contents, pull requests | `Pull request is already in the queue` |
+
+- **Checks: write** reports and **Contents: write** queues. Pull requests: write is not needed for either. The App has no permission
+  for merge queues ([asking for it](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478469478) fails with HTTP 422), and it is not needed.
+- The check counts at once: the PR was queued one second after the report.
+- The source of the required check is enforced, so a workflow of the repo cannot fake the approval.
+- A PR that the App opened itself, with a commit of the App, was queued and merged in the same way
+  ([PR #9](https://github.com/biodatageeks/bug-pipeline/pull/9)).
+- A PR that changes a workflow file can be queued by the App too (PR #4 did), although the App may not change workflows.
+- A refused mutation has `null` in `data` and the reason in `errors`; `gh` ends with 1. The raw answers are in
+  [`tests/fixtures/queue/refused.json`](../tests/fixtures/queue/refused.json).
+
+**For the later plans.** `sets-steps` needs `permission-checks: write` in addition to what it has, and no new permission of the App.
+
+## 11. Checks on the commit of the queue
+
+**Question.** Does the queue wait for `bug-pipeline/approval` on its own commit, and does a report there merge the PR?
+
+**Result.** Yes, both. Times of PR #4:
+
+| Time | What happened |
+| --- | --- |
+| 10:53:21 | Queued. `state` is `QUEUED`, `headCommit` is `null` |
+| by 10:53:38 | `AWAITING_CHECKS`, `headCommit` is there |
+| 10:53:47 | `ci-ok` [green](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478602944) on it. The approval check of the PR's head is not taken over, and the queue waits |
+| 10:54:08 | Report on `headCommit.oid` without Checks: write: HTTP 403. With [Checks: write only](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478637216): created |
+| 10:54:12 | Merged as one commit with one parent. It is the very commit that the queue tested |
+
+- `headCommit` was first seen 17 to 20 seconds after queueing for the first PR in the queue. For the PRs behind another one it stayed `null` until
+  it was their turn. All ten answers with `QUEUED` in the log of the poll had `null`. One of them, PR #6 one second after it was queued, is in
+  [`tests/fixtures/queue/queued.json`](../tests/fixtures/queue/queued.json). The poll kept only the part `pullRequest`; the two levels around it were put back by hand.
+- From the last green check to the merge it took 3, 9 and 32 seconds.
+- PR #8 got another commit for its second stay in the queue that reached `AWAITING_CHECKS`, and that one needed its own report.
+- The facts can be read with the workflow's own token without any permission, because the repository is public.
+
+**For the later plans.** A PR in the queue without a `headCommit` is normal: there is nothing to report yet. The queue's timeout must be
+longer than the longest time between two scans, because each PR needs one scan while it waits.
+
+## 12. Leaving the queue
+
+**Question.** What does GitHub say when a PR leaves the queue?
+
+**Result.** `reason` of `RemovedFromMergeQueueEvent` is a short word:
+
+| What happened | `reason` | Actor | Afterwards |
+| --- | --- | --- | --- |
+| Merged (PRs #4, #6, #9) | **`merged`** | `github-merge-queue` | merged |
+| Conflict with the PR before it ([PR #7](https://github.com/biodatageeks/bug-pipeline/pull/7)) | `merge_conflict` | `github-merge-queue` | open, `CONFLICTING`. Queueing it again: `Pull request has merge conflicts and Pull request not in mergeable state` |
+| `ci-ok` [failed](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478839441) on the queue's commit ([PR #5](https://github.com/biodatageeks/bug-pipeline/pull/5)) | `failed_checks` | `github-merge-queue` | open, `CLEAN` |
+| The App reported the approval as `failure` on the queue's commit ([PR #8](https://github.com/biodatageeks/bug-pipeline/pull/8)) | `failed_checks` | `github-merge-queue` | open, `CLEAN` |
+| `dequeuePullRequest` by the App | `manual` | `biodatageeks-bug-pipeline` | open, `CLEAN`, can be queued again |
+| A person took it out, with the same mutation ([PR #10](https://github.com/biodatageeks/bug-pipeline/pull/10)) | `manual` | that person | open |
+| A person closed the queued PR (PR #10) | `manual` | `github-merge-queue` | closed |
+| `ci-ok` was green, but nobody reported the approval on the queue's commit (PR #8) | `checks_timed_out` | `github-merge-queue` | open |
+
+The raw answers are in [`tests/fixtures/queue/`](../tests/fixtures/queue/): `waiting`, `merged`, `merge_conflict`, `failed_checks`, `dequeued` (by
+the App), `removed_by_a_person_and_closed` (both cases of PR #10: first closed, then reopened, queued and taken out) and `timeout`. Of the three merged
+PRs only #6 is there; the events of #4 and #9 were read and say the same. There is none for the red approval alone: it is the second removal in `timeout`.
+
+- **A merge is also a removal.** Whoever looks for PRs that left the queue must leave out `merged`.
+- The conflict was found only when it was the PR's turn. Until then both PRs were `MERGEABLE` and queued. `beforeCommit` is `null` then.
+- After a failed check the PR left the queue 24 and 31 seconds later. After another PR merged, `mergeable` was `UNKNOWN`,
+  for about 3 seconds for PRs outside the queue and for over 30 seconds for the one whose turn it was.
+- [`dequeuePullRequest`](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478806838) needs Contents: write; with Pull requests: write alone it is
+  refused. For a PR that is not queued it answers `Failed to remove PR #8 "<title>"`, with type `UNPROCESSABLE`.
+- The timeout was set to 30 minutes. The PR left the queue 35 minutes after it was queued (11:00:38 to 11:35:42). Its commit was first seen at 11:00:56.
+  Why it took longer than 30 minutes is not known.
+- **GitHub refused every push to the branch of a queued PR that was tried.** It
+  [refused the App](https://github.com/biodatageeks/bug-pipeline/actions/runs/50479144183) (HTTP 409, a commit through the contents API):
+  `Branches that are queued for merging cannot be updated. To modify this branch, dequeue the associated pull request.` A normal and a forced `git push` by an
+  admin of the repository were refused with the same text (`GH006`). These two were done by hand, so no run shows them. A forced push by the App was not tried.
+- **A PR that left the queue can be queued again** while the check on its head is green: the App did it with #5 and #8, and the maintainer with #10. Reporting it as
+  `failure` there [prevents that](https://github.com/biodatageeks/bug-pipeline/actions/runs/50479327123): `Required status check "bug-pipeline/approval" is failing.`
+- The same red check on the head of a PR that waited in the queue behind another one did not remove it in 15 seconds. `dequeuePullRequest` did.
+
+## 13. Starting a release
+
+**Question.** Can the PR App start a workflow with `repository_dispatch`, and can the pipeline see the run?
+
+**Result.** Yes. `land-test-release.yml` was on `main` from commit `cc2c407` to `518cafe`, for about a minute.
+[One run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478904300) sent the event:
+
+| Step | Answer |
+| --- | --- |
+| `POST /dispatches`, type `bug-pipeline-release`, token with Contents: read | HTTP 403 |
+| The same with **Contents: write**, 10:57:10 | HTTP 204, with no body and no id of a run |
+| Runs of this workflow with `event=repository_dispatch`, read with the workflow's token without permissions | none for 6 seconds, then [the run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50478915687), first seen at 10:57:18. GitHub gives 10:57:13 as its creation |
+| The same with `actions: read` | the run, green |
+
+The run was on `main` with `main`'s newest commit. Its actor is `biodatageeks-bug-pipeline[bot]` and its title is `bug-pipeline-release`.
+
+**For the later plans.** `start_release` gets no id back. The run has to be found by event and time, and the planned 15 minutes of patience
+are plenty. The 204 says only that the event was accepted, not that a run started. Not tested: what comes back when the workflow is missing or
+switched off.
+
+## 14. Outputs of a called workflow that failed
+
+On GitHub, the outputs of a called workflow reach the caller even though its build, one of its matrix jobs or the output job itself failed ([run](https://github.com/biodatageeks/bug-pipeline/actions/runs/50519471897), 2026-12-19), so an evidence comment also appears after a failed proof.

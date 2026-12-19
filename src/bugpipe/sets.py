@@ -10,12 +10,24 @@ step was taken, also for `wait`. `save_sets` writes only what has changed. The o
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, get_args
 
 from bugpipe.config import Config
+from bugpipe.land import (
+    PROGRESS_TIME,
+    RELEASE_START,
+    RELEASING,
+    ApprovalState,
+    LandFacts,
+    behind,
+    land_step,
+    last_progress,
+    next_repo,
+    unreleased,
+)
 from bugpipe.github import PIPELINE_REPO, STOP_LABELS, OpenIssue, Runner, run_gh
 from bugpipe.limits import FAILURES_TO_GIVE_UP, require_zone
 from bugpipe.reviews import Finding, Review
@@ -32,13 +44,15 @@ CODEX_TIME = timedelta(hours=3)
 SKIP_TIME = timedelta(hours=3)
 # A set that waits longer than this for something other than a person needs one.
 WAIT_TIME = timedelta(hours=6)
+RELEASE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}")  # a final version of polars-bio, and its tag
 
 Size = Literal["S", "M"]
 SetStatus = Literal[
     "fixing",  # a fix round is under way, or must be started
     "reviewing",  # the PRs are drafts: short CI and the two reviews
     "full_ci",  # the PRs are no drafts any more
-    "ready",  # a person was asked to merge
+    "ready",  # a person was asked to merge, or to approve the merge by the pipeline
+    "landing",  # an approver approved: the pipeline merges the PRs and waits for the release
     "needs_human",  # a person was asked to decide
     "closed",
 ]
@@ -50,10 +64,18 @@ Step = Literal[
     "start_review",
     "request_codex",
     "start_fix_round",
+    "start_update",  # start fix.yml without Claude: the PRs get the newest master
     "mark_ready",
     "back_to_draft",
     "announce_ready",
+    "approve",
+    "refuse_approval",
+    "enqueue",  # put the next PR into the merge queue
+    "start_land",  # start land.yml, which moves the next PR to the release
+    "release",  # ask an upstream repo for a release
+    "finish_landing",
     "hand_over",
+    "clean_up",  # after a landing stopped: the approval label off, and the PRs out of the merge queue
     "close",
 ]
 
@@ -67,7 +89,7 @@ class FixSet:
     size: Size
     status: SetStatus
     round: int  # 1 for the first patch
-    base: Mapping[str, str]  # repo -> commit of master when the set was made; never changes
+    base: Mapping[str, str]  # repo -> commit of master that the patches start from; moves with a push only
     prs: Mapping[str, int]  # repo -> number of its PR
     heads: Mapping[str, str]  # repo -> the commit the pipeline pushed last
     # How many findings were open when a round ended and another one was needed. Only
@@ -94,10 +116,43 @@ class FixSet:
     # Threads of Codex that the App resolved, as "<repo> <thread id> <head>": Codex's review of
     # that head found nothing, but it leaves its threads open (codex.threads_to_resolve).
     resolved: tuple[str, ...] = ()
+    # The approval of the merge, see land.py: the heads that were approved, by whom and when.
+    # `approvals` counts the approvals and refusals, for the key of their comments.
+    approved: Mapping[str, str] = field(default_factory=dict)  # repo -> head that was approved
+    approved_by: str = ""
+    approved_at: datetime | None = None
+    approvals: int = 0
+    # What landing has done so far. These three stay when a set goes on after a stop.
+    merged: Mapping[str, str] = field(default_factory=dict)  # repo -> its commit on master
+    tags: Mapping[str, str] = field(default_factory=dict)  # formats|functions -> release with it
+    release_asked: Mapping[str, datetime] = field(default_factory=dict)  # holds up other sets too
+    # And these belong to one approval.
+    queued: Mapping[str, datetime] = field(default_factory=dict)  # when the PR was put into the queue
+    landed: Mapping[str, str] = field(default_factory=dict)  # repo -> the landing commit that was pushed
+    land_problem: str = ""  # why the last run of land.yml gave nothing to merge
+    reached: Mapping[str, datetime] = field(default_factory=dict)  # progress -> when, see last_progress
+    land_error: str = ""  # which call GitHub refused in the last scan, and why
+    # Why the landing stops. Recorded before the first call of the hand-over, so that no scan takes
+    # it back, whichever call fails. It stays until `clean_up` is done too.
+    stopping: str = ""
+    # While a run of fix.yml brings the set up to date with master, without a round of Claude. The
+    # status stays. A run that is lost leaves it, so that the next one is such a run again.
+    updating: bool = False
+    # "<repo> <file>": where the last patch conflicts with master, until a push has solved it.
+    conflicts: tuple[str, ...] = ()
+    # Of a closed set: its issue stays open until a release of polars-bio has the fix, see release.py.
+    release_seen: str = ""  # the newest version on PyPI that was looked at; it does not have the fix
+    release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
+    release_refused: datetime | None = None  # when GitHub refused first to close it; why: `land_error`
 
     def __post_init__(self) -> None:
         started = (self.started,) if self.started else ()
-        for at in (self.updated, *started, *self.fix_starts, *self.blocked, *self.codex_asked):
+        approved = (self.approved_at,) if self.approved_at else ()
+        refused = (self.release_refused,) if self.release_refused else ()
+        for at in (
+            self.updated, *started, *approved, *refused, *self.fix_starts, *self.blocked, *self.codex_asked,
+            *self.queued.values(), *self.release_asked.values(), *self.reached.values(),
+        ):  # fmt: skip
             require_zone(at)
 
 
@@ -126,9 +181,17 @@ class Facts:
     prs_merged: frozenset[str] = frozenset()  # repos whose PR was merged
     # A name in `approvers` set `accept:review` after the commits in `heads` were pushed.
     review_accepted: bool = False
+    # What the label `approved:merge` on the lead PR means, read only while landing is on.
+    approval: ApprovalState = "none"
+    approval_by: str = ""  # who set it
+    approval_at: datetime | None = None  # when
     # Repos where the pipeline itself pushed the commits above the set's record, in a run whose
-    # end was not recorded. Only read for a set that is fixing, or stopped while it was.
+    # end was not recorded. Only read for a set that is fixing, or stopped while it was, or landing.
     unrecorded: frozenset[str] = frozenset()
+    # Repos whose CI never started for the commit in `heads`, as GitHub cannot merge the PR.
+    conflicting: frozenset[str] = frozenset()
+    # For a ready set only while landing is on. For one that stopped while landing: what merged.
+    land: LandFacts | None = None
 
 
 def branch(s: FixSet) -> str:
@@ -136,13 +199,21 @@ def branch(s: FixSet) -> str:
     return f"bugfix/{s.issue_repo}-{s.number}"
 
 
-def comment_key(s: FixSet, step: Step) -> str:
-    """Names the comment of this step. `s` is the set before the step."""
+def comment_key(s: FixSet, step: Step, at: datetime | None = None) -> str:
+    """Names the comment of this step. `s` is the set before the step.
+
+    `at`: for the approval and its refusal, the time of the label event they answer. A label that
+    is set again is another event, so it gets its comment; the same event never gets two.
+    """
     if step == "hand_over":
         return f"{step}-{s.hand_overs + 1}"
     if step == "announce_ready":
         return f"{step}-{s.round}"
-    if step == "close":
+    if step in ("approve", "refuse_approval"):
+        if at is None:
+            raise ValueError(f"the comment of {step!r} needs the time of the label event")
+        return f"{step}-{int(at.timestamp())}"  # the digits of a key of a comment
+    if step in ("close", "finish_landing"):
         return step
     raise ValueError(f"no comment for the step {step!r}")
 
@@ -177,8 +248,11 @@ def run_ended(
     prs: Mapping[str, int] | None = None,
     heads: Mapping[str, str] | None = None,
     blocked: bool = False,
+    base: Mapping[str, str] | None = None,
+    complete: bool = True,
 ) -> FixSet:
-    """The set after a run.
+    """The set after a run. `base`: what the pushed patches start from, if the run says so.
+    Not `complete`: the push stopped half way. Then an update is still to be done.
 
     Only a fix run that pushed has PRs and heads: those of the whole set, also where it
     pushed nothing. They may come late, when the run counts as lost already. Whether a
@@ -204,19 +278,59 @@ def run_ended(
     prs, heads = prs or {}, heads or {}
     if not prs or prs.keys() != heads.keys() or not prs.keys() >= s.prs.keys():
         raise ValueError("a fix run must name all PRs of the set and their heads")
-    s = replace(s, prs=prs, heads=heads, attempts=0, codex_asked=())
+    if s.updating and not complete:
+        return replace(s, prs=prs, heads=heads, base=base or s.base)
+    # The push put the PRs back to draft, and a draft has no full CI. Only `mark_ready` takes them out
+    # of draft, and that comes from `reviewing`.
+    drafted = ("fixing", "full_ci") if s.updating else ("fixing",)
+    s = replace(
+        s, prs=prs, heads=heads, attempts=0, codex_asked=(), updating=False, conflicts=(), base=base or s.base
+    )
     if s.moved and all(heads.get(repo) == commit for repo, commit in s.moved.items()):
         return replace(s, status="reviewing", stopped_in=None, moved={})
     # A person may have closed the issue or stopped the set during the run.
-    if s.status == "fixing":
+    if s.status in drafted:
         return replace(s, status="reviewing")
-    if s.stopped_in == "fixing":
+    if s.stopped_in in drafted:
         return replace(s, stopped_in="reviewing")
     return s
 
 
-def after(s: FixSet, step: Step, f: Facts, config: Config, now: datetime) -> FixSet:
-    """The set once the step was taken. `f` are the facts that led to it."""
+def land_ended(
+    s: FixSet, now: datetime, head: tuple[str, str] | None, evidence: str, problem: str
+) -> FixSet:
+    """The set after a run of land.yml that has ended.
+
+    `head`: the repo and the landing commit that the run pushed, and `evidence` the proof of it.
+    They count also if the set was handed over during the run, as in `run_ended`. `problem`: why
+    there is nothing to merge, which stops the landing. Without both, the run counts as lost, and
+    also one whose proof is "missing": the next one makes it, and `attempts` ends that.
+    """
+    landing = s.status == "landing"
+    # Of a set that stopped, `updated` stays the time of the stop: which merges were the queue's
+    # is decided by it.
+    s = replace(s, started=None, updated=now if landing else s.updated)
+    if head:
+        repo, commit = head
+        if repo not in s.prs:
+            raise ValueError(f"the set has no PR in {repo}")
+        return replace(
+            s, heads={**s.heads, repo: commit}, landed={**s.landed, repo: commit},
+            evidence=evidence, attempts=s.attempts if evidence == "missing" else 0, land_problem="",
+        )  # type: ignore[arg-type]  # fmt: skip
+    return replace(s, land_problem=problem) if landing and problem else s
+
+
+def after(
+    s: FixSet, step: Step, f: Facts, config: Config, now: datetime, landing: Sequence[FixSet] = ()
+) -> FixSet:
+    """The set once the step was taken. `f` are the facts that led to it, and `landing` the sets
+    that are landing, as for `next_step`."""
+    s = _merged_late(s, f)
+    if step == "clean_up":
+        if s.status == "needs_human":
+            return replace(s, stopping="", queued={}, updated=now)
+        return replace(_noted(s, f.land, now), queued={}, updated=now)  # the comment is still to come
     if s.status == "needs_human" and (step != "wait" or _let_go(f, config)):
         s = _resumed(s, now)
     if step == "wait":
@@ -224,26 +338,76 @@ def after(s: FixSet, step: Step, f: Facts, config: Config, now: datetime) -> Fix
         if s.status in _FIXING and _skipped(f, config):
             if s.blocked or now - s.updated >= SKIP_TIME:
                 return replace(s, updated=now, codex_asked=(), blocked=())
+        if s.status == "landing" and f.land:
+            noted = _noted(s, f.land, now)
+            if now - last_progress(noted) >= SKIP_TIME and behind(s, f, landing, now):
+                noted = replace(noted, reached={**noted.reached, "behind": now})
+            noted = replace(noted, land_error=_refused(noted, step, f.land))
+            return s if noted == s else replace(noted, updated=now)
         return s
+    if s.status == "landing":
+        s = replace(_noted(s, f.land, now), land_error="")
     s = replace(s, updated=now)
+    if step in ("start_fix_round", "back_to_draft"):
+        s = replace(s, updating=False)  # the round starts from the newest master too, if that is needed
     if step in ("start_fix_round", "back_to_draft") and s.status != "fixing":
         count = _open_findings(s, f)
         found = (*s.open_findings, count) if count else s.open_findings
         if count == 0:  # nothing is less, so the next count is the first to compare with
             found = ()
         s = replace(s, status="fixing", round=s.round + 1, attempts=0, open_findings=found)
-    if step in ("start_fix_round", "start_review"):
+    if step in ("start_fix_round", "start_update", "start_review", "start_land"):
         s = replace(s, started=now, attempts=s.attempts + 1)
     match step:
         case "start_fix_round":
             return replace(s, fix_starts=(*s.fix_starts, now))
+        case "start_update":
+            return replace(s, updating=True)
         case "request_codex":
             return replace(s, codex_asked=(*s.codex_asked, now))
         case "mark_ready":
             return replace(s, status="full_ci")
         case "announce_ready":
             return replace(s, status="ready")
+        case "approve":
+            return replace(
+                s,
+                status="landing",
+                approved=dict(s.heads),
+                approved_by=f.approval_by,
+                approved_at=f.approval_at,
+                approvals=s.approvals + 1,
+                attempts=0,  # those of the reviews do not count for land.yml
+                started=None,
+                landed={},
+                land_error="",
+                reached={"approved": now},
+                # An older request holds nothing up any more.
+                release_asked={repo: at for repo, at in s.release_asked.items() if now - at <= RELEASE_START},
+            )
+        case "refuse_approval":
+            return replace(s, approvals=s.approvals + 1)
+        case "enqueue":
+            repo = next_repo(s, s.merged)
+            if repo is None or f.land is None:
+                raise ValueError("the set has no PR to queue")
+            # The time of the facts: the PR may leave the queue before this is recorded.
+            return _counted(replace(s, queued={**s.queued, repo: f.land.at or now}), now)
+        case "start_land":
+            return replace(s, reached={"landing run": now, **s.reached})
+        case "release":
+            repo = unreleased(s, f.land) if f.land else None
+            if repo is None:
+                raise ValueError("the set waits for no release")
+            return replace(
+                s, release_asked={**s.release_asked, repo: now}, reached={f"asked {repo}": now, **s.reached}
+            )
+        case "finish_landing":
+            return replace(s, status="closed", release_done=not ends_fixed(s, f))
         case "hand_over":
+            if s.status == "landing":  # the next approval starts with nothing but what was merged
+                # A label that was set before the stop is none, see `used_approval`. `queued` is for clean_up.
+                s = replace(s, approved={}, approved_at=now, land_problem="")
             return replace(
                 s,
                 status="needs_human",
@@ -252,16 +416,71 @@ def after(s: FixSet, step: Step, f: Facts, config: Config, now: datetime) -> Fix
                 moved=_unknown_heads(s, f, config),
             )
         case "close":
-            return replace(s, status="closed", stopped_in=None, moved={})
+            return replace(s, status="closed", stopped_in=None, moved={}, release_done=not ends_fixed(s, f))
     return s
+
+
+def _noted(s: FixSet, land: LandFacts | None, now: datetime) -> FixSet:
+    """The set with what GitHub says about its landing. A PR that only GitHub knows to be in the
+    queue was put there in a scan whose record was lost."""
+    if land is None:
+        return s
+    queued = {repo: at for repo, at in s.queued.items() if repo in land.queued or repo in land.removed}
+    for repo in land.queued - queued.keys():
+        queued[repo] = land.at or now
+    s = replace(s, merged={**s.merged, **land.merged}, tags={**s.tags, **land.tags}, queued=queued)
+    return _counted(s, now)
+
+
+def _counted(s: FixSet, now: datetime) -> FixSet:
+    """The set with the progress that it made since the last time."""
+    parts = {"merged": s.merged, "released": s.tags, "landed": s.landed, "queued": s.queued}
+    new = {f"{what} {repo}": now for what, repos in parts.items() for repo in repos}
+    return replace(s, reached={**new, **s.reached})
+
+
+def _refused(s: FixSet, step: Step, land: LandFacts) -> str:
+    """What GitHub refused in the last scan, if that is still what holds the set up."""
+    if s.land_error.startswith(RELEASING):
+        repo = unreleased(s, land)
+        going = repo and any(not r.done for r in land.releases.get(repo, ()))
+        return s.land_error if repo and not going else ""
+    return s.land_error if step in ("enqueue", "finish_landing") else ""
+
+
+def ends_fixed(s: FixSet, f: Facts) -> bool:
+    """Whether a set that ends now has all its PRs merged and an open issue, which then waits for a release."""
+    merged = {*s.merged, *f.prs_merged, *(f.land.merged if f.land else ())}
+    return f.issue_open and bool(s.prs) and s.prs.keys() <= merged
+
+
+def _finished(s: FixSet, land: LandFacts | None, now: datetime) -> bool:
+    """Whether everything of the landing set is merged and released."""
+    if land is None:
+        return False
+    s = _noted(s, land, now)
+    return next_repo(s, s.merged) is None and unreleased(s, land) is None
+
+
+def _merged_late(s: FixSet, f: Facts) -> FixSet:
+    """A set that stopped while landing, with a PR that the queue merged before it was taken out."""
+    if s.status != "needs_human" or s.stopped_in != "landing" or f.land is None:
+        return s
+    return replace(s, merged={**s.merged, **f.land.merged})
 
 
 def _resumed(s: FixSet, now: datetime) -> FixSet:
     """The set after a person let it go on: all limits start again."""
     status = (s.stopped_in or "reviewing") if s.prs else "fixing"
+    # It needs a new approval, and goes on with what was merged and released already.
+    landed = status == "landing"
+    if landed:
+        status = "ready"
     return replace(
         s,
         status=status,
+        approved={} if landed else s.approved,
+        queued={},
         stopped_in=None,
         # A round that is still to be done is the first of the new ones.
         resumed_round=s.round - 1 if status == "fixing" else s.round,
@@ -277,7 +496,7 @@ def _resumed(s: FixSet, now: datetime) -> FixSet:
 
 def _unknown_heads(s: FixSet, f: Facts, config: Config) -> dict[str, str]:
     """The moved heads, if they are why the set stops and a fix run may have pushed them."""
-    if s.status != "fixing" or _stopped(f, config) or f.other_fix_prs or _gone(s, f):
+    if not _pushes(s) or _stopped(f, config) or f.other_fix_prs or _gone(s, f):
         return {}
     return {repo: f.heads[repo] for repo in _moved(s, f) if repo in f.heads}
 
@@ -308,41 +527,87 @@ def _in_force(label: str, seen: Facts | OpenIssue, trusted: set[str]) -> bool:
     return label in labels or seen.removed_by.get(label) not in {None, *trusted}
 
 
-def next_step(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, str]:
-    """What to do now with the set, and why."""
+def next_step(
+    s: FixSet, f: Facts, config: Config, now: datetime, landing: Sequence[FixSet] = ()
+) -> tuple[Step, str]:
+    """What to do now with the set, and why. `landing`: all sets that are landing, see land_step."""
     if s.status == "closed":
         return "wait", "the set is closed"
+    s = _merged_late(s, f)
+    lands = s.status == "landing" and f.land is not None
     if not f.issue_open:
+        if s.stopping and lands and _finished(s, f.land, now):
+            return "hand_over", s.stopping  # it says what is left, and `close` does not
+        if not s.stopping and lands and (done := land_step(s, f, landing, now))[0] == "finish_landing":
+            return _in_time(s, f, *done, landing, now)  # its last comment says more
         return "close", "the issue is closed"
     if s.prs and not any(f.prs_open.get(repo) for repo in s.prs):
-        if all(repo in f.prs_merged for repo in s.prs):
+        if not all(repo in f.prs_merged for repo in s.prs):
+            return "close", "the PRs were closed"
+        # If the pipeline merged them, the release and the last comment are still to come.
+        if not (lands or s.prs.keys() <= s.merged.keys()):
             return "close", "all PRs are merged"
-        return "close", "the PRs were closed"
+    if s.stopping:
+        if s.status == "landing":
+            return "hand_over", s.stopping
+        return "clean_up", "the landing stopped, and its label or its PR in the merge queue is still there"
+    if s.status == "landing" and (f.land is None or f.land.off):
+        return "hand_over", "landing is switched off"
     if _skipped(f, config):
-        return "wait", "the issue has the label pipeline:skip"
+        # Its PR may be in the merge queue, and would merge.
+        step = "hand_over" if s.status == "landing" else "wait"
+        return step, "the issue has the label pipeline:skip"
     if s.status == "needs_human":
-        step, reason = _decide(_resumed(s, now), f, config, now)
+        if _let_go(f, config) and _finished(s, f.land, now):
+            return "close", "all PRs are merged"
+        step, reason = _decide(_resumed(s, now), f, config, now, landing)
         # An accepted review helps only a set that is green with it. Anything else would
         # be started again and again, as the label `accept:review` stays.
         accepted = f.review_accepted and step in ("mark_ready", "announce_ready")
         if not _let_go(f, config) and not accepted:
             return "wait", "a person has to decide"
         return step, reason
-    if _stopped(f, config) and s.status != "ready" and not f.review_accepted:
+    # needs-human always stops a landing set: nothing may be merged against it.
+    if _stopped(f, config) and s.status != "ready" and (s.status == "landing" or not f.review_accepted):
         return "hand_over", "the issue has the label needs-human"
-    step, reason = _decide(s, f, config, now)
-    if step in ("start_fix_round", "start_review") and s.blocked:
+    step, reason = _decide(s, f, config, now, landing)
+    if step in ("start_fix_round", "start_review", "start_update") and s.blocked:
         # However long this lasts, no person can decide anything here. See `stuck_sets`.
         if now - s.blocked[-1] < RUN_TIME:
             return "wait", "Claude's usage limit stopped the last run less than 6 hours ago"
+    if s.status == "landing":
+        return _in_time(s, f, step, reason, landing, now)
     if step == "wait" and s.status != "ready" and now - s.updated >= WAIT_TIME:
         return "hand_over", f"nothing has changed for 6 hours: {reason}"
     return step, reason
 
 
-def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, str]:
+def _in_time(
+    s: FixSet, f: Facts, step: Step, reason: str, landing: Sequence[FixSet], now: datetime
+) -> tuple[Step, str]:
+    """The step of a landing set, or `hand_over` if it made no progress for 6 hours."""
+    if f.land is None:
+        raise ValueError("the facts of the landing are missing")
+    # With what this scan found: a set whose PR has just merged goes on.
+    if step == "hand_over" or now - last_progress(_noted(s, f.land, now)) < PROGRESS_TIME:
+        return step, reason
+    if behind(s, f, landing, now):
+        return step, reason
+    refused = _refused(s, step, f.land)
+    if step == "finish_landing":
+        left = refused or "the last label and comment, and deleting the branches"
+        return "hand_over", f"everything is merged and released, and only this failed for 6 hours: {left}"
+    return "hand_over", f"no progress for 6 hours: {reason}" + (f". This failed last: {refused}" if refused else "")
+
+
+def _decide(
+    s: FixSet, f: Facts, config: Config, now: datetime, landing: Sequence[FixSet] = ()
+) -> tuple[Step, str]:
     """The next step of a set that is open and not stopped. The first rule that fits."""
-    gone = _gone(s, f)
+    if s.status == "landing":
+        return land_step(s, f, landing, now)
+    # PRs that the pipeline merged while landing are no hand-over: the set goes on without them.
+    gone = [repo for repo in _gone(s, f) if repo not in s.merged]
     if s.status == "ready" and gone and f.prs_merged.issuperset(gone):
         # The other PRs are moved to the new release by hand, so their heads may change.
         return "wait", "a person is merging the PRs"
@@ -353,29 +618,49 @@ def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, s
         return "hand_over", f"the PR in {', '.join(gone)} was closed or merged"
     under_way = _under_way(s, f, now)
     # The next fix run pushes on top of the pipeline's own commits (pulls.own_commits).
-    moved = [r for r in _moved(s, f) if not (s.status == "fixing" and r in f.unrecorded)]
+    moved = [
+        repo
+        for repo in _moved(s, f)
+        if repo not in s.merged and not (_pushes(s) and repo in f.unrecorded)
+    ]
     # A fix run pushes some time before it records the new heads. It never overwrites
     # a commit of a person, and the next scan after its end sees that commit.
-    if moved and not (under_way and s.status == "fixing"):
+    if moved and not (under_way and _pushes(s)):
         return "hand_over", f"somebody else pushed to the branch in {', '.join(moved)}"
     if under_way:
         return "wait", "a run is under way"
     if s.status == "ready":
+        if _stopped(f, config):
+            return "wait", "the issue has the label needs-human"
+        if f.approval in ("valid", "stranger", "too_early") and used_approval(s, f):
+            return "refuse_approval", "approved:merge is from an approval that was used already"
+        if f.approval == "valid":
+            return "approve", f"{f.approval_by} approved the merge"
+        if f.approval in ("stranger", "too_early"):
+            return "refuse_approval", _refusal(f)
         return "wait", "a person has to merge the PRs"
     if s.status == "fixing":
         if s.round - s.resumed_round > config.rounds:
-            return "hand_over", f"not green after {config.rounds} rounds"
+            ends = f": the PRs{_where(s)}" if s.conflicts else ""
+            return "hand_over", f"not green after {config.rounds} rounds{ends}"
         if s.attempts:
             return _try(s, "start_fix_round", "the last fix run did not finish")
         return "start_fix_round", f"round {s.round} is to be done"
     if not s.prs:
         return "hand_over", "the set has no PR"
+    if s.conflicts:
+        return _fix(s, config, "the PRs")
+    if s.updating:
+        return _try(s, "start_update", "the last update with master did not finish")
 
     if f.evidence == "failed":
         return _fix(s, config, "the evidence failed")
     ci = f.full_ci if s.status == "full_ci" else f.ci
     if red := [repo for repo in s.prs if ci.get(repo) == "failed"]:
         return _fix(s, config, f"CI failed in {', '.join(red)}")
+    if f.conflicting:
+        # Before the reviews, which would be of commits that cannot stay.
+        return _try(s, "start_update", f"GitHub cannot merge the PR in {', '.join(sorted(f.conflicting))}")
     if not f.review_accepted:
         if not _reviewed(f.claude, s.heads):
             # Also in full_ci, where it is missing if `accept:review` was withdrawn: else the
@@ -392,6 +677,18 @@ def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, s
     if f.evidence != "passed":
         return "wait", "the evidence is missing"
     return "announce_ready" if s.status == "full_ci" else "mark_ready", "everything is green"
+
+
+def used_approval(s: FixSet, f: Facts) -> bool:
+    """Whether the label is from an event that is not newer than the last approval: that one was
+    answered already, whatever happened since (a stop, a new start)."""
+    return f.approval_at is not None and s.approved_at is not None and f.approval_at <= s.approved_at
+
+
+def _refusal(f: Facts) -> str:
+    if f.approval == "too_early":
+        return f"{f.approval_by} set approved:merge before the newest commit was pushed"
+    return f"{f.approval_by} may not approve a merge"
 
 
 def _gone(s: FixSet, f: Facts) -> list[str]:
@@ -413,8 +710,22 @@ def _under_way(s: FixSet, f: Facts, now: datetime) -> bool:
     return now - s.started < (RUN_TIME if f.running else START_TIME)
 
 
+def _pushes(s: FixSet) -> bool:
+    """Whether a run of this set pushes to its branches."""
+    return s.status == "fixing" or s.updating
+
+
+def _where(s: FixSet) -> str:
+    """The files that conflict with master, for a reason. `_conflict` has checked their names."""
+    names = [f"`{x}`" for x in s.conflicts[:20]]
+    more = f" and {len(s.conflicts) - 20} more" if len(s.conflicts) > 20 else ""
+    return f" conflict with master in {', '.join(names)}{more}" if names else ""
+
+
 def _try(s: FixSet, step: Step, reason: str) -> tuple[Step, str]:
     """Start a run of which there may have been some that failed."""
+    if s.conflicts:
+        reason += f": the PRs{_where(s)}"
     if s.attempts >= FAILURES_TO_GIVE_UP:
         return "hand_over", f"{s.attempts} runs in a row did not work: {reason}"
     return step, reason
@@ -424,6 +735,7 @@ def _fix(
     s: FixSet, config: Config, reason: str, count: int | None = None
 ) -> tuple[Step, str]:
     """Another round, if there may be one. `count`: the findings, if they are the reason."""
+    reason += _where(s)
     if s.status == "full_ci":
         return "back_to_draft", reason  # the limits are checked before the round starts
     if s.round - s.resumed_round >= config.rounds:
@@ -586,7 +898,15 @@ class Sets(Record):
 
 def to_json(s: FixSet) -> dict[str, Any]:
     """One set as it is in sets.json, for example to pass it from one job to another."""
-    return {f.name: _plain(getattr(s, f.name)) for f in fields(s)}
+    # Fields that came with landing or later are left out while they hold their default. That is no way
+    # back by itself: the first scan may note `release_seen` already, which stays for good. Code from
+    # d5f8b38 on drops such fields when it reads them, and loses them when it saves. Code before that
+    # refuses the file. For both see "Going back to an older version" in docs/setup.md.
+    return {
+        f.name: _plain(getattr(s, f.name))
+        for f in fields(s)
+        if f.name not in _LANDING_FIELDS or getattr(s, f.name) != _default_of(f)
+    }
 
 
 def from_json(item: Any) -> FixSet:
@@ -594,12 +914,24 @@ def from_json(item: Any) -> FixSet:
     return _fix_set(item)
 
 
+_LANDING_FIELDS = frozenset({
+    "approved", "approved_by", "approved_at", "approvals", "merged", "tags", "queued",
+    "release_asked", "landed", "land_problem",
+    "reached", "land_error", "stopping", "updating", "conflicts",
+    "release_seen", "release_done", "release_refused",
+})  # fmt: skip
+
+
+def _default_of(f: Any) -> Any:
+    return f.default if f.default is not MISSING else f.default_factory()
+
+
 def _plain(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.astimezone(UTC).isoformat()
     if isinstance(value, tuple):
         return [_plain(v) for v in value]
-    return dict(value) if isinstance(value, Mapping) else value
+    return {k: _plain(v) for k, v in value.items()} if isinstance(value, Mapping) else value
 
 
 def _parse(items: list[Any]) -> list[FixSet]:
@@ -621,6 +953,13 @@ def _defaults() -> dict[str, Any]:
 
 
 _RESOLVED = re.compile(r"(polars-bio|formats|functions) [A-Za-z0-9_=-]{1,100} [0-9a-f]{40}")
+_CONFLICT = re.compile(r"(?:polars-bio|formats|functions) [A-Za-z0-9._+/?-]{1,200}")
+
+
+def _conflict(item: Any) -> str:
+    if not isinstance(item, str) or not _CONFLICT.fullmatch(item):
+        raise ValueError("a file with a conflict has an unknown form")
+    return item
 
 
 def _resolved(item: Any) -> str:
@@ -666,14 +1005,36 @@ def _fix_set(item: Any) -> FixSet:
         stopped_in=(
             None
             if item["stopped_in"] is None
-            else _one_of((*_FIXING, "ready"), item["stopped_in"])
+            else _one_of((*_FIXING, "ready", "landing"), item["stopped_in"])
         ),
         hand_overs=_int(item["hand_overs"], 0),
         moved=_by_repo(item["moved"], _text),
         evidence=_one_of(("missing", "passed", "failed"), item["evidence"]),
         fix_run=_int(item["fix_run"], 0),
         resolved=tuple(_resolved(x) for x in _list(item["resolved"])),
+        approved=_by_repo(item["approved"], _text),
+        approved_by=_string(item["approved_by"]),
+        approved_at=None if item["approved_at"] is None else _time(item["approved_at"]),
+        approvals=_int(item["approvals"], 0),
+        merged=_by_repo(item["merged"], _text),
+        tags=_by_repo(item["tags"], _text),
+        queued=_by_repo(item["queued"], _time),
+        release_asked=_by_repo(item["release_asked"], _time),
+        landed=_by_repo(item["landed"], _text),
+        land_problem=_string(item["land_problem"]),
+        reached=_times(item["reached"]),
+        land_error=_string(item["land_error"]),
+        stopping=_string(item["stopping"]),
+        updating=_bool(item["updating"]),
+        conflicts=tuple(_conflict(x) for x in _list(item["conflicts"])),
+        release_seen=_string(item["release_seen"]),
+        release_done=_bool(item["release_done"]),
+        release_refused=None if item["release_refused"] is None else _time(item["release_refused"]),
     )
+    if s.release_seen and not RELEASE.fullmatch(s.release_seen):
+        raise ValueError("a version has an unknown form")
+    if not s.tags.keys() <= {"formats", "functions"}:
+        raise ValueError("a tag is of a repository without releases")
     if s.prs.keys() != s.heads.keys():
         raise ValueError("prs and heads are of different repositories")
     return s
@@ -682,6 +1043,12 @@ def _fix_set(item: Any) -> FixSet:
 def _one_of(values: tuple[str, ...], value: Any) -> Any:
     if value not in values:
         raise ValueError("unknown value")
+    return value
+
+
+def _bool(value: Any) -> bool:
+    if type(value) is not bool:
+        raise ValueError("not true or false")
     return value
 
 
@@ -697,6 +1064,12 @@ def _text(value: Any) -> str:
     return value
 
 
+def _string(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("not a text")
+    return value
+
+
 def _list(value: Any) -> list[Any]:
     if not isinstance(value, list):
         raise ValueError("not a list")
@@ -707,6 +1080,12 @@ def _by_repo(value: Any, check: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("not a table")
     return {_one_of(ISSUE_REPOS, repo): check(v) for repo, v in value.items()}
+
+
+def _times(value: Any) -> dict[str, datetime]:
+    if not isinstance(value, dict):
+        raise ValueError("not a table")
+    return {_text(name): _time(at) for name, at in value.items()}
 
 
 def _time(value: Any) -> datetime:

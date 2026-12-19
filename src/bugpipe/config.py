@@ -9,8 +9,10 @@ from pathlib import Path
 class Config:
     approvers: tuple[str, ...]
     app: str  # the account of the pipeline's App
+    app_id: int
     # The App through which CODEX_REQUEST_TOKEN acts as a maintainer. What it does counts as a stranger's.
     request_app: str
+    request_user: str  # the account it acts as, whose approvals of PRs do not count; may be empty
     per_reporter_per_day: int
     total_per_day: int
     sets_fixing: int  # sets that are written or reviewed at the same time
@@ -27,7 +29,9 @@ def load_config(path: Path) -> Config:
     return Config(
         approvers=tuple(data["approvers"]),
         app=str(data["app"]),
+        app_id=int(data["app_id"]),
         request_app=str(data["request_app"]),
+        request_user=str(data["request_user"]),
         per_reporter_per_day=int(data["per_reporter_per_day"]),
         total_per_day=int(data["total_per_day"]),
         sets_fixing=int(data["sets_fixing"]),

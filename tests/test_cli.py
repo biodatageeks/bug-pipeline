@@ -1,6 +1,8 @@
 import argparse
 import json
 import re
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -2469,3 +2471,39 @@ def test_fix_admit_takes_a_feature_that_is_broken_like_a_bug(tmp_path, monkeypat
     else:
         with pytest.raises(CommandError, match="no triage"):
             cli._triage_files(env, "polars-bio", 7, out)
+
+
+def test_the_reason_of_a_refused_step_gets_to_the_job_that_records(tmp_path, monkeypatch):
+    plan, done = tmp_path / "plan.json", tmp_path / "new" / "done.json"
+    plan.write_text("[]")
+    monkeypatch.setattr(cli.loop, "actions_from_json", lambda text: ["first", "second"])
+
+    def carry_out(writer, actions, now, errors, only):
+        errors[1] = "not allowed"
+        return []
+
+    seen = []
+
+    def record_done(sets, actions, done, config, now, errors):
+        seen.append((actions, done, errors))
+        return sets
+
+    monkeypatch.setattr(cli.loop, "recorded", lambda actions, sets: {0, 1})
+    monkeypatch.setattr(cli.loop, "carry_out", carry_out)
+    monkeypatch.setattr(cli.loop, "record_done", record_done)
+    server = FakeServer()
+    server.sets = "[]"
+    record = ["sets-record", "--plan", plan, "--done", done]
+    assert run(server, *record) == 0  # the App did nothing, so there is no file
+    assert run(server, "sets-steps", "--plan", plan, "--done", done, "--login", BOT) == 1
+    assert run(server, *record) == 0
+    assert seen[0] == (["first", "second"], [], {})
+    assert seen[-1] == (["first", "second"], [], {1: "not allowed"})
+    done.write_text("[0]")
+    assert run(server, *record) == 1
+
+
+def test_the_module_runs_as_a_program_too():
+    """fix.yml calls it so after Claude: whatever is defined below its last lines is missing then."""
+    done = subprocess.run([sys.executable, "-I", "-m", "bugpipe.cli", "land-finish", "--help"], capture_output=True)
+    assert done.returncode == 0, done.stderr.decode()

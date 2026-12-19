@@ -15,7 +15,7 @@ import json
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from bugpipe.versions import COMMIT, REPOS
@@ -120,6 +120,17 @@ def collect(planned: Sequence[Planned], runs: Path) -> list[Check]:
             )
         )  # fmt: skip
     return found
+
+
+def has_no_result(check: Check) -> bool:
+    """Whether the check did not run to an end: each one that did leaves its output. Its runner was
+    lost, or the job failed before the test, as without network."""
+    return check.status == "error" and not check.file
+
+
+def as_wanted(check: Check) -> Check:
+    """The check with the result that it must have."""
+    return replace(check, status=_WANTED[check.kind, check.side], reason="")
 
 
 def _what(check: Check) -> str:

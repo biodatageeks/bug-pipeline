@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from bugpipe.repin import pins, repin
+from bugpipe.repin import newer_tag, pins, repin, set_pins
 
 CARGO = (Path(__file__).parent / "fixtures" / "polars_bio_Cargo.toml").read_text()
 SHA = "a" * 40
@@ -151,6 +151,37 @@ def test_pins_with_the_same_value_everywhere_is_fine():
     assert pins(text) == {"formats": SHA2, "functions": "v0.1.0"}
 
 
+def test_newer_tag_compares_by_numbers():
+    assert newer_tag("v1.17.10", "v1.17.9") == "v1.17.10"
+    assert newer_tag("v1.17.9", "v1.17.10") == "v1.17.10"
+    assert newer_tag("v2.0.0", "v1.99.99") == "v2.0.0"
+    assert newer_tag("v1.17.1", "v1.17") == "v1.17.1"
+    assert newer_tag("v1.17.1", "v1.17.1") == "v1.17.1"
+
+
+@pytest.mark.parametrize("bad", [SHA, "master", "1.17.1", "v1.17.1-rc.1", "v1..2", "v1.2\n", "v\u0662.1.0", ""])
+def test_newer_tag_takes_only_release_tags(bad):
+    for a, b in ((bad, "v1.0.0"), ("v1.0.0", bad)):
+        with pytest.raises(ValueError):
+            newer_tag(a, b)
+
+
+def test_set_pins_reads_several_files():
+    formats = f'x = {{ git = "{FORMATS}", tag = "v1.17.0" }}\n'
+    functions = f'y = {{ git = "{FUNCTIONS}", rev = "{SHA}" }}\n'
+    assert set_pins([formats, "[workspace]\n", functions, formats]) == {"formats": "v1.17.0", "functions": SHA}
+    assert set_pins([formats, "[workspace]\n"]) == {"formats": "v1.17.0"}  # nobody uses functions
+    assert set_pins([]) == {}
+    assert set_pins([CARGO]) == pins(CARGO)
+
+
+@pytest.mark.parametrize("other", ['tag = "v1.17.1"', f'rev = "{SHA}"', 'branch = "master"', 'version = "1"'])
+def test_set_pins_with_another_pin_in_one_file_raises(other):
+    files = [f'x = {{ git = "{FORMATS}", {pin} }}\n' for pin in ('tag = "v1.17.0"', other)]
+    with pytest.raises(ValueError, match="formats"):
+        set_pins(files)
+
+
 def test_command_line_rewrites_the_file(tmp_path, capsys):
     from bugpipe.repin import main
 
@@ -162,6 +193,15 @@ def test_command_line_rewrites_the_file(tmp_path, capsys):
     assert capsys.readouterr().out.strip() == (
         '{"formats": "%s", "functions": "v0.28.0"}' % SHA
     )
+
+
+def test_command_line_keeps_the_line_ends(tmp_path):
+    from bugpipe.repin import main
+
+    path = tmp_path / "Cargo.toml"
+    path.write_bytes(CARGO.replace("\n", "\r\n").encode())
+    assert main([str(path), "--formats", SHA]) == 0
+    assert path.read_bytes() == repin(CARGO, SHA, None).replace("\n", "\r\n").encode()
 
 
 def test_command_line_bad_value_leaves_the_file(tmp_path):

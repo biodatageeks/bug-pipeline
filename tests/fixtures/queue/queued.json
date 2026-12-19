@@ -1,0 +1,35 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "headRefOid": "8a0ca78202cc3b545ee81e68d9ff49ccd9ac76c7",
+        "isInMergeQueue": true,
+        "mergeCommit": null,
+        "mergeQueueEntry": {
+          "baseCommit": null,
+          "enqueuedAt": "2026-12-19T10:55:26Z",
+          "enqueuer": {
+            "login": "biodatageeks-bug-pipeline"
+          },
+          "headCommit": null,
+          "position": 1,
+          "state": "QUEUED"
+        },
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "state": "OPEN",
+        "timelineItems": {
+          "nodes": [
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "actor": {
+                "login": "biodatageeks-bug-pipeline"
+              },
+              "createdAt": "2026-12-19T10:55:26Z"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

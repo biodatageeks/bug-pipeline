@@ -13,14 +13,14 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
-from bugpipe import alert, loop, proof, rounds
+from bugpipe import alert, bump, loop, proof, release, rounds
 from bugpipe import status as dashboard
 from bugpipe.codex import answer_marker
 from bugpipe.review_answer import require_diffs
@@ -66,8 +66,8 @@ from bugpipe.scan import (
     undecided,
 )
 from bugpipe.evidence import put_evidence
-from bugpipe.pulls import Pulls
-from bugpipe.sets import FixSet, Sets, comment_key, from_json, stuck_sets, to_json
+from bugpipe.pulls import GitError, Pulls
+from bugpipe.sets import FixSet, Sets, comment_key, from_json, land_ended, stuck_sets, to_json
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -85,6 +85,7 @@ from bugpipe.verdict import (
 )
 from bugpipe.versions import InvalidVersions, Versions, load
 
+RELEASED = "released.json"  # beside the plan: the fixed issues to close, and what became of them
 CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 
 SAVE_ATTEMPTS = 5
@@ -385,6 +386,44 @@ def _update_sets(env: Env, change: Callable[[list[FixSet]], list[FixSet]]) -> No
     """Apply `change` to the saved sets of fixes."""
     sets = Sets(runner=env.runner)
     _change(env, sets.load_sets, sets.save_sets, change)
+
+
+def _read_bump(env: Env) -> tuple[bump.Bump | None, bool]:
+    """The recorded bump, and whether the record can be read: a damaged one stops only the bump."""
+    try:
+        return next(iter(loop.Bumps(runner=env.runner).load_bumps()), None), True
+    except (StateError, GhError) as e:
+        print(f"Nothing is done for the bump: {e}")
+        return None, False
+
+
+def _update_bump(env: Env, change: Callable[[bump.Bump | None], bump.Bump | None]) -> None:
+    """Apply `change` to the saved bump."""
+    record = loop.Bumps(runner=env.runner)
+
+    def apply(bumps: list[bump.Bump]) -> list[bump.Bump]:
+        new = change(bumps[0] if bumps else None)
+        return [new] if new else []
+
+    _change(env, record.load_bumps, record.save_bumps, apply)
+
+
+def _save_bump(env: Env, before: bump.Bump | None, new: bump.Bump | None) -> bool:
+    """Save the bump unless another run has changed it since it was read. Whether it is saved."""
+    found: list[bool] = []
+
+    def change(b: bump.Bump | None) -> bump.Bump | None:
+        found[:] = [b == before]
+        return new if found[0] else b
+
+    try:
+        _update_bump(env, change)
+    except (StateError, GhError, CommandError) as e:
+        print(f"Nothing is done for the bump: {e}")
+        return False
+    if not found[0]:
+        print("Nothing is done for the bump: another run changed it.")
+    return found[0]
 
 
 def _change[T](
@@ -891,6 +930,7 @@ def _give_up(args: argparse.Namespace, env: Env) -> None:
 
 SETS_ALERT_MARKER = "<!-- bug-pipeline:sets-stuck -->"
 SETS_ALERT_TITLE = "Fixes are stuck"
+BUMP_ALERT_TITLE = "The bump of formats in functions stopped"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -898,8 +938,15 @@ def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
     p = add("sets", _sets, repo=False, number=False)
     p.add_argument("--plan", type=Path, required=True, help="what the job with the App's key does")
 
+    p = add("sets-checks", _sets_checks, repo=False, number=False)
+    p.add_argument("--out", type=Path, required=True, help="the checks that the job with the App's key reports")
+
+    p = add("sets-released", _sets_released, repo=False, number=False)
+    p.add_argument("--out", type=Path, required=True, help="the issues that the job with the App's key closes")
+
     p = add("sets-steps", _sets_steps, repo=False, number=False)
     p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--checks", type=Path)
     p.add_argument("--done", type=Path, required=True)
     p.add_argument("--login", required=True)
 
@@ -910,7 +957,9 @@ def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
     p = add("fix-admit", _fix_admit)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--manual", action="store_true", help="a person started this")
+    p.add_argument("--update", action="store_true", help="no round: only bring the set up to date with master")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--round", type=Path, help="for the artifact `fix` of an update")
     p.add_argument("--wheels", type=Path, required=True, help="for the wheels of wheels.yml")
     p.add_argument("--login", required=True)
 
@@ -977,6 +1026,31 @@ def _fix_commands(add: Callable[..., argparse.ArgumentParser]) -> None:
     p.add_argument("--started", type=_started, required=True)
     p.add_argument("--waiting", choices=("true", "false", ""), default="")
 
+    p = add("land-admit", _land_admit)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--manual", action="store_true", help="a person started this")
+    p.add_argument("--out", type=Path, required=True)
+
+    p = add("land-round", _land_round, repo=False, number=False)
+    p.add_argument("--land", type=Path, required=True, help="the artifact of `land-admit`")
+    p.add_argument("--pushed", type=Path, required=True, help="the folder with heads.json of the push")
+    p.add_argument("--work", type=Path, required=True, help="an empty folder for git")
+    p.add_argument("--out", type=Path, required=True, help="the artifact `fix` for prove.yml")
+    p.add_argument("--record", type=Path, required=True, help="heads.json with the digest of the patches")
+
+    p = add("bump-admit", _bump_admit, repo=False, number=False)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--manual", action="store_true", help="a person started this")
+
+    p = add("bump-finish", _bump_finish, repo=False, number=False)
+    p.add_argument("--started", type=_started, required=True)
+    p.add_argument("--made", type=Path, required=True, help="the artifact of the push; it may be missing")
+
+    p = add("land-finish", _land_finish)
+    p.add_argument("--started", type=_started, required=True)
+    p.add_argument("--heads", type=Path, required=True, help="the artifacts heads-*")
+    p.add_argument("--proof", type=Path, required=True, help="the artifact `proof`; it may be missing")
+
 
 def _started(text: str) -> datetime:
     """A time as `_microseconds` writes it to a step output."""
@@ -1005,6 +1079,10 @@ def _fixes_enabled() -> bool:
     return os.environ.get("FIXES_ENABLED") == "true"
 
 
+def _landing_enabled() -> bool:
+    return os.environ.get("LANDING_ENABLED") == "true"
+
+
 # The scan of sets: three jobs, because only one of them has the App's key.
 
 
@@ -1024,7 +1102,7 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
         if s.status == "closed":
             continue
         try:
-            found, facts = loop.look(r, s, config, env.now)
+            found, facts = loop.look(r, s, config, env.now, landing=_landing_enabled())
         except GhError as e:
             print(f"Left out {s.issue_repo} {s.number}: {e}")
             continue
@@ -1040,10 +1118,15 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
             base = {repo: r.newest(repo) for repo in ISSUE_REPOS}
     else:
         print("No new set starts: FIXES_ENABLED is not true.")
+    with_bump = _look_for_bump(env, r, config)
     planned: list[loop.Plan] = []
 
     def change(sets: list[FixSet]) -> list[FixSet]:
-        planned[:] = [loop.plan(sets, seen, ended, config, env.now, new, base)]
+        planned[:] = [
+            loop.plan(
+                sets, seen, ended, config, env.now, new, base, landing=_landing_enabled(), with_bump=with_bump
+            )
+        ]  # fmt: skip
         return planned[0].sets
 
     _update_sets(env, change)
@@ -1053,7 +1136,6 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
     for line in result.lines:
         print(line)
     args.plan.write_text(loop.actions_json(result.actions), encoding="utf-8")
-    _output(steps=_true_or_false(bool(result.actions)))
     for start in result.starts:
         try:
             start_workflow(env.runner, start.file, dict(start.inputs))
@@ -1063,6 +1145,82 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
     stuck_now = stuck_sets(result.sets, env.now)
     if stuck_now and open_alert(env.runner, SETS_ALERT_MARKER, SETS_ALERT_TITLE, _sets_alert(stuck_now)):
         print(f"Opened an issue in this repository: {len(stuck_now)} sets are stuck.")
+    has_step = False
+    if with_bump is not None:
+        try:
+            has_step = _go_on_with_bump(env, with_bump, result, config, args.plan)
+        except Exception as e:  # whatever it is: the steps of the sets are planned and must be done
+            print(f"::warning::Left out the bump: {type(e).__name__}")
+    _output(steps=_true_or_false(bool(result.actions) or has_step))
+
+
+def _look_for_bump(env: Env, r: "loop.Reader", config: Any) -> "loop.BumpSeen | None":
+    last, there = _read_bump(env)
+    if not there:
+        return None
+    try:
+        return loop.look_for_bump(r, last, config, env.now, _landing_enabled())
+    except (GhError, KeyError, TypeError, ValueError) as e:  # an answer of an unknown form too
+        print(f"Left out the bump: {e if isinstance(e, GhError) else type(e).__name__}")
+        return None
+
+
+def _go_on_with_bump(env: Env, seen: "loop.BumpSeen", result: "loop.Plan", config: Any, plan: Path) -> bool:
+    """Record what the scan decided about the bump, and only then do it. Whether the App has a step,
+    which is in bump.json beside the plan."""
+    b = result.bump
+    if b is None or not _save_bump(env, seen.last, b):
+        return False
+    if start := result.bump_start:
+        try:
+            start_workflow(env.runner, start.file, dict(start.inputs))
+        except GhError as e:  # as for a set: it is recorded as started, and counts as lost soon
+            print(f"::warning::{start.file} did not start: {e}")
+    if b.stopping and b.pr is None:  # there is no PR for a comment
+        try:
+            open_alert(env.runner, bump.alert_marker(b), BUMP_ALERT_TITLE, bump.alert_text(b, config))
+        except GhError as e:
+            print(f"::warning::The issue about the bump was not opened: {e}")
+        else:
+            _save_bump(env, b, bump.stopped(b))
+    if result.bump_step is None:
+        return False
+    _write_json(plan.with_name("bump.json"), bump.action_json(result.bump_step))
+    return True
+
+
+def _sets_checks(args: argparse.Namespace, env: Env) -> None:
+    """find the checks to report on the open PRs, also while landing is off: the rulesets ask for them"""
+    # A command of its own, after `sets`: it may take minutes, or fail, and no step of a set may be lost then.
+    if not _switched_on():
+        print("Nothing done: the pipeline is switched off.")
+        return
+    config = load_config(CONFIG_FILE)
+    sets, (last, _) = Sets(runner=env.runner).load_sets(), _read_bump(env)
+    checks, lines = loop.due_checks(loop.Reader(config, env.runner), sets, config, last)
+    for line in lines:
+        print(line)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(loop.reports_json(checks), encoding="utf-8")
+    _output(due=_true_or_false(bool(checks)))
+
+
+def _sets_released(args: argparse.Namespace, env: Env) -> None:
+    """find the fixed issues to close, because a release on PyPI has the fix"""
+    # A command of its own, as `sets-checks`: PyPI may hang, and no other step may be lost then.
+    if not _switched_on():
+        print("Nothing done: the pipeline is switched off.")
+        return
+    config = load_config(CONFIG_FILE)
+    sets = Sets(runner=env.runner).load_sets()
+    found = loop.look_for_release(loop.Reader(config, env.runner), sets, config, env.now)
+    for line in found.lines:
+        print(line)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(release.actions_json(found.actions), encoding="utf-8")
+    _output(due=_true_or_false(bool(found.actions)))
+    if found.notes:
+        _update_sets(env, lambda sets: release.noted(sets, found.notes))
 
 
 def _sets_alert(found: list[Stuck]) -> str:
@@ -1077,25 +1235,88 @@ def _sets_alert(found: list[Stuck]) -> str:
 
 
 def _sets_steps(args: argparse.Namespace, env: Env) -> None:
-    """carry out the steps that need the App: comments, labels and drafts"""
+    """carry out the steps that need the App: checks, comments, labels, drafts and the merge queue"""
     actions = loop.actions_from_json(args.plan.read_text(encoding="utf-8"))
     config = load_config(CONFIG_FILE)
-    done = loop.carry_out(loop.Writer(config, args.login, env.runner), actions, env.now)
-    _write_json(args.done, done)
+    writer = loop.Writer(config, args.login, env.runner)
+    if args.checks and args.checks.is_file():  # before a PR is queued: the queue asks for them
+        try:
+            checks = loop.reports_from_json(args.checks.read_text(encoding="utf-8"))
+            print(f"Reported {loop.report_checks(writer, checks)} of {len(checks)} checks.")
+        except Exception as e:  # whatever it is, the steps of the sets go on
+            print(f"No checks were reported any further: {type(e).__name__}.")
+    errors: dict[int, str] = {}
+    only = loop.recorded(actions, Sets(runner=env.runner).load_sets()) if actions else set()
+    done = loop.carry_out(writer, actions, env.now, errors, only)
+    args.done.parent.mkdir(parents=True, exist_ok=True)
+    args.done.write_text(loop.done_json(done, errors) + "\n", encoding="utf-8")
     print(f"Carried out {len(done)} of {len(actions)} steps.")
-    if len(done) < len(actions):
+    worked = _bump_step(env, writer, args.plan.with_name("bump.json"), args.done.with_name("bump.json"))
+    closed = _close_released(env, writer, args.plan.with_name(RELEASED), args.done.with_name(RELEASED))
+    if len(done) < len(only) or not worked or not closed:
         raise CommandError("some steps failed; the next scan takes them again")
+
+
+def _bump_step(env: Env, writer: "loop.Writer", plan: Path, done: Path) -> bool:
+    """Carry out the step of the bump, if there is one. False if it failed, but not if it was left
+    out because the record has changed."""
+    if not plan.is_file():
+        return True
+    action = bump.action_from_json(json.loads(plan.read_text(encoding="utf-8")))
+    last, _ = _read_bump(env)
+    worked, refused = loop.carry_out_bump(writer, action, [last] if last else [])
+    _write_json(done, {"done": worked, "error": refused})
+    return worked or last != action.bump
+
+
+def _close_released(env: Env, writer: "loop.Writer", plan: Path, done: Path) -> bool:
+    """Close the issues whose fix is released, after all other steps. False if something failed."""
+    if not plan.is_file():
+        return True
+    try:
+        actions = release.actions_from_json(plan.read_text(encoding="utf-8"))
+        results = loop.close_released(writer, actions, Sets(runner=env.runner).load_sets()) if actions else []
+    except (ValueError, GhError, StateError) as e:
+        print(f"No issue was closed for a release: {type(e).__name__}.")
+        return False
+    done.write_text(release.results_json(results) + "\n", encoding="utf-8")
+    return not any(refused for _, refused in results)
+
+
+def _record_released(env: Env, plan: Path, done: Path) -> None:
+    if not plan.is_file() or not done.is_file():
+        return
+    actions = release.actions_from_json(plan.read_text(encoding="utf-8"))
+    results = release.results_from_json(done.read_text(encoding="utf-8"), len(actions))
+    _update_sets(env, lambda sets: release.recorded(sets, actions, results, env.now))
+    print(f"Recorded {sum(worked for worked, _ in results)} issues that were closed for a release.")
+
+
+def _record_bump(env: Env, plan: Path, done: Path) -> None:
+    if not plan.is_file() or not done.is_file():
+        return
+    action = bump.action_from_json(json.loads(plan.read_text(encoding="utf-8")))
+    said = json.loads(done.read_text(encoding="utf-8"))
+    if type(said.get("done")) is not bool or not isinstance(said.get("error"), str):
+        raise CommandError("the record of the step of the bump is damaged")
+    if _save_bump(env, action.bump, bump.action_done(action, said["done"], said["error"], env.now)):
+        print(f"Recorded the step of the bump: {action.step}.")
 
 
 def _sets_record(args: argparse.Namespace, env: Env) -> None:
     """record the steps that the App has carried out"""
     actions = loop.actions_from_json(args.plan.read_text(encoding="utf-8"))
-    done = json.loads(args.done.read_text(encoding="utf-8")) if args.done.is_file() else []
-    if not all(type(i) is int and 0 <= i < len(actions) for i in done):
-        raise CommandError("the list of steps that were done is damaged")
+    done, errors = [], {}
+    if args.done.is_file():
+        try:
+            done, errors = loop.done_from_json(args.done.read_text(encoding="utf-8"), len(actions))
+        except ValueError as e:
+            raise CommandError("the list of steps that were done is damaged") from e
     config = load_config(CONFIG_FILE)
-    _update_sets(env, lambda sets: loop.record_done(sets, actions, done, config, env.now))
+    _update_sets(env, lambda sets: loop.record_done(sets, actions, done, config, env.now, errors))
     print(f"Recorded {sum(actions[i].step in loop.APP_STEPS for i in done)} steps.")
+    _record_bump(env, args.plan.with_name("bump.json"), args.done.with_name("bump.json"))
+    _record_released(env, args.plan.with_name(RELEASED), args.done.with_name(RELEASED))
 
 
 # fix.yml
@@ -1122,6 +1343,8 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
     loaded = Sets(runner=env.runner).load_sets()
     own = [s for s in loaded if (s.issue_repo, s.number) == (args.repo, args.number)]
     manual = args.manual or args.dry_run
+    if args.update:
+        return _fix_update(args, env, r, config, loaded)
     base = None if own or not manual else {repo: r.newest(repo) for repo in ISSUE_REPOS}
     # First what Claude gets: if that fails, nothing is recorded.
     _, first = rounds.admit_fix(
@@ -1131,11 +1354,11 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
         _output(start="false")
         print(f"Not started: {first.reason}.")
         return
-    refusal = None
+    refusal = moved = None
     try:
-        _fix_inputs(args, env, r, hub, first.s, own[0] if own else None, config)
-    except RustFeature as e:
-        refusal = str(e)
+        moved = _fix_inputs(args, env, r, hub, first.s, own[0] if own else None, config)
+    except (RustFeature, Blocked) as e:
+        refusal, why = str(e), "conflict" if isinstance(e, Blocked) else "rust-feature"
         if args.dry_run:
             _output(start="false", refused="false")
             print(f"Not started: {refusal}.")
@@ -1161,11 +1384,16 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
             _output(start="false")
             print(f"Not started: {admitted.reason or 'another run changed the set'}.")
             return
-        _write_json(args.out / "set" / "set.json", to_json(admitted.s))
+        # After a refusal that file names the files for `refuse`.
+        if not refusal or why == "rust-feature":
+            _write_json(args.out / "set" / "set.json", to_json(_on_base(admitted.s, moved)))
+        now_there = _on_base(admitted.s, moved).conflicts
+        if not refusal and admitted.s.conflicts != now_there:
+            _record_conflicts(args, env, admitted.s, now_there)
     s = admitted.s
     assert s is not None and s.started is not None
     if refusal:
-        _output(start="false", refused="true", started=_microseconds(s.started))
+        _output(start="false", refused="true", refusal=why, started=_microseconds(s.started))
         print(f"Not started: {refusal}. The issue {args.repo} {args.number} goes to a maintainer.")
         return
     _output(start="true", started=_microseconds(s.started), round=str(s.round), wheels=_true_or_false(wheels))
@@ -1173,10 +1401,148 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
     print(f"Started round {s.round} of the set of {args.repo} {args.number}: {admitted.reason}.")
 
 
+class Blocked(CommandError):
+    """The last patch conflicts with master in a way that marks in a file cannot show."""
+
+    def __init__(self, files: tuple[str, ...]) -> None:
+        super().__init__(f"the last patch conflicts with master in {', '.join(files)}")
+        self.files = files
+
+
+@dataclass(frozen=True)
+class Moved:
+    """The last patches on the newest master: that commit of each repo, and where they conflict."""
+
+    base: dict[str, str]
+    conflicts: tuple[str, ...]
+
+
+def _on_base(s: FixSet, moved: Moved | None) -> FixSet:
+    """The set as this run goes on with it. The record gets the new base only with a push. Patches that
+    were not moved have no conflict marks, so no file is named then."""
+    return replace(s, base=moved.base, conflicts=moved.conflicts) if moved else replace(s, conflicts=())
+
+
+def _record_conflicts(args: argparse.Namespace, env: Env, s: FixSet, conflicts: Sequence[str]) -> None:
+    assert s.started is not None
+    started = s.started
+    _update_sets(env, lambda sets: rounds.update_conflicts(
+        sets, args.repo, args.number, started=started, conflicts=conflicts, now=env.now
+    ))  # fmt: skip
+
+
+def _needs_master(env: Env, r: "loop.Reader", s: FixSet) -> bool:
+    """Whether the patches must start from the newest master: GitHub cannot merge a PR of the set, or
+    a branch is not where the record has it, as after an update whose end was not recorded. Nobody is
+    asked if the set knows of a conflict already."""
+    if s.conflicts:
+        return True
+    for repo, n in s.prs.items():
+        if r.pull(repo, n).head != s.heads.get(repo):
+            return True
+        for wait in (5, 15, None):
+            state = r.merge_state(repo, n)
+            if state.mergeable is False:
+                return True
+            if state.mergeable or state.merged or wait is None:
+                break
+            env.sleep(wait)  # GitHub finds it out only when it is asked
+    return False
+
+
+def _carried(env: Env, r: "loop.Reader", s: FixSet, last: Path, out: Path, work: Path) -> Moved | None:
+    """Put the patches of the last round (its artifact `fix` is in `last`) into `out`, on the newest
+    master if that is needed. Else None, and nothing is written. Raises Blocked."""
+    if not _needs_master(env, r, s):
+        return None
+    # Of that round, not of the set: the patches always fit it.
+    old = from_json(json.loads((last / "set.json").read_text(encoding="utf-8"))).base
+    patches = {
+        repo: p for repo in loop.ORDER
+        if (p := last / "patches" / f"{repo}.patch").is_file() and not p.is_symlink()
+    }  # fmt: skip
+
+    def tries(fetch: Callable[[], None]) -> None:
+        for wait in (15, 30, None):
+            try:
+                return fetch()
+            except GitError as e:
+                if wait is None:
+                    raise CommandError(str(e)) from e
+                env.sleep(wait)
+
+    base = {repo: r.newest(repo) for repo in ISSUE_REPOS}
+    found = rounds.carry(Pulls(load_config(CONFIG_FILE), "", env.runner, work=work), old, base, patches, out, tries)
+    if found.blocked:
+        raise Blocked(found.blocked)
+    return Moved(base, found.conflicts)
+
+
+def _fix_update(args: argparse.Namespace, env: Env, r: "loop.Reader", config: Any, loaded: list[FixSet]) -> None:
+    """Write the artifact `fix` of an update: the last patches on the newest master, for the proof and
+    the push. A conflict ends the update, and the scan then starts a round of Claude."""
+    _, admitted = rounds.admit_fix(
+        loaded, args.repo, args.number, manual=args.manual or args.dry_run, size=None, base=None, config=config,
+        now=env.now, update=True,
+    )  # fmt: skip
+    s = admitted.s
+    if s is None or s.started is None:
+        _output(start="false")
+        print(f"Not started: {admitted.reason}.")
+        return
+    started = _microseconds(s.started)
+    if args.out.exists():
+        shutil.rmtree(args.out)
+    with tempfile.TemporaryDirectory() as temp:
+        last, work, patches = Path(temp) / "last", Path(temp) / "work", Path(temp) / "patches"
+        if not _last_round(env, r, s, last):
+            raise CommandError("the patches of the last round are gone")
+        try:
+            moved = _carried(env, r, s, last / "round", patches, work)
+        except Blocked as e:
+            _write_json(args.out / "set" / "set.json", to_json(replace(s, conflicts=e.files)))
+            _output(start="false", refused="true", refusal="conflict", started=started)
+            print(f"Not started: {e}. The issue {args.repo} {args.number} goes to a maintainer.")
+            return
+        if moved is None or moved.conflicts:
+            _record_conflicts(args, env, s, moved.conflicts if moved else ())
+            _output(start="false")
+            print("Not started: " + ("the patch conflicts with master, so a round follows." if moved else "GitHub can merge the PRs."))
+            return
+        s = _on_base(s, moved)
+        # The answers to the reviews were given in the last round.
+        raw = json.dumps(json.loads(_read_answer(last / "round" / "fix.json")) | {"replies": []})
+        files = {repo: p for repo in loop.ORDER if (p := patches / f"{repo}.patch").is_file()}
+        # The starting points as take_patch.sh leaves them: git folders, with the commit as HEAD.
+        clean, gh = Path(temp) / "clean", Pulls(config, "", env.runner, work=work)
+        clean.mkdir()
+        for repo in {*files, "polars-bio"}:
+            gh.git(repo).fetch(s.base[repo])
+            gh.git(repo).set_start(s.base[repo])
+            (clean / repo).symlink_to(gh.git(repo).folder / ".git")
+        checked = rounds.check_fix(s, raw, [], files, clean)
+        if checked.result != "fix" or checked.answer is None:
+            raise CommandError(f"the patches do not fit the newest master: {checked.reason}")
+        run = json.loads((last / "run.json").read_text(encoding="utf-8"))
+        _write_json(args.out / "set" / "set.json", to_json(s))
+        _write_json(args.out / "meta" / "run.json", run)  # the next update and the landing read it
+        none = Path(temp) / "findings.json"
+        _write_json(none, [])
+        matrix = rounds.write_round(
+            args.round, s, checked, files, raw, none, last / "round" / "read", run["repeat"], run["crate"]
+        )
+    _output(start="true", update="true", started=started, round=str(s.round), size=checked.size.lower())
+    _output(wheels=_true_or_false(_newest_wheels(env, args.wheels)))
+    _output(build=_true_or_false(rounds.needs_wheels(s, checked.answer)))
+    _output_text("checks", json.dumps(matrix, separators=(",", ":")), r"\[.*\]")
+    print(f"Started an update of the set of {args.repo} {args.number} with master.")
+
+
 def _fix_inputs(
     args: argparse.Namespace, env: Env, r: "loop.Reader", hub: GitHub, s: FixSet, before: FixSet | None, config: Any
-) -> None:
-    """Write the artifact `input`: the set, and the files that Claude reads in case/."""
+) -> Moved | None:
+    """Write the artifact `input`: the set, and the files that Claude reads in case/. Returns the
+    base if the last patches were moved to the newest master."""
     out = args.out
     if out.exists():
         shutil.rmtree(out)
@@ -1190,19 +1556,32 @@ def _fix_inputs(
         c["body"] = rounds.lines(c["body"])
     _write_json(out / "case" / "issue.json", report)
     judged = _triage_files(env, args.repo, args.number, out)
-    _write_json(out / "case" / "set.json", rounds.case_set(s, judged))
+    moved = None
     with tempfile.TemporaryDirectory() as temp:
         findings = rounds.round_findings(r, before, config, env.now, Path(temp)) if before else []
         if before and before.fix_run and before.prs:
             got = r.artifact(before.fix_run, loop.ROUND_ARTIFACT, Path(temp) / "round")
             if not got:
                 raise CommandError("the patches of the last round are gone")
+            patches, carried = Path(temp) / "round" / "patches", Path(temp) / "carried"
+            try:
+                moved = _carried(env, r, before, Path(temp) / "round", carried, Path(temp) / "work")
+            except Blocked as e:
+                _write_json(out / "set" / "set.json", to_json(replace(s, conflicts=e.files)))
+                raise
             for repo in loop.ORDER:
-                patch = Path(temp) / "round" / "patches" / f"{repo}.patch"
+                patch = (carried if moved else patches) / f"{repo}.patch"
+                if moved and patch.is_file() and not patch.stat().st_size:
+                    continue  # master has all of it: git applies no empty patch
                 if patch.is_file() and not patch.is_symlink():
                     (out / "case" / "patch").mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(patch, out / "case" / "patch" / f"{repo}.patch")
     _write_json(out / "case" / "findings.json", findings)
+    # Also what a dry run goes on with: the base and the patches must fit each other.
+    s = _on_base(s, moved)
+    _write_json(out / "set" / "set.json", to_json(s))
+    _write_json(out / "case" / "set.json", rounds.case_set(s, judged))
+    return moved
 
 
 _FEATURE_BUG_OUTCOMES = ("reproduced", "fixed_upstream")
@@ -1333,9 +1712,12 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
         label = f"size:{s.size}"
         w.add_labels(s.issue_repo, s.number, [label])
         w.remove_label(s.issue_repo, s.number, "size:S" if s.size == "M" else "size:M")
-    elif args.result in ("give-up", "too-large", "rust-feature"):
+    elif args.result in ("give-up", "too-large", "rust-feature", "conflict"):
         if args.result == "rust-feature":
             reason = RUST_FEATURE
+        elif args.result == "conflict":
+            files = ", ".join(f"`{x}`" for x in s.conflicts[:20])
+            reason = f"the last patch conflicts with master, and git cannot show that inside a file: {files}"
         elif args.result == "give-up":
             answer = parse_fix(_read_answer(args.round / "fix.json"), frozenset(ISSUE_REPOS), frozenset(
                 str(x["id"]) for x in json.loads((args.round / "findings.json").read_text(encoding="utf-8"))
@@ -1392,6 +1774,7 @@ def _fix_finish(args: argparse.Namespace, env: Env) -> None:
             sets, args.repo, args.number, started=args.started, run=args.run_id, result=result,
             record=(pushed.prs, pushed.heads) if pushed else None, holds=holds,
             size=args.size.upper() or "S", told=args.told == "true", config=config, now=env.now,
+            base=pushed.base if pushed else None, complete=pushed is None or pushed.complete,
         )  # fmt: skip
 
     _update_sets(env, change)
@@ -1622,6 +2005,188 @@ def _review_finish(args: argparse.Namespace, env: Env) -> None:
         ),
     )
     print("Recorded the end of the review run" + (": Claude gave no answer." if waiting else "."))
+
+
+# land.yml
+
+
+def _land_admit(args: argparse.Namespace, env: Env) -> None:
+    """decide whether a landing run may start, record it, and write what its jobs get"""
+
+    def refuse(why: str) -> None:
+        _output(start="false")
+        print(f"Not started: {why}.")
+
+    if not args.dry_run and not (_switched_on() and _landing_enabled()):
+        return refuse("the pipeline or the landing is switched off")
+    config = load_config(CONFIG_FILE)
+    r = loop.Reader(config, env.runner)
+    key = (args.repo, args.number)
+    s = _set_of(Sets(runner=env.runner).load_sets(), key)
+    if s is None:
+        return refuse("there is no such set")
+    if args.dry_run:
+        found = rounds.dry_landing(r, s)
+    else:
+        found = rounds.admit_landing(r, s, args.manual, config, env.now)
+    if found.landing is None:
+        return refuse(found.reason)
+    s, landing = found.s, found.landing
+    problem = "" if _last_round(env, r, s, args.out) else rounds.EXPIRED
+
+    if not args.dry_run:
+        # The run counts only for the set that was looked at.
+        same: list[bool] = []
+
+        def change(sets: list[FixSet]) -> list[FixSet]:
+            same[:] = [_set_of(sets, key) == found.before]
+            if not same[0]:
+                return sets
+            new = land_ended(s, env.now, None, "missing", problem) if problem else s
+            return [new if (x.issue_repo, x.number) == key else x for x in sets]
+
+        _update_sets(env, change)
+        if not same or not same[0]:
+            shutil.rmtree(args.out, ignore_errors=True)
+            return refuse("another run changed the set")
+    if problem:
+        return refuse(problem)
+    _write_json(args.out / "set.json", to_json(s))
+    _write_json(args.out / "land.json", asdict(landing))
+    _write_json(args.out / "pins.json", dict(landing.pins))
+    _output(start="true", target=landing.repo, head=s.heads[landing.repo], master=landing.master)
+    # As an output, which no other job can replace: the job that pushes takes them from there.
+    _output_text("pins", json.dumps(dict(landing.pins), separators=(",", ":")), r"\{[a-z0-9\":.,v-]+\}")
+    if s.started is not None:
+        _output(started=_microseconds(s.started))
+    tags = ", ".join(f"{name} {tag}" for name, tag in landing.pins.items())
+    print(f"The PR of {args.repo} {args.number} in {landing.repo} moves to {tags}.")
+
+
+def _bump_admit(args: argparse.Namespace, env: Env) -> None:
+    """decide whether a run of bump.yml may start, and say what its jobs need"""
+
+    def refuse(why: str) -> None:
+        _output(start="false")
+        print(f"Not started: {why}.")
+
+    if not args.dry_run and not (_switched_on() and _landing_enabled()):
+        return refuse("the pipeline or the landing is switched off")
+    r = loop.Reader(load_config(CONFIG_FILE), env.runner)
+    b = None if args.dry_run else next(iter(loop.Bumps(runner=env.runner).load_bumps()), None)
+    if args.dry_run or args.manual:
+        if b and b.status not in ("released", "stopped"):
+            return refuse("a bump is under way")
+        if b and b.status == "stopped" and b.pr is not None:
+            return refuse("the last bump goes on when needs-human is removed from its PR")
+        newest = r.newest_release(bump.UPSTREAM)
+        pinned = bump.oldest(r.locked_tags(bump.REPO, bump.UPSTREAM))
+        if not newest or not pinned or not bump.bump_due({bump.UPSTREAM: pinned}, newest, None):
+            return refuse(f"functions pins {pinned or 'no release'}, and the newest release is {newest}")
+        before, b = b, bump.new_bump(newest, None, env.now)
+        if args.manual and not args.dry_run and not _save_bump(env, before, b):
+            return refuse("the start could not be recorded")
+    elif b is None or b.status != "making" or b.stopping or b.started is None:
+        return refuse("the scan has recorded no start of this run")
+    assert b.started is not None
+    _output(start="true", head=b.head or "", master=r.newest(bump.REPO), started=_microseconds(b.started))
+    _output_text("tag", b.tag, r"v[0-9.]+")
+    print(f"The pins of {bump.UPSTREAM} in {bump.REPO} move to {b.tag}.")
+
+
+def _bump_finish(args: argparse.Namespace, env: Env) -> None:
+    """record how a run of bump.yml has ended"""
+    made, problem, already = loop.read_bump_run(args.made)
+
+    def change(b: bump.Bump | None) -> bump.Bump | None:
+        if b is None or b.started != args.started:
+            return b  # the bump was started again, or its end is recorded
+        return bump.bump_ended(b, env.now, made, _plain_line(problem), already)
+
+    _update_bump(env, change)
+    print("Recorded the end of the bump run.")
+
+
+def _set_of(sets: Iterable[FixSet], key: tuple[str, int]) -> FixSet | None:
+    return next((s for s in sets if (s.issue_repo, s.number) == key), None)
+
+
+def _last_round(env: Env, r: "loop.Reader", s: FixSet, out: Path) -> bool:
+    """Put the artifact `fix` of the last fix round into <out>/round, and run.json beside it.
+    False if GitHub has deleted one of them, or if the set has no fix run: there is no run 0."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            there = r.artifact(s.fix_run, "fix", out / "round") and r.artifact(s.fix_run, "input", Path(folder))
+        except GhError as e:
+            if e.status not in (404, 410):
+                raise
+            there = False
+        run = Path(folder) / "meta" / "run.json"
+        if not there or not run.is_file():
+            shutil.rmtree(out, ignore_errors=True)
+            return False
+        shutil.copyfile(run, out / "run.json")
+    return True
+
+
+def _land_round(args: argparse.Namespace, env: Env) -> None:
+    """write the patches and the plan for the proof of a landing commit"""
+    s = from_json(json.loads((args.land / "set.json").read_text(encoding="utf-8")))
+    land = json.loads((args.land / "land.json").read_text(encoding="utf-8"))
+    run = json.loads((args.land / "run.json").read_text(encoding="utf-8"))
+    pushed = loop.read_heads(args.pushed / "heads.json", s)
+    head = loop.landed_head(s, pushed) if pushed else None
+    if head is None or head[0] != land["repo"]:
+        raise CommandError("the push has recorded no landing commit")
+
+    def tries(fetch: Callable[[], None]) -> None:
+        for wait in (15, 30, None):
+            try:
+                return fetch()
+            except GitError as e:
+                if wait is None:
+                    raise CommandError(str(e)) from e
+                env.sleep(wait)
+
+    gh = Pulls(load_config(CONFIG_FILE), "", env.runner, work=args.work)
+    matrix, wheels, digest = rounds.land_round(
+        gh, s, land["ends"] | dict([head]), args.land / "round", args.out, run["repeat"], run["crate"], tries
+    )
+    record = json.loads((args.pushed / "heads.json").read_text(encoding="utf-8"))
+    _write_json(args.record, record | {"digest": digest})
+    _output(wheels=_true_or_false(wheels))
+    _output_text("checks", json.dumps(matrix, separators=(",", ":")), r"\[.*\]")
+    print(f"The proof has {len(matrix)} checks.")
+
+
+def _land_finish(args: argparse.Namespace, env: Env) -> None:
+    """record how a landing run has ended"""
+    problem = ""
+    for file in (args.heads / "heads-1" / "problem.txt", args.heads / "problem.txt"):
+        if file.is_file():
+            problem = _plain_line(file.read_text(encoding="utf-8", errors="replace"))
+            break
+
+    def change(sets: list[FixSet]) -> list[FixSet]:
+        s = _set_of(sets, (args.repo, args.number))
+        if s is None or s.started != args.started:
+            return sets  # recorded already, by the scan or by this job before
+        pushed = pushed_heads(args.heads, s)
+        head = loop.landed_head(s, pushed) if pushed else None
+        if head is None and not problem:
+            return sets  # nothing is known about the PR: the next scan counts the run as lost
+        evidence = loop.landing_evidence(args.proof, s, pushed) if head and pushed else "missing"
+        new = land_ended(s, env.now, head, evidence, problem)
+        return [new if x is s else x for x in sets]
+
+    _update_sets(env, change)
+    print("Recorded the end of the landing run.")
+
+
+def _plain_line(text: str) -> str:
+    """A reason for a comment and for the log of the scan: one line, nothing invisible."""
+    line = " ".join(text.split())
+    return "".join(c for c in line if c.isprintable())[:1500]
 
 
 if __name__ == "__main__":

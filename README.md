@@ -51,8 +51,9 @@ gh workflow run triage.yml -f repo=polars-bio -f number=535
 For a confirmed issue of size S or M, the job `sets` of `scan.yml` starts a set of fixes: one PR in each repo that the fix changes, in the order formats, functions, polars-bio. Each round:
 
 1. `fix.yml`: `admit` checks the switches and the limits and records the round. `write`: Claude changes the code in a sandbox, with tools that can build and test but a token that only reads. Its patches and answer are checked before they are kept. `build` and `prove` run the script of the report and each new test without the fix and with it, in jobs without any secret. The `push-N` jobs, with the PR App's key, push the branch `bugfix/<repo>-<number>` and open or update draft PRs, also when the proof failed; cargo writes the lockfiles in `lock-N`, without a secret. The issue gets one comment once the first PR of the set is open. `evidence` shows the proof on the PRs, and `finish` records the result.
+   If master got other pins or code in the meantime, so that GitHub cannot merge a PR of the set and starts no CI for it, `admit` carries the last patches over to the newest master. Before a round, Claude then starts from there, with conflict marks in the files that conflict. After a push, the scan starts `fix.yml` with `update`: the same proof and push without Claude, which does not count as a round. If the patch itself conflicts, a normal round follows; a conflict that no file can show goes to a person.
 2. `review.yml`: Claude reviews the PRs with tools that only read, and Codex is asked on each PR. The App answers Codex where Claude found its finding fixed, shows Claude's review on the first PR, and updates the evidence comment with the gates of that moment.
-3. The scan starts the next round while there are findings, a failed proof or failed CI. When all is green it marks the PRs as ready, which starts the full CI of polars-bio, and then tells the maintainer on the issue. A maintainer reviews and merges by hand. When the set ends (its PRs merged or closed, or its issue closed), the App deletes its branches, unless a PR is still open or somebody else pushed to them.
+3. The scan starts the next round while there are findings, a failed proof or failed CI. When all is green it marks the PRs as ready, which starts the full CI of polars-bio, and then tells the maintainer on the issue. A maintainer reviews them, and merges by hand or lets the pipeline do it, see [Landing](#landing). When the set ends (its PRs merged or closed, or its issue closed), the App deletes its branches, unless a PR is still open or somebody else pushed to them. If all PRs were merged, the issue gets `fixed-on-master` and stays open; the pipeline closes it when a version of polars-bio on PyPI has the fix.
 
 A set that cannot go on gets `needs-human`, with one comment that says why: after 5 rounds, after 2 rounds without fewer findings, if the fix disputes all findings, if somebody else pushed, or if Claude gave up. Commits that the pipeline pushed in a run whose end was not recorded do not count as somebody else's: the next round pushes on top of them. See [docs/setup.md](docs/setup.md#fixes) for what a maintainer can do then.
 
@@ -62,6 +63,24 @@ Try a fix on an issue without pushing anything (the PRs are in the summary of th
 gh workflow run fix.yml -f repo=polars-bio -f number=535
 ```
 
+## Landing
+
+While the repository variable `LANDING_ENABLED` is `true`, a maintainer can let the pipeline merge a ready set: with the label `approved:merge` on its first PR. The scan then puts the PRs into the merge queues of their repos, one after another, and asks for the release of an upstream repo once its PR is merged. A PR that pins a commit never merges. `land.yml` first merges master into it and moves the pins to the releases: `merge` runs cargo without a secret, `push` checks the result with the PR App's key and pushes it, and then the proof runs again on the new commit. Every failure hands the set over with one comment. Without the variable the label does nothing, and maintainers merge by hand. The pipeline never releases polars-bio.
+
+Landing needs rulesets in the three repos. With them a PR merges only through the queue, after CI and the checks that the scan reports on all open PRs; only admins can bypass them. [docs/setup.md](docs/setup.md#landing) says how to switch landing on, approve a set, stop a landing, and go on after a hand-over.
+
+See the landing commit that a ready set would get from the newest releases, without pushing anything. The number is that of the issue:
+
+```
+gh workflow run land.yml -f repo=formats -f number=<number>
+```
+
+While `LANDING_ENABLED` is `true`, `bump.yml` follows the releases of formats, whoever made them. It opens one PR in functions that moves the formats pins to it. This PR needs no label, because the fixes in the release were approved already. So it merges only if it is exactly the commit that the pipeline made: the pins, their lockfile and nothing else, and if the release was made from master of formats. If master of functions gets the pins in another way first, the PR is closed. If it stops, its PR has `needs-human` and a comment; removing the label lets it go on. If it stops before it has a PR, an issue in this repository says so. See the commit that it would push, if functions is behind:
+
+```
+gh workflow run bump.yml
+```
+
 ## Going live
 
 1. Check that the secrets in [docs/setup.md](docs/setup.md) are there, and write down when Claude's login expires.
@@ -69,6 +88,7 @@ gh workflow run fix.yml -f repo=polars-bio -f number=535
 3. Run `uv run bugpipe init-state` once, with a `GH_TOKEN` that can write to this repository. It creates the empty records of runs and of sets of fixes; without them every triage stops with an error. Run it again to add a record that is missing.
 4. Set the repository variable `TRIAGE_SINCE` to a UTC time such as `2026-12-17T12:00:00Z`. Older issues are left alone.
 5. Set the repository variable `PIPELINE_ENABLED` to `true`. Any other value stops new work.
+6. To let the pipeline merge, follow [The first landings](docs/setup.md#the-first-landings). Set `LANDING_ENABLED` only after the rulesets are on.
 
 GitHub disables the timer of `scan.yml` after 60 days without activity. While the pipeline is switched on, `scan.yml` prevents that. After a long time off, start again at step 2, but leave out `init-state`.
 

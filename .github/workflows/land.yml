@@ -1,0 +1,329 @@
+name: land
+
+# The landing commit of one PR of an approved set: master merged into it, and its pins moved to
+# the releases that have the merged PRs of the set. Then the proof runs again on it.
+#
+#   admit -> merge -> push -> round -> prove (prove.yml) -> evidence -> finish
+#
+# As in fix.yml, the kinds of job never meet. Cargo and the code of a fix run only where there is
+# no secret and no permission (merge, prove.yml). The PR App's key (push, evidence) runs no code of
+# a fix. `push` makes the merge again and checks what `merge` proposes. No AI runs here, and no
+# review: CI starts by itself on the pushed commit, and the approval stays.
+#
+# scan.yml records a landing run before it starts this, and puts the PR into the merge queue after
+# it. A person can start it too, for a set that is landing. Both need the repository variables
+# PIPELINE_ENABLED and LANDING_ENABLED. A dry run, the default, needs neither of them nor an
+# approval: it takes the newest releases, shows the commit in its summary, and records and pushes
+# nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repo of the issue
+        type: choice
+        options: [polars-bio, formats, functions]
+        required: true
+      number:
+        description: Number of the issue
+        type: string
+        required: true
+      dry_run:
+        description: Only show what would be pushed
+        type: boolean
+        default: true
+
+run-name: land ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: land-${{ inputs.repo }}-${{ inputs.number }}
+  cancel-in-progress: false
+
+env:
+  REPO: ${{ inputs.repo }}
+  NUMBER: ${{ inputs.number }}
+  # Anything but a real `false` is a dry run.
+  DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+  # The account that pushes and writes the comments: the PR App.
+  BOT_LOGIN: biodatageeks-bug-pipeline[bot]
+
+# The times of all jobs together, with those of prove.yml, stay below the 6 hours after which the
+# scan counts a run as lost (RUN_TIME in sets.py).
+jobs:
+  # Checks the switches, the set and its approval again, and says what the commit is made of.
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the branch `state`
+      actions: read # the artifacts of the last fix round
+    outputs:
+      start: ${{ steps.admit.outputs.start }}
+      started: ${{ steps.admit.outputs.started }}
+      target: ${{ steps.admit.outputs.target }} # the repo that gets the commit
+      head: ${{ steps.admit.outputs.head }}
+      master: ${{ steps.admit.outputs.master }}
+      pins: ${{ steps.admit.outputs.pins }} # the release tags, as JSON
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: admit
+        name: Decide whether the landing commit may be made
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+          LANDING_ENABLED: ${{ vars.LANDING_ENABLED }}
+          # scan.yml starts this workflow as github-actions[bot], anyone else is a person.
+          MANUAL_FLAG: ${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe land-admit --repo "$REPO" --number "$NUMBER" \
+            --out "$RUNNER_TEMP/land" ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} ${MANUAL_FLAG:+"$MANUAL_FLAG"}
+      - if: steps.admit.outputs.start == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: land
+          path: ${{ runner.temp }}/land
+          if-no-files-found: error
+          retention-days: 30
+
+  # Cargo reads the manifests of the PR here, so this job has nothing to lose.
+  merge:
+    needs: admit
+    if: needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04 # the same as `push`, which must get the same merge
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: land
+          path: land
+      - name: Merge master, move the pins and write the lockfile
+        env:
+          TARGET: ${{ needs.admit.outputs.target }}
+          HEAD: ${{ needs.admit.outputs.head }}
+          MASTER: ${{ needs.admit.outputs.master }}
+        run: bug-pipeline/scripts/land_merge.sh "$TARGET" "$HEAD" "$MASTER" land/pins.json lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock
+          path: lock
+          if-no-files-found: error
+          retention-days: 30
+
+  # Takes the commit of master and the tags from the outputs of `admit`, as code that runs in `merge`
+  # might replace an artifact. The head in set.json must be the one of `admit` too. It takes only the lockfile from `merge`. It does not believe what `merge`
+  # says about conflicts. A dry run gets a token that only reads.
+  push:
+    needs: [admit, merge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: land
+          path: land
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lock
+          path: lock
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-contents: ${{ inputs.dry_run && 'read' || 'write' }}
+      - name: Check the landing commit and push it
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TARGET: ${{ needs.admit.outputs.target }}
+          HEAD: ${{ needs.admit.outputs.head }}
+          MASTER: ${{ needs.admit.outputs.master }}
+          PINS: ${{ needs.admit.outputs.pins }}
+        run: |
+          uv run --no-sync --project bug-pipeline python -m bugpipe.pulls land --set land/set.json \
+            --repo "$TARGET" --head "$HEAD" --master "$MASTER" --pins "$PINS" \
+            --lock "lock/$TARGET.lock.patch" --out "$RUNNER_TEMP/heads" --login "$BOT_LOGIN" --work "$RUNNER_TEMP/pulls" \
+            ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}
+      # heads.json after a push, or problem.txt if a person has to decide.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heads-1
+          path: ${{ runner.temp }}/heads
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The artifact `fix` for the proof: the script and the tests of the last round, with patches
+  # that reach the released code and the new head.
+  round:
+    needs: [push]
+    if: "!inputs.dry_run"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      wheels: ${{ steps.round.outputs.wheels }}
+      checks: ${{ steps.round.outputs.checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: land
+          path: land
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: heads-1
+          path: pushed
+      - id: round
+        name: Write the patches and the plan of the proof
+        run: |
+          uv run --no-sync --project bug-pipeline bugpipe land-round --land land --pushed pushed \
+            --work "$RUNNER_TEMP/sources" --out "$RUNNER_TEMP/round" --record "$RUNNER_TEMP/heads/heads.json"
+      # As heads-1, and with the digest of the patches: only a proof of these counts.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heads-2
+          path: ${{ runner.temp }}/heads
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix
+          path: ${{ runner.temp }}/round
+          if-no-files-found: error
+          retention-days: 30
+
+  prove:
+    needs: round
+    permissions: {}
+    uses: ./.github/workflows/prove.yml
+    with:
+      wheels: ${{ needs.round.outputs.wheels == 'true' }}
+      checks: ${{ needs.round.outputs.checks }}
+
+  # The comment with the proof on each PR of the set, also if the proof does not hold.
+  evidence:
+    needs: [prove]
+    if: "!cancelled() && needs.prove.outputs.proof == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: land
+          path: land
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: heads-2
+          path: heads
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proof
+          path: proof
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Show the proof on the PRs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          uv run --no-sync --project bug-pipeline python -m bugpipe.evidence --set land/set.json \
+            --record heads/heads.json --land land/land.json \
+            --plan proof/plan.json --proof proof/proof.json --runs proof/runs \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --login "$BOT_LOGIN"
+
+  # Also after a failure or a cancelled run, so that a push is always recorded.
+  finish:
+    needs: [admit, merge, push, round, prove, evidence]
+    if: always() && !inputs.dry_run && needs.admit.outputs.start == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the branch `state`
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      # None if nothing was pushed and nothing is known about the PR.
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: heads-*
+          path: heads
+      - continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proof
+          path: proof
+      - name: Record how the landing run ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.admit.outputs.started }}
+        run: |
+          mkdir -p heads proof
+          uv run --no-sync --project bug-pipeline bugpipe land-finish --repo "$REPO" --number "$NUMBER" \
+            --started "$STARTED" --heads heads --proof proof

@@ -1,0 +1,170 @@
+{
+  "enqueue_check_missing": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Pull request Required status check \"bug-pipeline/approval\" is expected."
+      }
+    ]
+  },
+  "enqueue_check_of_another_app": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Pull request Required status check \"bug-pipeline/approval\" was not set by the expected GitHub app."
+      }
+    ]
+  },
+  "enqueue_head_moved": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Failed to add PR #4: expected head oid does not match the current head oid"
+      }
+    ]
+  },
+  "enqueue_without_contents_write": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "FORBIDDEN",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "extensions": {
+          "saml_failure": false,
+          "ip_allow_list_failure": false
+        },
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Resource not accessible by integration"
+      }
+    ]
+  },
+  "enqueue_already_queued": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Pull request is already in the queue"
+      }
+    ]
+  },
+  "enqueue_conflict": {
+    "data": {
+      "enqueuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "enqueuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 34
+          }
+        ],
+        "message": "Pull request has merge conflicts and Pull request not in mergeable state"
+      }
+    ]
+  },
+  "dequeue_without_contents_write": {
+    "data": {
+      "dequeuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "FORBIDDEN",
+        "path": [
+          "dequeuePullRequest"
+        ],
+        "extensions": {
+          "saml_failure": false,
+          "ip_allow_list_failure": false
+        },
+        "locations": [
+          {
+            "line": 1,
+            "column": 18
+          }
+        ],
+        "message": "Resource not accessible by integration"
+      }
+    ]
+  },
+  "dequeue_not_queued": {
+    "data": {
+      "dequeuePullRequest": null
+    },
+    "errors": [
+      {
+        "type": "UNPROCESSABLE",
+        "path": [
+          "dequeuePullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 18
+          }
+        ],
+        "message": "Failed to remove PR #8 \"land-test: dequeue\""
+      }
+    ]
+  }
+}

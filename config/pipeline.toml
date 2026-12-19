@@ -1,9 +1,13 @@
 approvers = ["mwiewior", "biodatageek"]
 # Labels count only if this App or a name above set them.
 app = "biodatageeks-bug-pipeline[bot]"
+app_id = 6262214 # of the same App; GraphQL finds its checks by it
 # The slug of the App behind CODEX_REQUEST_TOKEN, which acts as the maintainer. Labels that it sets
 # or removes never count as the maintainer's decision.
 request_app = "biodatageeks-codex-request"
+# The account that this token acts as. GitHub does not say that a review was made with it, so approvals
+# of PRs by this account do not count. With "" those of every approver count.
+request_user = "mwiewior"
 
 # Triage
 per_reporter_per_day = 10

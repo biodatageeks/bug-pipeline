@@ -28,7 +28,7 @@ STEPS = [
     pytest.param(step, id=f"{name}:{job_name}:{i}")
     for name, workflow in WORKFLOWS.items()
     for job_name, job in workflow["jobs"].items()
-    for i, step in enumerate(job["steps"])
+    for i, step in enumerate(job.get("steps", ()))  # none if the job calls a workflow
 ]
 CLAUDE = "anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367"
 APP_TOKEN = "actions/create-github-app-token@"
@@ -65,7 +65,11 @@ def triggers(name):
 def test_job(workflow, job):
     assert workflow["permissions"] == {}
     assert isinstance(job["permissions"], dict)
-    assert job["runs-on"] == "ubuntu-24.04"
+    if "uses" in job:  # only the workflow of the proof, as it is in the same commit
+        assert job["uses"] == "./.github/workflows/prove.yml"
+        assert job["permissions"] == {} and "secrets" not in job
+    else:
+        assert job["runs-on"] == "ubuntu-24.04"
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -212,11 +216,11 @@ TOKEN = re.compile(r"secrets\.|github\.token|outputs\.token")
 OWN_CALLS = ("bugpipe ", "python -m bugpipe.pulls ", "python -m bugpipe.evidence ")
 
 
-@pytest.mark.parametrize("name", ["scan.yml", "triage.yml", "fix.yml", "review.yml"])
+@pytest.mark.parametrize("name", ["scan.yml", "triage.yml", "fix.yml", "review.yml", "prove.yml", "land.yml", "bump.yml"])
 def test_no_step_with_a_token_installs_or_builds(name):
     for job in WORKFLOWS[name]["jobs"].values():
         installed = False
-        for step in job["steps"]:
+        for step in job.get("steps", ()):
             run = step.get("run", "")
             if re.search(r"\buv sync\b|\buvx\b|\bpip\b", run):
                 assert run == INSTALL and not TOKEN.search(json.dumps(step))
@@ -1569,7 +1573,7 @@ def jobs_of(*names):
 
 
 ALL_JOBS = jobs_of(*WORKFLOWS)
-FIX_CODE = re.compile(r"scripts/(fix_sources|build_wheel|reproduce|run_new_test|lock_pins)\.sh")
+FIX_CODE = re.compile(r"scripts/(fix_sources|build_wheel|reproduce|run_new_test|lock_pins|update_lock|land_merge)\.sh")
 
 
 def kinds(job):
@@ -1595,6 +1599,14 @@ def review():
     return WORKFLOWS["review.yml"]["jobs"]
 
 
+def prove():
+    return WORKFLOWS["prove.yml"]["jobs"]
+
+
+def land():
+    return WORKFLOWS["land.yml"]["jobs"]
+
+
 @pytest.mark.parametrize("name", sorted(ALL_JOBS))
 def test_no_job_has_two_kinds_of_access(name):
     assert len(kinds(ALL_JOBS[name])) <= 1
@@ -1609,12 +1621,13 @@ def test_each_kind_is_where_it_belongs():
     assert by_kind == {
         "claude": {"triage.yml:read", "triage.yml:judge", "fix.yml:write", "review.yml:claude"},
         "code of a fix": {
-            "triage.yml:run", "fix.yml:build", "fix.yml:prove", "fix.yml:lock-1", "fix.yml:lock-2",
+            "triage.yml:run", "prove.yml:build", "prove.yml:prove", "fix.yml:lock-1", "fix.yml:lock-2",
+            "land.yml:merge", "bump.yml:merge",
         },
         "PR App": {
             "fix.yml:admit", "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
             "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "fix.yml:refuse",
-            "review.yml:publish",
+            "review.yml:publish", "land.yml:push", "land.yml:evidence", "bump.yml:push",
         },
         "Codex request": {"review.yml:codex"},
     }  # fmt: skip
@@ -1666,7 +1679,7 @@ def test_the_codex_token_is_in_one_job_that_checks_out_nothing():
 
 def test_every_claude_job_sets_allowed_bots():
     for name, job in ALL_JOBS.items():
-        for step in job["steps"]:
+        for step in job.get("steps", ()):
             if step.get("uses") == CLAUDE:
                 assert step["with"]["allowed_bots"] == "github-actions[bot]", name
                 assert step["with"]["github_token"] == "${{ github.token }}", name
@@ -1724,8 +1737,8 @@ def test_maturin_does_not_get_uv_python():
 def test_the_fix_workflow():
     assert set(triggers("fix.yml")) == {"workflow_dispatch"}
     inputs = triggers("fix.yml")["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"repo", "number", "dry_run"}
-    assert inputs["dry_run"]["default"] is True
+    assert set(inputs) == {"repo", "number", "dry_run", "update"}
+    assert inputs["dry_run"]["default"] is True and inputs["update"]["default"] is False
     assert WORKFLOWS["fix.yml"]["run-name"] == (
         "fix ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}"
     )
@@ -1737,16 +1750,19 @@ def test_the_fix_workflow():
     permissions = {name: job["permissions"] for name, job in fix().items()}
     assert permissions["admit"] == {"contents": "write", "actions": "read"}
     assert permissions["finish"] == {"contents": "write"}
-    assert permissions["proof"] == {}
+    assert permissions["prove"] == {}
 
 
 def test_a_dry_run_pushes_and_records_nothing():
     for name in ("push-1", "tell", "finish"):
         assert LIVE in fix()[name]["if"], name
     # The later stages need a stage before them that worked, so they are skipped with push-1.
-    assert fix()["lock-1"]["if"] == "needs.push-1.outputs.lock != ''"  # with an implicit success()
+    for n in (1, 2):  # success() for a round, as `write` is skipped only in an update
+        assert fix()[f"lock-{n}"]["if"] == (
+            f"!cancelled() && needs.push-{n}.outputs.lock != '' && "
+            "(success() || needs.admit.outputs.update == 'true')"
+        )
     assert "needs.lock-1.result == 'success'" in fix()["push-2"]["if"]
-    assert fix()["lock-2"]["if"] == "needs.push-2.outputs.lock != ''"
     assert "needs.lock-2.result == 'success'" in fix()["push-3"]["if"]
     stages = fix()["evidence"]["if"].split("(", 1)[1]
     assert all(f"needs.push-{n}.result == 'success'" in stages for n in (1, 2, 3))
@@ -1754,9 +1770,89 @@ def test_a_dry_run_pushes_and_records_nothing():
     assert '${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}' in admit["run"]
 
 
+# The conditions of fix.yml before updates came, which a round must still meet or not meet.
+BEFORE_UPDATES = {
+    "write": "needs.admit.outputs.start == 'true'",
+    "prove": "!cancelled() && needs.write.outputs.result == 'fix'",
+    "push-1": "!cancelled() && !inputs.dry_run && needs.write.outputs.result == 'fix'",
+    "lock-1": "success() && needs.push-1.outputs.lock != ''",
+    "lock-2": "success() && needs.push-2.outputs.lock != ''",
+}
+
+
+def holds(condition, outputs, success, dry_run=False):
+    """The value of a condition of a job. An output that is not set is empty, as on GitHub."""
+    text = condition.replace("!cancelled()", "True").replace("!inputs.dry_run", str(not dry_run))
+    text = text.replace("success()", str(success)).replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"needs\.([\w-]+)\.outputs\.(\w+)", lambda m: repr(outputs.get((m[1], m[2]), "")), text)
+    return bool(eval(text, {"__builtins__": {}}))  # noqa: S307  our own file
+
+
+def test_a_round_meets_the_same_conditions_as_before_updates():
+    import itertools
+
+    for start, result, lock, success, dry in itertools.product(
+        ("true", "false", ""), ("fix", "give-up", "too-large", "refused", ""), ("", "polars-bio"), (True, False), (True, False)
+    ):
+        out = {("admit", "start"): start, ("write", "result"): result, ("push-1", "lock"): lock, ("push-2", "lock"): lock}
+        for job, before in BEFORE_UPDATES.items():
+            assert holds(fix()[job]["if"], out, success, dry) == holds(before, out, success, dry), (job, out)
+
+
+def test_an_update_runs_all_but_claude_and_the_size_label():
+    out = {("admit", "start"): "true", ("admit", "update"): "true", ("push-1", "lock"): "polars-bio",
+           ("push-2", "lock"): "polars-bio"}  # fmt: skip
+    # `write` is skipped, so success() is false for every job below it.
+    runs = {job: holds(fix()[job]["if"], out, success=False) for job in BEFORE_UPDATES}
+    assert runs == {"write": False, "prove": True, "push-1": True, "lock-1": True, "lock-2": True}
+    assert "needs.write.outputs.result" in fix()["tell"]["if"] and "update" not in fix()["tell"]["if"]
+    (record,) = [s for s in fix()["finish"]["steps"] if s.get("name") == "Record how the round ended"]
+    assert record["env"]["RESULT"].startswith("${{ needs.admit.outputs.update == 'true' && 'fix' ||")
+    # The job that carries the patches over runs no cargo and no AI, and the key job comes later.
+    text = json.dumps(fix()["admit"])
+    assert "lock_pins" not in text and "claude-code-action" not in text and "CLAUDE_CODE" not in text
+
+
 def test_the_round_is_published_also_when_the_proof_fails():
-    assert fix()["push-1"]["needs"] == ["write", "proof"]
-    assert "needs.proof" not in fix()["push-1"]["if"]
+    assert fix()["push-1"]["needs"] == ["admit", "write", "prove"]
+    assert "needs.prove" not in fix()["push-1"]["if"]
+
+
+def test_the_proof_is_a_workflow_of_its_own():
+    assert set(triggers("prove.yml")) == {"workflow_call"}
+    call = triggers("prove.yml")["workflow_call"]
+    assert {name: given["type"] for name, given in call["inputs"].items()} == {"wheels": "boolean", "checks": "string"}
+    assert "secrets" not in call and "concurrency" not in WORKFLOWS["prove.yml"]
+    assert set(prove()) == {"build", "prove", "proof"}
+    assert all(job["permissions"] == {} for job in prove().values())
+    # Nothing of a caller but the two inputs: its `env` does not reach a called workflow.
+    assert not re.search(r"needs\.write|secrets\.|vars\.|github\.token", json.dumps(WORKFLOWS["prove.yml"]))
+    assert fix()["prove"] == {
+        "needs": ["admit", "write"],
+        "if": "!cancelled() && (needs.write.outputs.result == 'fix' || needs.admit.outputs.update == 'true')",
+        "permissions": {},
+        "uses": "./.github/workflows/prove.yml",
+        "with": {
+            "wheels": "${{ needs.write.outputs.wheels == 'true' || needs.admit.outputs.build == 'true' }}",
+            "checks": "${{ needs.write.outputs.checks || needs.admit.outputs.checks }}",
+        },
+    }
+
+
+def test_a_check_that_fails_leaves_the_proof_to_be_shown():
+    """A failed check fails the called workflow, so its result says nothing about the proof."""
+    assert prove()["prove"]["if"] == (
+        "!cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped')"
+    )
+    assert prove()["proof"]["needs"] == "prove" and prove()["proof"]["if"] == "!cancelled()"
+    assert prove()["proof"]["outputs"] == {"kept": "${{ steps.keep.outcome }}"}
+    last = prove()["proof"]["steps"][-1]
+    assert last["id"] == "keep" and last["with"]["name"] == "proof"
+    output = triggers("prove.yml")["workflow_call"]["outputs"]["proof"]
+    assert output["value"] == "${{ jobs.proof.outputs.kept }}"
+    assert "needs.prove.outputs.proof == 'success'" in fix()["evidence"]["if"]
+    for job in fix().values():
+        assert "needs.prove.result" not in json.dumps(job)
 
 
 def test_a_round_is_finished_also_after_a_failure():
@@ -1764,7 +1860,7 @@ def test_a_round_is_finished_also_after_a_failure():
     assert job["if"] == "always() && !inputs.dry_run && needs.admit.outputs.start == 'true'"
     (step,) = [s for s in job["steps"] if "bugpipe fix-finish" in s.get("run", "")]
     assert " ".join(step["env"]["RESULT"].split()) == (
-        "${{ needs.write.result == 'success' && needs.write.outputs.result || "
+        "${{ needs.admit.outputs.update == 'true' && 'fix' || needs.write.result == 'success' && needs.write.outputs.result || "
         "needs.write.outputs.waiting == 'true' && 'waiting' || 'failed' }}"
     )
     job = review()["finish"]
@@ -1799,17 +1895,18 @@ def test_the_sets_job_runs_after_the_scan_and_cannot_stop_it():
     (step,) = [s for s in jobs["sets"]["steps"] if s.get("id") == "sets"]
     assert step["env"]["FIXES_ENABLED"] == "${{ vars.FIXES_ENABLED }}"
     assert step["env"]["PIPELINE_ENABLED"] == "${{ vars.PIPELINE_ENABLED }}"
+    assert step["env"]["LANDING_ENABLED"] == "${{ vars.LANDING_ENABLED }}"
     assert jobs["sets-steps"]["permissions"] == {}
     assert jobs["sets-record"]["permissions"] == {"contents": "write"}
     assert jobs["sets-record"]["needs"] == ["sets", "sets-steps"]
 
 
 def test_each_job_of_the_fixes_has_a_time_limit():
-    for name in ("fix.yml", "review.yml"):
+    for name in ("fix.yml", "review.yml", "prove.yml", "land.yml", "bump.yml"):
         for job_name, job in WORKFLOWS[name]["jobs"].items():
-            assert "timeout-minutes" in job, job_name
-    assert fix()["build"]["timeout-minutes"] == 150
-    assert fix()["prove"]["timeout-minutes"] == "${{ matrix.check.kind == 'python' && 40 || 90 }}"
+            assert "timeout-minutes" in job or "uses" in job, job_name
+    assert prove()["build"]["timeout-minutes"] == 150
+    assert prove()["prove"]["timeout-minutes"] == "${{ matrix.check.kind == 'python' && 40 || 90 }}"
 
 
 def test_the_new_scripts_pass_shellcheck():
@@ -1833,4 +1930,218 @@ def test_the_evidence_comment_follows_each_review_and_each_round():
 
 def test_the_app_may_delete_the_branches_of_a_set_that_ended():
     (step,) = [s for s in WORKFLOWS["scan.yml"]["jobs"]["sets-steps"]["steps"] if s.get("id") == "app"]
-    assert step["with"]["permission-contents"] == "write"
+    assert {k: v for k, v in step["with"].items() if k.startswith("permission-")} == {
+        # It may queue a PR with this too; asking for the merge queue itself is an error.
+        "permission-contents": "write",
+        "permission-checks": "write",
+        "permission-issues": "write",
+        "permission-pull-requests": "write",
+    }
+
+
+def test_the_checks_cannot_cost_the_steps_of_the_scan():
+    job = WORKFLOWS["scan.yml"]["jobs"]["sets"]
+    names = [s.get("id") or s.get("uses", "").split("@")[0] for s in job["steps"]]
+    assert names[-4:] == ["sets", "checks", "released", "actions/upload-artifact"]
+    sets, checks, released, upload = job["steps"][-4:]
+    # An error and a command that hangs: the job goes on, with the steps that are written already.
+    for step, minutes in ((checks, 5), (released, 3)):
+        assert step["continue-on-error"] is True and step["timeout-minutes"] == minutes and "if" not in step
+    assert 5 + 3 < job["timeout-minutes"] and "sets-checks" not in sets["run"] and "sets-released" not in sets["run"]
+    either = " || ".join(f"steps.{x} == 'true'" for x in ("sets.outputs.steps", "checks.outputs.due", "released.outputs.due"))
+    assert upload["if"] == either and job["outputs"]["steps"] == "${{ " + either + " }}"
+
+
+def test_the_app_stops_a_landing_and_reports_checks_also_while_landing_is_off():
+    jobs = WORKFLOWS["scan.yml"]["jobs"]
+    assert jobs["sets-steps"]["if"] == "needs.sets.outputs.steps == 'true'"
+    assert "LANDING_ENABLED" not in json.dumps(jobs["sets-steps"])
+    assert '--out "$RUNNER_TEMP/steps/checks.json"' in step_with(jobs["sets"], "bugpipe sets-checks")["run"]
+    assert '--out "$RUNNER_TEMP/steps/released.json"' in step_with(jobs["sets"], "bugpipe sets-released")["run"]
+    (steps,) = [s for s in jobs["sets-steps"]["steps"] if "bugpipe sets-steps" in s.get("run", "")]
+    assert "--checks steps/checks.json" in steps["run"]
+
+
+# --- land.yml ---
+
+
+def test_the_landing_workflow():
+    assert set(triggers("land.yml")) == {"workflow_dispatch"}
+    inputs = triggers("land.yml")["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"repo", "number", "dry_run"}
+    assert inputs["repo"]["options"] == ["polars-bio", "formats", "functions"]
+    assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] is True
+    assert WORKFLOWS["land.yml"]["run-name"] == (
+        "land ${{ inputs.repo }} ${{ inputs.number }}${{ inputs.dry_run && ' (dry run)' || '' }}"
+    )
+    from bugpipe.loop import land_title
+
+    assert land_title("formats", 7) == "land formats 7"
+    assert WORKFLOWS["land.yml"]["concurrency"] == {
+        "group": "land-${{ inputs.repo }}-${{ inputs.number }}", "cancel-in-progress": False,
+    }  # fmt: skip
+    assert {name: job["permissions"] for name, job in land().items()} == {
+        "admit": {"contents": "write", "actions": "read"},
+        "merge": {}, "push": {}, "round": {}, "prove": {}, "evidence": {},
+        "finish": {"contents": "write"},
+    }  # fmt: skip
+
+
+def test_the_jobs_of_a_landing_without_a_key_have_no_secret_and_no_token():
+    for job in (land()["merge"], land()["round"], land()["prove"], *prove().values()):
+        text = json.dumps(job).lower()
+        assert job["permissions"] == {} and "secrets" not in text and "token" not in text
+
+
+def test_the_landing_names_no_access_that_is_not_its_own():
+    text = (ROOT / ".github/workflows/land.yml").read_text()
+    assert "CODEX_REQUEST_TOKEN" not in text and "claude-code-action" not in text
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in text
+    for file in sorted((ROOT / ".github").rglob("*.yml")):
+        text = file.read_text()
+        assert "RELEASE_APP" not in text, file.name  # the key that releases is in formats and functions only
+        # `inherit`, `toJSON(secrets)` and `secrets['X']` would hide which ones a job gets.
+        assert not re.search(r"secrets\s*:|\bsecrets\b(?!\.[A-Z])(?=[^\n]*\}\})", text), file.name
+
+
+def test_the_pipeline_never_releases_polars_bio_and_never_goes_around_a_rule():
+    for folder in ("src", "scripts", ".github"):
+        for file in sorted((ROOT / folder).rglob("*")):
+            if file.is_file() and "__pycache__" not in file.parts:
+                text = file.read_text(encoding="utf-8", errors="replace")
+                assert "publish_to_pypi" not in text and "--admin" not in text, file
+
+
+def step_with(job, text):
+    (step,) = [s for s in job["steps"] if text in s.get("run", "")]
+    return step
+
+
+def test_the_job_that_pushes_checks_the_landing_commit_itself():
+    push, merge = land()["push"], land()["merge"]
+    assert push["runs-on"] == merge["runs-on"]  # the same git, or the merge may differ
+    checkouts = [s for s in push["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert [s["with"] for s in checkouts] == [{"path": "bug-pipeline", "persist-credentials": False}]
+    # The commit of master and the tags come from `admit`, and only the lockfile from `merge`.
+    # Not from the artifact `land`, which the code that runs in `merge` might replace.
+    step = step_with(push, "bugpipe.pulls land")
+    run = step["run"]
+    assert '--repo "$TARGET" --head "$HEAD" --master "$MASTER" --pins "$PINS"' in run and '--lock "lock/$TARGET.lock.patch"' in run
+    assert "land.json" not in json.dumps(push) and "pins.json" not in json.dumps(push)
+    assert {k: step["env"][k] for k in ("TARGET", "HEAD", "MASTER", "PINS")} == {
+        k: f"${{{{ needs.admit.outputs.{k.lower()} }}}}" for k in ("TARGET", "HEAD", "MASTER", "PINS")
+    }
+    assert land()["admit"]["outputs"]["pins"] == "${{ steps.admit.outputs.pins }}"
+    assert "result" not in run and "outputs.result" not in json.dumps(land())
+    assert "if" not in push and push["needs"] == ["admit", "merge"]
+
+
+def test_a_dry_landing_ends_after_the_push_job_which_pushes_nothing():
+    push = land()["push"]
+    (app,) = [s for s in push["steps"] if s.get("id") == "app"]
+    assert {k: v for k, v in app["with"].items() if k.startswith("permission-")} == {
+        "permission-contents": "${{ inputs.dry_run && 'read' || 'write' }}"
+    }
+    for step in (step_with(push, "bugpipe.pulls land"), step_with(land()["admit"], "bugpipe land-admit")):
+        assert '${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}' in step["run"]
+    assert WORKFLOWS["land.yml"]["env"]["DRY_RUN_FLAG"] == "${{ inputs.dry_run && '--dry-run' || '' }}"
+    assert land()["round"]["needs"] == ["push"] and land()["round"]["if"] == LIVE
+    assert land()["prove"]["needs"] == "round" and "if" not in land()["prove"]  # with an implicit success()
+    assert LIVE in land()["finish"]["if"]
+
+
+def test_admit_checks_both_switches_again():
+    step = step_with(land()["admit"], "bugpipe land-admit")
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "PIPELINE_ENABLED": "${{ vars.PIPELINE_ENABLED }}",
+        "LANDING_ENABLED": "${{ vars.LANDING_ENABLED }}",
+        "MANUAL_FLAG": "${{ github.actor != 'github-actions[bot]' && '--manual' || '' }}",
+    }
+    assert land()["merge"]["if"] == "needs.admit.outputs.start == 'true'"
+
+
+def test_the_proof_of_a_landing_is_that_of_a_round():
+    job = land()["prove"]
+    assert job["uses"] == fix()["prove"]["uses"]
+    assert job["with"] == {
+        "wheels": "${{ needs.round.outputs.wheels == 'true' }}",
+        "checks": "${{ needs.round.outputs.checks }}",
+    }
+    names = [s["with"]["name"] for s in land()["round"]["steps"] if "upload-artifact" in s.get("uses", "")]
+    assert names == ["heads-2", "fix"]
+    assert land()["evidence"]["if"] == "!cancelled() && needs.prove.outputs.proof == 'success'"
+    assert "--land land/land.json" in step_with(land()["evidence"], "bugpipe.evidence")["run"]
+
+
+def test_a_landing_is_recorded_also_after_a_failure():
+    job = land()["finish"]
+    assert job["if"] == "always() && !inputs.dry_run && needs.admit.outputs.start == 'true'"
+    assert set(job["needs"]) == set(land()) - {"finish"}
+    # What was pushed, or why nothing can be, is kept also if the step failed.
+    (keep,) = [s for s in land()["push"]["steps"] if s.get("with", {}).get("name") == "heads-1"]
+    assert keep["if"] == "always()"
+    downloads = [s for s in job["steps"] if "download-artifact" in s.get("uses", "")]
+    assert len(downloads) == 2 and all(s["continue-on-error"] is True for s in downloads)
+
+
+def test_a_landing_fits_into_the_time_after_which_its_run_counts_as_lost():
+    from bugpipe.sets import RUN_TIME
+
+    ours = sum(job["timeout-minutes"] for job in land().values() if "uses" not in job)
+    proof = prove()["build"]["timeout-minutes"] + 90 + prove()["proof"]["timeout-minutes"]
+    assert ours + proof <= RUN_TIME.total_seconds() / 60
+
+
+# --- bump.yml ---
+
+
+def bump():
+    return WORKFLOWS["bump.yml"]["jobs"]
+
+
+def test_the_bump_workflow():
+    from bugpipe import bump as rules
+    from bugpipe.sets import RUN_TIME
+
+    assert set(triggers("bump.yml")) == {"workflow_dispatch"}
+    inputs = triggers("bump.yml")["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"dry_run"} and inputs["dry_run"]["default"] is True and inputs["dry_run"]["type"] == "boolean"
+    title = WORKFLOWS["bump.yml"]["run-name"]
+    assert title == rules.RUN_TITLE + "${{ inputs.dry_run && ' (dry run)' || '' }}"
+    assert WORKFLOWS["bump.yml"]["concurrency"] == {"group": "bump", "cancel-in-progress": False}
+    assert WORKFLOWS["bump.yml"]["env"]["DRY_RUN_FLAG"] == "${{ inputs.dry_run && '--dry-run' || '' }}"
+    assert {name: job["permissions"] for name, job in bump().items()} == {
+        "admit": {"contents": "write"}, "merge": {}, "push": {}, "finish": {"contents": "write"},
+    }  # fmt: skip
+    assert sum(job["timeout-minutes"] for job in bump().values()) <= RUN_TIME.total_seconds() / 60
+
+
+def test_the_bump_is_pushed_from_the_outputs_of_admit_and_only_the_lockfile_is_of_the_cargo_job():
+    push, merge = bump()["push"], bump()["merge"]
+    assert "secrets" not in json.dumps(merge) and "token" not in json.dumps(merge)
+    assert push["needs"] == ["admit", "merge"] and "if" not in push
+    step = step_with(push, "bugpipe.pulls bump")
+    assert {k: step["env"][k] for k in ("TAG", "HEAD", "MASTER")} == {
+        k: f"${{{{ needs.admit.outputs.{k.lower()} }}}}" for k in ("TAG", "HEAD", "MASTER")
+    }
+    downloads = [s["with"]["name"] for s in push["steps"] if "download-artifact" in s.get("uses", "")]
+    assert downloads == ["lock"] and "--lock lock/functions.lock.patch" in step["run"]
+    assert '${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"}' in step["run"]
+    (app,) = [s for s in push["steps"] if s.get("id") == "app"]
+    assert app["with"]["repositories"] == "datafusion-bio-functions"
+    assert {k: v for k, v in app["with"].items() if k.startswith("permission-")} == {
+        "permission-contents": "${{ inputs.dry_run && 'read' || 'write' }}",
+        "permission-pull-requests": "${{ inputs.dry_run && 'read' || 'write' }}",
+    }
+
+
+def test_the_bump_asks_both_switches_and_is_recorded_after_a_failure():
+    admit = step_with(bump()["admit"], "bugpipe bump-admit")
+    assert admit["env"] == step_with(land()["admit"], "bugpipe land-admit")["env"]
+    assert bump()["merge"]["if"] == "needs.admit.outputs.start == 'true'"
+    job = bump()["finish"]
+    assert job["if"] == "always() && !inputs.dry_run && needs.admit.outputs.start == 'true'"
+    assert set(job["needs"]) == set(bump()) - {"finish"}
+    (keep,) = [s for s in bump()["push"]["steps"] if "upload-artifact" in s.get("uses", "")]
+    assert keep["if"] == "always()"

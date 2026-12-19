@@ -5,8 +5,13 @@ name: scan
 # or if one was given up and nobody was told. It also starts wheels.yml when the
 # wheels must be built (see there).
 #
-# The job `sets` then takes the next step of each set of fixes: it starts fix.yml or
-# review.yml, or the jobs after it mark PRs as ready, hand a set over or close it.
+# The job `sets` then takes the next step of each set of fixes: it starts fix.yml, review.yml
+# or land.yml, or the jobs after it mark PRs as ready, put them into the merge queue, ask for a
+# release, hand a set over or close it. After a release of formats they do the same for the bump,
+# a PR in functions that moves its pins (bump.yml, src/bugpipe/bump.py). They also report the two
+# checks of the App on all open PRs, which the rulesets of the three repos ask for
+# (src/bugpipe/merge_checks.py), and close fixed issues once a release of polars-bio on PyPI has
+# the fix (src/bugpipe/release.py).
 #
 # The job `backfill` gives old entries of triage.json their kind and outcome, from the
 # artifacts of their triage. It cannot disturb the scan either.
@@ -60,8 +65,8 @@ jobs:
           TRIAGE_SINCE: ${{ vars.TRIAGE_SINCE }}
         run: uv run --no-sync --project bug-pipeline bugpipe scan
 
-  # The sets of fixes: records and starts the runs of fix.yml and review.yml, and plans the
-  # steps that need the PR App's key. After the scan, which it cannot stop.
+  # The sets of fixes: records and starts the runs of fix.yml, review.yml, land.yml and bump.yml,
+  # and plans the steps and checks that need the PR App's key. After the scan, which it cannot stop.
   sets:
     needs: scan
     if: "!cancelled() && vars.PIPELINE_ENABLED == 'true'"
@@ -69,10 +74,11 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # the branch `state`
-      actions: write # starts fix.yml and review.yml, and reads their artifacts
+      actions: write # starts fix.yml, review.yml, land.yml and bump.yml, and reads their artifacts
       issues: write # opens an issue in this repository when sets are stuck
     outputs:
-      steps: ${{ steps.sets.outputs.steps }} # `true` if the App has something to do
+      # `true` if the App has something to do
+      steps: ${{ steps.sets.outputs.steps == 'true' || steps.checks.outputs.due == 'true' || steps.released.outputs.due == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,8 +96,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
           FIXES_ENABLED: ${{ vars.FIXES_ENABLED }}
+          LANDING_ENABLED: ${{ vars.LANDING_ENABLED }}
         run: uv run --no-sync --project bug-pipeline bugpipe sets --plan "$RUNNER_TEMP/steps/plan.json"
-      - if: steps.sets.outputs.steps == 'true'
+      # On its own: an error or a hanging call here costs only these checks, not the steps above.
+      - id: checks
+        name: Find the checks to report on the open PRs
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+        run: uv run --no-sync --project bug-pipeline bugpipe sets-checks --out "$RUNNER_TEMP/steps/checks.json"
+      # On its own too: if PyPI or GitHub does not answer here, the next scan looks again.
+      - id: released
+        name: Find the fixed issues whose fix is in a release on PyPI
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIPELINE_ENABLED: ${{ vars.PIPELINE_ENABLED }}
+        run: uv run --no-sync --project bug-pipeline bugpipe sets-released --out "$RUNNER_TEMP/steps/released.json"
+      - if: steps.sets.outputs.steps == 'true' || steps.checks.outputs.due == 'true' || steps.released.outputs.due == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: steps
@@ -99,8 +124,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The PR App's key: labels, comments, drafts, Codex's threads and the branches of sets that
-  # ended. No AI and no code of a fix.
+  # The PR App's key: the checks, then labels, comments, drafts, Codex's threads, the merge queue,
+  # releases, the branches of sets that ended and the issues whose fix is released. No AI and no code of a fix. It runs also while
+  # LANDING_ENABLED is not true: a landing set must be stopped then, and the checks are needed.
   sets-steps:
     needs: sets
     if: needs.sets.outputs.steps == 'true'
@@ -129,7 +155,8 @@ jobs:
           private-key: ${{ secrets.PR_APP_KEY }}
           owner: biodatageeks
           repositories: polars-bio,datafusion-bio-formats,datafusion-bio-functions
-          permission-contents: write # deletes the branch of a set that ended
+          permission-contents: write # the merge queue, releases, and the branch of a set that ended
+          permission-checks: write
           permission-issues: write
           permission-pull-requests: write
       - name: Carry out the steps
@@ -138,7 +165,7 @@ jobs:
           BOT_LOGIN: biodatageeks-bug-pipeline[bot]
         run: |
           uv run --no-sync --project bug-pipeline bugpipe sets-steps --plan steps/plan.json \
-            --done done/done.json --login "$BOT_LOGIN"
+            --checks steps/checks.json --done done/done.json --login "$BOT_LOGIN"
       # Also those that were done before a step failed.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
