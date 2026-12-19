@@ -18,6 +18,22 @@
 
 set -euo pipefail
 
+# Run a git fetch from GitHub, again after 15 s and 30 s if it fails: the network breaks now and then.
+fetch_retry() {
+  local attempt wait
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    case $attempt in 1) wait=15 ;; 2) wait=30 ;; *) wait= ;; esac
+    if [ -n "$wait" ]; then
+      echo "git fetch failed (attempt $attempt of 3), trying again in $wait s" >&2
+      sleep "$wait"
+    else
+      echo "git fetch failed (attempt 3 of 3)" >&2
+    fi
+  done
+  return 1
+}
+
 input=$1
 work=$GITHUB_WORKSPACE
 clean=$RUNNER_TEMP/clean
@@ -47,7 +63,7 @@ for repo in polars-bio formats functions; do
   }
   to=$work/source/$repo
   git init --quiet "$to"
-  git -C "$to" fetch --quiet --depth 1 "https://github.com/biodatageeks/$(name "$repo").git" "$commit"
+  fetch_retry git -C "$to" fetch --quiet --depth 1 "https://github.com/biodatageeks/$(name "$repo").git" "$commit"
   git -C "$to" checkout --quiet --detach FETCH_HEAD
   mv "$to/.git" "$clean/$repo"
   cp -R "$clean/$repo" "$to/.git"

@@ -15,6 +15,22 @@
 
 set -euo pipefail
 
+# Run a git fetch from GitHub, again after 15 s and 30 s if it fails: the network breaks now and then.
+fetch_retry() {
+  local attempt wait
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    case $attempt in 1) wait=15 ;; 2) wait=30 ;; *) wait= ;; esac
+    if [ -n "$wait" ]; then
+      echo "git fetch failed (attempt $attempt of 3), trying again in $wait s" >&2
+      sleep "$wait"
+    else
+      echo "git fetch failed (attempt 3 of 3)" >&2
+    fi
+  done
+  return 1
+}
+
 fail() {
   echo "lock_pins.sh: $1" >&2
   exit 1
@@ -59,7 +75,7 @@ out=$(cd "$out" && pwd)
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 safe_git init --quiet "$tree"
-safe_git -C "$tree" fetch --quiet --depth 1 "https://github.com/biodatageeks/$name.git" "$commit"
+fetch_retry safe_git -C "$tree" fetch --quiet --depth 1 "https://github.com/biodatageeks/$name.git" "$commit"
 safe_git -C "$tree" checkout --quiet --detach FETCH_HEAD
 if [ -s "$patch" ]; then
   safe_git -C "$tree" apply --whitespace=nowarn - <"$patch"

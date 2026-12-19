@@ -222,3 +222,59 @@ def test_what_cannot_be_used_is_an_error(tmp_path, remote, what):
     )  # fmt: skip
     assert done.returncode != 0 and done.stderr
     assert not (tmp_path / "outside").exists()
+
+
+@pytest.fixture
+def flaky_git(tmp_path, monkeypatch):
+    """A `git` that fails its first N fetches, and a `sleep` that only writes down its time."""
+    # Not a pyenv shim: it would find the fake git again.
+    real = next(
+        str(c) for d in os.environ["PATH"].split(":")
+        if "shims" not in d and os.access(c := Path(d) / "git", os.X_OK)
+    )  # fmt: skip
+    bin = tmp_path / "fake-bin"
+    bin.mkdir()
+    (bin / "git").write_text(
+        "#!/bin/bash\n"
+        'case " $* " in *" fetch "*)\n'
+        f'  n=$(cat "{tmp_path}/fetches" 2>/dev/null || echo 0); echo $((n + 1)) > "{tmp_path}/fetches"\n'
+        f'  if [ "$n" -lt "$(cat "{tmp_path}/failures")" ]; then\n'
+        "    echo \"fatal: unable to access: SSL connection timeout\" >&2; exit 128\n"
+        "  fi ;;\n"
+        f'esac\nexec "{real}" "$@"\n'
+    )
+    (bin / "sleep").write_text(f'#!/bin/bash\necho "$1" >> "{tmp_path}/sleeps"\n')
+    for name in ("git", "sleep"):
+        (bin / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin}:{os.environ['PATH']}")
+
+    def failures(count):
+        (tmp_path / "failures").write_text(str(count))
+
+    return failures
+
+
+def run_formats(tmp_path, remote):
+    folder = tmp_path / "set/formats"
+    folder.mkdir(parents=True)
+    (folder / "commit").write_text(remote["formats"])
+    return subprocess.run(
+        [SCRIPT, tmp_path / "set", "start", tmp_path / "out"], capture_output=True, text=True
+    )  # fmt: skip
+
+
+def test_fetch_is_tried_again(tmp_path, remote, flaky_git):
+    flaky_git(2)
+    done = run_formats(tmp_path, remote)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "sleeps").read_text().split() == ["15", "30"]
+    assert "git fetch failed (attempt 1 of 3), trying again in 15 s" in done.stderr
+    assert "git fetch failed (attempt 2 of 3), trying again in 30 s" in done.stderr
+
+
+def test_fetch_gives_up_after_three_attempts(tmp_path, remote, flaky_git):
+    flaky_git(99)
+    done = run_formats(tmp_path, remote)
+    assert done.returncode != 0
+    assert (tmp_path / "fetches").read_text().strip() == "3"
+    assert (tmp_path / "sleeps").read_text().split() == ["15", "30"]

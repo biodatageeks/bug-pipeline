@@ -21,6 +21,22 @@
 
 set -euo pipefail
 
+# Run a git fetch from GitHub, again after 15 s and 30 s if it fails: the network breaks now and then.
+fetch_retry() {
+  local attempt wait
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    case $attempt in 1) wait=15 ;; 2) wait=30 ;; *) wait= ;; esac
+    if [ -n "$wait" ]; then
+      echo "git fetch failed (attempt $attempt of 3), trying again in $wait s" >&2
+      sleep "$wait"
+    else
+      echo "git fetch failed (attempt 3 of 3)" >&2
+    fi
+  done
+  return 1
+}
+
 # Test data in Git LFS stays a pointer: nobody needs it, and it cannot be fetched by URL.
 export GIT_LFS_SKIP_SMUDGE=1
 
@@ -52,7 +68,7 @@ get() {
     exit 1
   fi
   git init --quiet "$2"
-  git -C "$2" fetch --quiet --depth 1 "https://github.com/biodatageeks/$name.git" "$commit"
+  fetch_retry git -C "$2" fetch --quiet --depth 1 "https://github.com/biodatageeks/$name.git" "$commit"
   git -C "$2" checkout --quiet --detach FETCH_HEAD
   for part in "${parts[@]}"; do
     if [ -s "$set_dir/$1/$part.patch" ]; then
