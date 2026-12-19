@@ -239,8 +239,8 @@
   {
     "issue_repo": "functions",
     "number": 346,
-    "size": "S",
-    "status": "fixing",
+    "size": "M",
+    "status": "reviewing",
     "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -253,27 +253,25 @@
     },
     "heads": {
       "functions": "e88c8194452e69f6485f2f9b493d63a3529ee093",
-      "polars-bio": "5d13c75a82389a33b98b15d2ffaba1f5de9ef80b"
+      "polars-bio": "f434132bab189f669db7b927f6df6c5861fb950d"
     },
     "open_findings": [],
-    "updated": "2026-12-19T11:30:23.114905+00:00",
-    "started": "2026-12-19T11:30:23.114905+00:00",
-    "attempts": 2,
+    "updated": "2026-12-19T12:33:19.986666+00:00",
+    "started": null,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-19T05:30:31.011085+00:00",
       "2026-12-19T10:40:28.684562+00:00",
       "2026-12-19T11:30:23.114905+00:00"
     ],
     "blocked": [],
-    "codex_asked": [
-      "2026-12-19T07:30:27.878886+00:00"
-    ],
+    "codex_asked": [],
     "resumed_round": 0,
     "stopped_in": null,
     "hand_overs": 0,
     "moved": {},
     "evidence": "passed",
-    "fix_run": 50449256567,
+    "fix_run": 50482041716,
     "resolved": []
   },
   {
