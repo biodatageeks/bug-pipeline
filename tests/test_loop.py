@@ -213,7 +213,7 @@ def test_the_full_run_counts_only_after_the_pr_became_ready():
 def test_the_hand_over_names_what_is_disputed_and_the_three_ways_on():
     s = replace(
         new_set("functions", 345, "S", BASE, NOW), status="reviewing", round=3, prs={"functions": 400},
-        heads={"functions": sha("1")}, open_findings=(2, 2),
+        heads={"functions": sha("1")}, open_findings=(2, 2), evidence="passed",
     )  # fmt: skip
     disputed = Finding("codex-77", "functions", "src/a.rs", 3, "blocking", "wrong @codex", disputed=True)
     f = replace(loop.neutral_facts(s), codex={"functions": Review("done", s.heads, (disputed,))})

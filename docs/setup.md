@@ -121,9 +121,10 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
   and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.
 - Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 30 fix rounds a day.
-- When a set needs a person, the issue and the first PR get `needs-human`, and one comment on the issue says why. Then:
-  remove `needs-human` to let it go on, add `accept:review` to overrule the reviews of the current commits, or close the
-  PRs to end it. A label that somebody else removed is put back.
+- When a set needs a person, the issue and the first PR get `needs-human`, and one comment on the issue says why and
+  names the ways on that help in that state: remove `needs-human` to let it go on (and what must change first, if it
+  would only stop again), add `accept:review` to overrule the reviews of the current commits (only if nothing but the
+  reviews holds it up), or close the PRs to end it. A label that somebody else removed is put back.
 - A feature request in formats or functions that triage found broken or fixed upstream gets no fix round: its script is
   Rust, which a round cannot prove. `fix-admit` hands the issue over at once (`needs-human` and one comment, the job
   `refuse`, then `fix-refused` records it). If that fails, the set waits 6 hours and is tried again; no round is spent.

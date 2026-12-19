@@ -1753,7 +1753,7 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
         if args.result == "rust-feature":
             text = loop.refused_text(s, config)
         else:
-            text = loop.hand_over_text(s, reason, loop.neutral_facts(s), config)
+            text = loop.hand_over_text(s, reason, loop.neutral_facts(s), config, args.result)
         w.comment_once(s.issue_repo, s.number, comment_key(s, "hand_over"), text)
         told = True
     _output(told=_true_or_false(told))

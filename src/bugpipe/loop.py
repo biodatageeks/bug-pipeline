@@ -105,6 +105,7 @@ from bugpipe.sets import (
     size_to_fix,
     to_json,
     used_approval,
+    without_label,
 )
 from bugpipe.state import NoRecord, Record, StateConflict, _text
 from bugpipe.verdict import ISSUE_REPOS
@@ -1072,8 +1073,55 @@ def _pr_list(s: FixSet, config: Config, commits: Mapping[str, str] | None = None
     )
 
 
-def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config) -> str:
-    """The comment of `hand_over`: what is disputed, in which rounds, and the three ways on."""
+def _ways_on(s: FixSet, reason: str, f: Facts, config: Config, result: str) -> list[str]:
+    """What a maintainer can do after this hand-over: only what helps as things are, or with what
+    must change first. `next_step` tells what removing the label leads to; `result` as in `hand_over_text`."""
+    landing = s.status == "landing"
+    end = "- Close the PRs, which ends the set." if s.prs else "- Close this issue, which ends the set."
+    if result in ("update", "conflict"):
+        return [
+            "- Remove the label needs-human only after `master` has changed so that the last patches fit it. "
+            "Until then the pipeline tries the same again, and stops here again.",
+            "- Bring the PRs up to date with `master` yourself, and merge them by hand, in this order. The "
+            "pipeline does not go on from a commit of somebody else.",
+            end,
+        ]
+    if result in ("give-up", "too-large"):
+        return [
+            "- Say in a comment on this issue what Claude should do in another way, as the next round reads it. "
+            "Then remove the label needs-human: the set goes on, for up to "
+            f"{config.rounds} more rounds. Without new facts it may well stop here again.",
+            end,
+        ]
+    ours = {*s.merged, *(f.land.merged if f.land else ())}
+    if not landing and any(x in f.prs_merged and x not in ours and not f.prs_open.get(x) for x in s.prs):
+        return [
+            "- Merge the PRs that are left by hand, in this order, which ends the set.",
+            "- Close the PRs that are left, which ends the set.",
+        ]
+    step, why = without_label(s, f, config)
+    # It stops at once, or waits for the same as before.
+    first = ""
+    if step == "hand_over" or step == "wait" and why in reason:
+        first = f"- First this has to change, or the set stops here again: {free_text(why, 500)}. Then remove the label needs-human"
+    if landing:
+        again = f"`{APPROVE}` to the first PR again: the pipeline goes on with what is not merged and released yet."
+        return [
+            f"{first}, and add {again}" if first else f"- Remove the label needs-human, then add {again}",
+            "- Merge the other PRs by hand, in this order.",
+            "- Close this issue, which ends the set.",
+        ]
+    ways = [f"{first}." if first else f"- Remove the label needs-human: the set goes on, for up to {config.rounds} more rounds."]
+    # It overrules reviews and nothing else: CI and the proof must be green.
+    accepted = without_label(s, f, config, accept=True)
+    if f.evidence == "passed" and accepted != (step, why) and accepted[0] in ("mark_ready", "announce_ready", "wait"):
+        ways.append(f"- Add the label {ACCEPT} to overrule the reviews of the current commits. It counts once CI is green.")
+    return [*ways, end]
+
+
+def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config, result: str = "") -> str:
+    """The comment of `hand_over`: what is disputed, in which rounds, and the ways on that help.
+    `result`: that of the run of fix.yml that hands the set over, see `fix-tell`."""
     parts = [
         set_marker(comment_key(s, "hand_over")),
         "The automatic fix stopped, and a maintainer has to decide how it goes on.",
@@ -1105,18 +1153,8 @@ def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config) -> str:
         )
     if s.prs:
         parts.append(_pr_list(s, config))
-    ways = [
-        f"- Remove the label needs-human: the set goes on, for up to {config.rounds} more rounds.",
-        f"- Add the label {ACCEPT} to overrule the reviews of the current commits.",
-        "- Close the PRs, which ends the set.",
-    ]
+    ways = _ways_on(s, reason, f, config, result)
     if landing:
-        ways = [
-            f"- Remove the label needs-human, then add `{APPROVE}` to the first PR again: the pipeline goes on "
-            "with what is not merged and released yet.",
-            "- Merge the other PRs by hand, in this order.",
-            "- Close this issue, which ends the set.",
-        ]
         if f.evidence == "failed":
             parts.append(
                 "The proof of the newest commit was made and does not hold; the evidence comment on the PRs says "

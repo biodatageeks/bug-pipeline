@@ -501,6 +501,32 @@ def _unknown_heads(s: FixSet, f: Facts, config: Config) -> dict[str, str]:
     return {repo: f.heads[repo] for repo in _moved(s, f) if repo in f.heads}
 
 
+def without_label(s: FixSet, f: Facts, config: Config, accept: bool = False) -> tuple[Step, str]:
+    """What the set would do next if it were handed over now and a maintainer then removed
+    `needs-human`, while all else stays as it is. `accept`: with `accept:review` too. For a landing
+    set with a new approval, as it needs one."""
+    now = s.updated
+    if s.status == "landing" and (f.land is None or f.land.off):
+        return "hand_over", "landing is switched off"
+    stopped = replace(after(s, "hand_over", f, config, now), stopping="", queued={})
+    f = replace(
+        f, issue_labels=f.issue_labels - {"needs-human"}, running=False, review_accepted=accept or f.review_accepted,
+        removed_by={**f.removed_by, "needs-human": config.approvers[0]},
+    )  # fmt: skip
+    if s.status != "landing" or f.land is None:
+        return next_step(stopped, f, config, now)
+    if s.land_problem:  # the next run of land.yml finds it again
+        return "hand_over", s.land_problem
+    f = replace(
+        f, approval="valid", approval_by=config.approvers[0], approval_at=now + timedelta(seconds=1),
+        land=replace(f.land, queued=frozenset(), removed={}),
+    )  # fmt: skip
+    step, reason = next_step(stopped, f, config, now)
+    if step != "approve":
+        return step, reason
+    return land_step(after(stopped, step, f, config, now), f, (), now)
+
+
 # --- the decision ---
 
 
