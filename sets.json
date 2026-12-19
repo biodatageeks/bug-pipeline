@@ -107,7 +107,7 @@
       "polars-bio": "476e84fddf360d7a4736e92323e331550216b5fd"
     },
     "open_findings": [],
-    "updated": "2026-12-19T19:47:50.900366+00:00",
+    "updated": "2026-12-19T22:51:07.621487+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -123,7 +123,8 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50387423420,
-    "resolved": []
+    "resolved": [],
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "formats",
@@ -145,7 +146,7 @@
       "polars-bio": "11e2a55141943cc6094e812c474021ce170ae9b5"
     },
     "open_findings": [],
-    "updated": "2026-12-19T19:47:50.900366+00:00",
+    "updated": "2026-12-19T22:51:07.621487+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -163,7 +164,8 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50429947428,
-    "resolved": []
+    "resolved": [],
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "formats",
@@ -185,7 +187,7 @@
       "polars-bio": "ad51283ede12b237917834118da581b03cf40713"
     },
     "open_findings": [],
-    "updated": "2026-12-19T20:28:28.061676+00:00",
+    "updated": "2026-12-19T22:51:07.621487+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -203,7 +205,8 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50429949433,
-    "resolved": []
+    "resolved": [],
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "formats",
@@ -269,7 +272,7 @@
       "polars-bio": "f434132bab189f669db7b927f6df6c5861fb950d"
     },
     "open_findings": [],
-    "updated": "2026-12-19T19:47:50.900366+00:00",
+    "updated": "2026-12-19T22:51:07.621487+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -287,7 +290,8 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50482041716,
-    "resolved": []
+    "resolved": [],
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "polars-bio",
