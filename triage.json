@@ -192,13 +192,6 @@
     "status": "failed"
   },
   {
-    "repo": "formats",
-    "number": 298,
-    "reporter": "winternewt",
-    "at": "2026-12-18T05:49:32.635823+00:00",
-    "status": "waiting"
-  },
-  {
     "repo": "functions",
     "number": 346,
     "reporter": "winternewt",
@@ -253,6 +246,13 @@
     "number": 533,
     "reporter": "winternewt",
     "at": "2026-12-19T00:00:30.271809+00:00",
+    "status": "started"
+  },
+  {
+    "repo": "formats",
+    "number": 298,
+    "reporter": "winternewt",
+    "at": "2026-12-19T00:00:41.977104+00:00",
     "status": "started"
   }
 ]
