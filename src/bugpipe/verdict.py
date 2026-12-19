@@ -198,6 +198,20 @@ def _compile_probe(runs: list[Run]) -> bool:
     return any(r.target == "master" and r.output.rstrip().endswith(COMPILE_PROBE_LINE) for r in runs)
 
 
+# The last line of an output whose status is `error`. It always comes from repro/common.sh,
+# in a line of its own after the text of the script.
+_PROGRAM_FAILED = re.compile(r"(?:\A|\n)run(?:-rust)?\.sh: the program failed with exit code ([0-9]{1,3})\n\Z")
+
+
+def _stopped_on_purpose(output: str) -> bool:
+    """Whether a script that failed chose its exit code, because it could not tell.
+
+    Python gives 1 for an exception and Rust 101 for a panic; above are Docker and signals.
+    """
+    found = _PROGRAM_FAILED.search(output)
+    return bool(found) and 2 <= int(found[1]) <= 100
+
+
 def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo, kind: Kind = "bug") -> Verdict:
     _check_issue_repo(issue_repo)
     targets = [r.target for r in runs]
@@ -230,9 +244,13 @@ def parse_judge(raw: str, runs: list[Run], issue_repo: IssueRepo, kind: Kind = "
         if master != "absent":
             raise InvalidAnswer("feature_exists needs the script to end 0 on master")
     elif outcome == "feature_new":
-        # A script that crashed proves nothing about a missing feature.
-        if master != "present":
-            raise InvalidAnswer("feature_new needs the script to end 42 on master")
+        # Some features cannot be shown by a script, such as the build settings of a wheel. Then
+        # the source decides. But a script that crashed proves nothing and is written again.
+        output = next((r.output for r in runs if r.target == "master"), "")
+        if master != "present" and not (master == "error" and _stopped_on_purpose(output)):
+            raise InvalidAnswer("feature_new needs the script to end 42 on master, or to stop on purpose")
+        if master == "error" and release == "absent":
+            raise InvalidAnswer("feature_new contradicts the run on the release, which has the feature")
         if upstream == "absent":
             raise InvalidAnswer("feature_new contradicts the run on upstream, which has the feature")
         if size is None or not repos:

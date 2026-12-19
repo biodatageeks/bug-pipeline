@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from typing import get_args
 
 import pytest
@@ -722,25 +723,78 @@ def test_feature_new_needs_master_present_and_a_size_and_repos(upstream):
     assert v.outcome == "feature_new" and v.size == "M" and v.repos == ("formats", "polars-bio")
 
 
+def ended(code, name="run.sh"):
+    """The output of a script that ended with this exit code."""
+    return f"x\n{name}: the program failed with exit code {code}\n"
+
+
+def feature_new(output="", size="M", repos=(PB,), **runs):
+    found = [replace(r, output=output) if r.target == "master" else r for r in runs_of(**runs)]
+    return parse_judge(judge(outcome="feature_new", size=size, repos=list(repos)), found, PB, kind="feature")
+
+
+WORKS_IN_RELEASE = "contradicts the run on the release"
+WORKS_UPSTREAM = "contradicts the run on upstream"
+NO_SIZE = "needs a size and at least one repo"
+
+
 @pytest.mark.parametrize(
-    "master,upstream,size,repos",
+    "runs,change,reason",
     [
-        ("error", "unavailable", "M", ["formats"]),
-        ("absent", "unavailable", "M", ["formats"]),
-        ("unavailable", "unavailable", "M", ["formats"]),
-        ("present", "absent", "M", ["formats"]),
-        ("present", "present", None, ["formats"]),
-        ("present", "present", "M", []),
+        (dict(release="present", master="absent"), {}, "42 on master"),
+        (dict(release="present", master="unavailable"), {}, "42 on master"),
+        (dict(master="present", upstream="absent"), {}, WORKS_UPSTREAM),
+        (dict(master="present", upstream="present"), dict(size=None), NO_SIZE),
+        (dict(master="present", upstream="present"), dict(repos=[]), NO_SIZE),
+        # The script stopped by its own decision. The other rules still hold.
+        (dict(release="absent", master="error"), {}, WORKS_IN_RELEASE),
+        (dict(release="present", master="error", upstream="absent"), {}, WORKS_UPSTREAM),
+        (dict(release="present", master="error"), dict(size=None), NO_SIZE),
+        (dict(release="present", master="error"), dict(repos=[]), NO_SIZE),
     ],
 )
-def test_feature_new_is_refused_otherwise(master, upstream, size, repos):
-    with pytest.raises(InvalidAnswer):
-        parse_judge(
-            judge(outcome="feature_new", size=size, repos=repos),
-            runs_of(master=master, upstream=upstream),
-            PB,
-            kind="feature",
-        )
+def test_feature_new_is_refused_otherwise(runs, change, reason):
+    with pytest.raises(InvalidAnswer, match=reason):
+        feature_new(ended(2), **runs, **change)
+
+
+@pytest.mark.parametrize("release", ["present", "error", "unavailable"])
+@pytest.mark.parametrize("upstream", ["present", "error", "unavailable"])
+def test_feature_new_can_come_from_the_source_when_no_script_can_show_it(release, upstream):
+    """polars-bio 533 asks for other build flags of the wheels on PyPI."""
+    v = feature_new(ended(3), release=release, master="error", upstream=upstream)
+    assert labels_for(v) == {"enhancement", "size:M", "repo:polars-bio"}
+
+
+@pytest.mark.parametrize("name", ["run.sh", "run-rust.sh"])
+@pytest.mark.parametrize("code", [2, 3, 100])
+def test_feature_new_after_a_script_that_stopped_on_purpose(name, code):
+    assert feature_new(ended(code, name), release="present", master="error").outcome == "feature_new"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "AttributeError: no such function\n" + ended(1),  # a missing API, or a wrong name for it
+        ended(101, "run-rust.sh"),  # a panic
+        ended(125),
+        ended(139),  # the feature may exist and crash
+        ended(1002),
+        "run.sh: the install step failed with exit code 2\n",
+        "run-rust.sh: the compile step failed with exit code 2\n",
+        "run.sh: stopped at the time limit of 1200 seconds\n",
+        ended(3) + "run.sh: stopped at the time limit of 1200 seconds\n",
+        "run.sh: did not finish\n",
+        "",
+        # Text of the script before the last line counts for nothing.
+        ended(3) + ended(1),
+        ended(3) + "x\n",
+        "x run.sh: the program failed with exit code 3\n",
+    ],
+)
+def test_feature_new_is_refused_after_a_script_that_failed(output):
+    with pytest.raises(InvalidAnswer, match="stop on purpose"):
+        feature_new(output, release="present", master="error")
 
 
 @pytest.mark.parametrize("outcome", ["feature_exists", "feature_new"])

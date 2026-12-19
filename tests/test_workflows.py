@@ -594,6 +594,38 @@ def test_the_judge_prompt_sends_a_failed_check_back():
     assert text.count("after three failures") == 1
 
 
+def test_the_judge_prompt_ends_a_feature_request_that_no_script_can_test():
+    """polars-bio 533: three judges asked for scripts that cannot work where they run."""
+    (first,) = re.findall(r"^## First: .*?(?=^## )", prompt("judge.md"), re.S | re.M)
+    assert "There are two exceptions" in first
+    (exception,) = re.findall(r"^2\. [^\n]*", first, re.M)
+    assert "`feature_new`" in exception and "no script can show" in exception
+    assert "the source shows that it is missing" in exception
+    assert "main thing that is asked for" in exception  # 533 also asks for a small extra
+    # A script that only has a mistake is still written again, and verdict.py wants the same.
+    assert "a better script could" in exception and "`script_invalid`" in exception
+    assert "`the program failed with exit code N`" in exception and "from 2 to 100" in exception
+    (rule,) = re.findall(r"- `feature_new`: [^\n]*", prompt("judge.md"))
+    assert "`error`" in rule and "`release` is not `absent`" in rule and "from 2 to 100" in rule
+    # What a script can see, so that the judge asks for nothing else.
+    assert "no source of the repos" in first and "not with the build settings" in first
+    (wheels,) = re.findall(r"^Scripts run in a container[^\n]*", first, re.M)
+    for outcome in ("feature_exists", "fixed_on_master", "script_invalid"):
+        assert f"`{outcome}`" in wheels
+
+
+def test_the_read_prompt_tells_how_a_script_stops_on_purpose():
+    """`feature_new` after an error is accepted only with such an exit code."""
+    (script,) = re.findall(r"^## `script`\n.*?(?=^## )", prompt("read.md"), re.S | re.M)
+    (codes,) = re.findall(r"^- 2: [^\n]*", script, re.M)
+    assert "on purpose" in codes and "cannot tell" in codes and "`sys.exit(2)`" in codes
+    (other,) = re.findall(r"^- anything else: [^\n]*", script, re.M)
+    assert "mistake" in other
+    assert "no source of the repos" in script and "not with the build settings" in script
+    (example,) = re.findall(r"^```json\n(.*?)^```", prompt("read.md"), re.S | re.M)
+    assert json.loads(example)["script"].rstrip().endswith("sys.exit(2)")
+
+
 def test_the_judge_prompt_asks_for_evidence_of_a_fix():
     (rule,) = re.findall(r"- `fixed_in_release`: [^\n]*", prompt("judge.md"))
     assert "`release` and `master` are `absent`" in rule

@@ -225,9 +225,14 @@ def _opening(
     if o == "feature_new":
         size = f"size {v.size} " if v.size else ""
         where = f" in {_repo_words(v.repos)}" if v.repos else ""
+        failed = any(r.target == "master" and r.status == "error" for r in runs)
+        note = (
+            " The script could not check this on the current master branch, "
+            "so this comes from reading the code."
+        ) if failed else ""
         return (
             "Thanks for the request. This does not exist yet, and it looks like a "
-            f"{size}change{where}. The size is estimated from the request and the code, "
+            f"{size}change{where}.{note} The size is estimated from the request and the code, "
             "so it may be off. A maintainer will decide what happens next."
         )
     if o == "reproduced":

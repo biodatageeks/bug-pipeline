@@ -953,6 +953,19 @@ def test_a_script_that_tests_nothing_is_never_published(runs, flags, files, outp
     assert server.calls == [] and outputs() == {}
 
 
+def test_a_missing_feature_that_no_script_can_show_is_published(files, outputs):
+    server = FakeServer()
+    judge = JUDGE | dict(outcome="feature_new", size="M", repos=["polars-bio"], summary="other build flags")
+    stopped = (b"error\n", b"cannot tell\nrun.sh: the program failed with exit code 2\n")
+    runs = dict(release=(b"present\n", b"x"), master=stopped, upstream=stopped)
+    given = files(read=answer(kind="feature"), judge=judge, **runs)
+    assert run(server, "check-judge", *ISSUE, *given) == 0
+    assert server.writes == [] and outputs() == {}
+    assert run(server, "publish", *ISSUE, *given) == 0
+    assert server.labels == {"enhancement", "size:M", "repo:polars-bio"}
+    assert outputs() == {"result": "done", "kind": "feature", "outcome": "feature_new"}
+
+
 def test_check_judge_tells_why_a_script_tests_nothing(files, tmp_path, capsys):
     server = FakeServer()
     assert run(server, "check-judge", *ISSUE, *files(judge=INVALID, **PRESENT)) == 1

@@ -787,6 +787,19 @@ def test_feature_table_uses_feature_words_and_a_bug_table_does_not():
     assert "| latest release | bug present |" in render(verdict(), runs, READ, URL, PB)
 
 
+def test_feature_new_comment_says_when_the_script_failed_on_master():
+    v = verdict(outcome="feature_new", size="M", repos=("polars-bio",), summary="x")
+    note = (
+        "The script could not check this on the current master branch, "
+        "so this comes from reading the code."
+    )
+    # As for polars-bio 533: the script did show it on the release.
+    runs = [Run("release", "present", ""), Run("master", "error", "")]
+    body = render(v, runs, FEATURE, URL, PB)
+    assert note in body.split("\n\n")[1] and "No script" not in body
+    assert note not in render(v, [Run("master", "present", "")], FEATURE, URL, PB)
+
+
 def test_feature_new_comment_names_repos_size_and_that_it_is_an_estimate():
     v = verdict(
         outcome="feature_new", size="L", repos=("formats", "polars-bio"),

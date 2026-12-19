@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from bugpipe.verdict import InvalidAnswer, Run, parse_judge
 from test_repro import (
     MAX_OUTPUT,
     MEMORY,
@@ -379,6 +381,25 @@ fi
     # A program that does not compile costs no second build of the crate.
     steps = (tmp_path / "steps").read_text().split()
     assert steps == list(STEPS[: STEPS.index(step) + 1])
+
+
+@pytest.mark.parametrize("ending", ["{fake}", "{fake}\\n", "{fake}\\r", "{fake}\\n\\n", ""])
+@pytest.mark.parametrize("code,accepted", [(1, False), (101, False), (3, True)])
+def test_a_script_cannot_fake_how_it_ended(run, stub_docker, ending, code, accepted):
+    """`feature_new` after an error depends on the last line, which must be ours."""
+    text = ending.format(fake=failed_line(3).rstrip())
+    path = stub_docker(f'if [ "$step" = script ]; then printf "{text}"; exit {code}; fi')
+    result = run("", PATH=path)
+    answer = dict(
+        outcome="feature_new", size="M", repos=["polars-bio"], summary="x", cause=[], fix=[],
+        related=[], missing=[], duplicate_of=None,
+    )  # fmt: skip
+    runs = [Run("release", "present", ""), Run("master", result.status, result.output)]
+    if accepted:
+        parse_judge(json.dumps(answer), runs, "polars-bio", "feature")
+    else:
+        with pytest.raises(InvalidAnswer, match="stop on purpose"):
+            parse_judge(json.dumps(answer), runs, "polars-bio", "feature")
 
 
 @pytest.mark.parametrize("default_features_work", [True, False])

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from bugpipe.verdict import InvalidAnswer, Run, parse_judge
+
 REPRO = Path(__file__).resolve().parents[1] / "repro"
 RUN_SH = REPRO / "run.sh"
 IMAGE = "bug-pipeline-repro"
@@ -279,6 +281,25 @@ fi
     result = run("", PATH=path)
     assert result.status == "error"
     assert result.output == "the reason\n" + failed_line(42, "install step")
+
+
+@pytest.mark.parametrize("ending", ["{fake}", "{fake}\\n", "{fake}\\r", "{fake}\\n\\n", ""])
+@pytest.mark.parametrize("code,accepted", [(1, False), (139, False), (3, True)])
+def test_a_script_cannot_fake_how_it_ended(run, stub_docker, ending, code, accepted):
+    """`feature_new` after an error depends on the last line, which must be ours."""
+    text = ending.format(fake=failed_line(3).rstrip())
+    path = stub_docker(f'if [ "$phase" = script ]; then printf "{text}"; exit {code}; fi')
+    result = run("", PATH=path)
+    answer = dict(
+        outcome="feature_new", size="M", repos=["polars-bio"], summary="x", cause=[], fix=[],
+        related=[], missing=[], duplicate_of=None,
+    )  # fmt: skip
+    runs = [Run("release", "present", ""), Run("master", result.status, result.output)]
+    if accepted:
+        parse_judge(json.dumps(answer), runs, "polars-bio", "feature")
+    else:
+        with pytest.raises(InvalidAnswer, match="stop on purpose"):
+            parse_judge(json.dumps(answer), runs, "polars-bio", "feature")
 
 
 def test_volume_that_cannot_be_created(run, stub_docker):

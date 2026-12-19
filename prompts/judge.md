@@ -44,7 +44,12 @@ Decide this before you think about any other outcome. Read the script and the ou
 
 If one answer is no, choose `script_invalid`, whatever the results are, and say in `summary` what the script has to do differently. Nothing is published then: `present` would confirm a bug that nobody has seen, and `not_reproduced` would tell the reporter that we could not find the bug, although we have not really tried. The triage starts again with a new script, and whoever writes the next script gets this one, its output on `master` and your `summary`; after three failures a maintainer takes over. Do not choose another outcome to avoid this.
 
-There is one exception: a new script would not help, because the report or the source shows that `intended`, `duplicate`, `needs_private_or_large_data`, `other_os` or `not_a_bug` is right. These five do not depend on the results.
+There are two exceptions:
+
+1. A new script would not help, because the report or the source shows that `intended`, `duplicate`, `needs_private_or_large_data`, `other_os` or `not_a_bug` is right. These five do not depend on the results.
+2. For a feature request only: choose `feature_new` although `master` is `error`, if the source shows that it is missing and no script can show that where the scripts run. Examples are how the published wheels are built, packaging, and other kinds of processor. This is about the main thing that is asked for, also if a script could look for a smaller part of the request. The script must have stopped on purpose, because it could not tell: the last line of `case/runs/master/output.txt` says `the program failed with exit code N`, with N from 2 to 100. After an exception in Python (1), a panic (101), a signal, a time limit or a failed install or compile step, `feature_new` is refused. Then, or if a better script could show it, choose `script_invalid`. If the request fits this exception apart from the exit code, ask for a script that ends with 2 when it cannot tell.
+
+Scripts run in a container without network. For a `polars-bio` issue it has only the installed package and no source of the repos. The wheels of `master` and `upstream` there are built by this pipeline, not with the build settings of the published ones. So never ask for a script that reads the source or a workflow file, or that looks for these settings in the wheel. `absent` on `master` does not show that they were changed: never choose `feature_exists` or `fixed_on_master` because of it. For a bug that only these settings cause, choose `script_invalid` and say so in `summary`, so that a maintainer takes over in the end.
 
 ## `outcome`
 
@@ -69,7 +74,7 @@ The pipeline sets the labels and looks for open fix PRs itself. You choose one v
 - `reproduced`: `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_upstream`: `master` is `present` and `upstream` is `absent`. Not possible for a `formats` issue.
 - `feature_exists`: only for a feature request. `master` is `absent`: the script ended with 0 and the feature works.
-- `feature_new`: only for a feature request. `master` is `present`, and `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
+- `feature_new`: only for a feature request. `master` is `present`, or it is `error` with an exit code from 2 to 100, `release` is not `absent` and the second exception above fits. `upstream` is not `absent`. Needs `size` and at least one repo in `repos`.
 - `fixed_on_master`: `release` is `present` and `master` is `absent`.
 - `fixed_in_release`: the script tested the report, `release` and `master` are `absent`, `upstream` is not `present`, and the code of the release shows a sign of a change: the message, function or code path that the report names is gone or different from what the report describes, or a comment, a test or a guard there is about this very case. An error message that the report quotes and that is no longer in the source is enough, but a message that may come from another library, such as DataFusion, Polars or noodles, is no such sign. Look in `source-release/<repo>`, or in `source/<repo>` if `case/source-release.txt` says that the code is the same. No changelog entry is needed. Name in `summary` what shows it, with the file. That the script finds no bug is not a sign, and neither is code that only happens to handle the case. Choose `not_reproduced` if the code may always have handled the case, if the report names the version of `release` or a newer one as the one with the problem, if the code of the release that matters could not be fetched or its version is not known, or if you would have to guess.
 - `not_reproduced`: the script tested the report, `master` is `absent` and `release` is not `present`, and `fixed_in_release` does not fit. Also if the bug is only in `upstream`: say in `summary` that it appears with the newest code of the repos it uses.
@@ -90,7 +95,7 @@ For a feature request the script ends with 42 if the feature is missing or does 
 
 A fourth path: the script ends 0 on `upstream` but not on `master` (`master` is `present`, `upstream` is `absent`). The feature is already in newer code of the repos that it uses, so choose `fixed_upstream`, as for a bug. It gets the bug labels, and the pin is moved by a PR. Use this on purpose in this case, and do not choose `feature_new`, which `upstream` `absent` refuses.
 
-Not possible for a feature request: `not_reproduced`, `fixed_on_master` and `fixed_in_release`. If the script did not test the request, choose `script_invalid`, as always.
+Not possible for a feature request: `not_reproduced`, `fixed_on_master` and `fixed_in_release`. If the script did not test the request, choose `script_invalid`, apart from the two exceptions above.
 
 ## `size` and `repos`
 
