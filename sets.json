@@ -115,7 +115,7 @@
     "issue_repo": "formats",
     "number": 301,
     "size": "S",
-    "status": "reviewing",
+    "status": "full_ci",
     "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -131,7 +131,7 @@
       "polars-bio": "11e2a55141943cc6094e812c474021ce170ae9b5"
     },
     "open_findings": [],
-    "updated": "2026-12-19T03:34:22.494955+00:00",
+    "updated": "2026-12-19T04:22:23.774399+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -155,7 +155,7 @@
     "issue_repo": "formats",
     "number": 302,
     "size": "M",
-    "status": "reviewing",
+    "status": "full_ci",
     "round": 3,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -171,7 +171,7 @@
       "polars-bio": "ad51283ede12b237917834118da581b03cf40713"
     },
     "open_findings": [],
-    "updated": "2026-12-19T03:33:29.148892+00:00",
+    "updated": "2026-12-19T04:22:23.774399+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
