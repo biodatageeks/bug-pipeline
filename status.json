@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-19T00:10:31+00:00",
+  "updated": "2026-12-19T00:30:39+00:00",
   "enabled": true,
   "today": {
     "used": 4,
@@ -32,16 +32,16 @@
       }
     },
     "formats": {
-      "triaged": 6,
-      "confirmed": 6,
+      "triaged": 7,
+      "confirmed": 7,
       "needs_info": 0,
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 6,
+        "confirmed": 7,
         "needs_info": 0,
         "other": 0,
-        "retrying": 1
+        "retrying": 0
       },
       "features": {
         "exists": 0,
@@ -83,7 +83,7 @@
   "sizes": {
     "S": 6,
     "M": 2,
-    "L": 4,
+    "L": 5,
     "XL": 0
   },
   "waiting": [
