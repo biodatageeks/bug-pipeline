@@ -266,6 +266,13 @@
     "number": 533,
     "reporter": "winternewt",
     "at": "2026-12-19T06:10:24.980026+00:00",
-    "status": "started"
+    "status": "failed"
+  },
+  {
+    "repo": "polars-bio",
+    "number": 533,
+    "reporter": "winternewt",
+    "at": "2026-12-19T06:13:58.811048+00:00",
+    "status": "waiting"
   }
 ]
