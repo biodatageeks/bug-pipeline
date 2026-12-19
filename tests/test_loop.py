@@ -174,6 +174,14 @@ def test_a_cancelled_run_counts_if_nothing_replaced_it():
     assert loop.ci_state([*cancelled_run(), check("Analyze", suite=2)]) == ("failed", red)
 
 
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
+def test_a_cancelled_run_still_counts_if_a_job_of_it_failed(conclusion):
+    # Fail-fast cancels the other jobs of a matrix, and the newer run may be one of another workflow.
+    old = [*cancelled_run(), check("lint", conclusion=conclusion, suite=1)]
+    newer = [check("changes", started=NOW + MINUTE, suite=2)]
+    assert loop.ci_state(old + newer) == ("failed", ("ci-ok", "lint", "linux_tests"))
+
+
 def test_a_run_that_failed_by_itself_still_counts_beside_a_newer_one():
     old = [check("build", suite=1), check("lint", conclusion="failure", suite=1)]
     assert loop.ci_state([*old, check("build", suite=2)]) == ("failed", ("lint",))

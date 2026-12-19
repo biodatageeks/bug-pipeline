@@ -69,6 +69,7 @@ RUNS_SINCE = timedelta(days=2)  # runs of a set that can still matter
 FULL_CI_REPOS = frozenset({"polars-bio"})
 # A run of these Apps is CI. Others, such as Codex, review and do not test.
 CI_APPS = frozenset({"github-actions"})
+CI_OK = "ci-ok"  # the required check that sums up CI, in all three repos
 _RED = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"})
 APP_STEPS = ("mark_ready", "back_to_draft", "announce_ready", "hand_over", "close")
 REVIEW_TRIES = 3  # how many review runs are looked at for Claude's review
@@ -287,11 +288,17 @@ def without_replaced(checks: Sequence[CheckRun]) -> list[CheckRun]:
     checks that the newer one may never replace by name: a red `ci-ok`, until the newer run
     ends, and jobs whose matrix was never made. The newer run is one of the same workflow, so it
     has a check of the same name. Without one, the cancelled run counts: nothing else tells of it.
+    It also counts if a job of it failed by itself. Fail-fast cancels the other jobs then, and the
+    newer run may be one of another workflow with a job of the same name. A red `ci-ok` is no such
+    job: it only sums up the cancelled ones.
     """
     names: dict[tuple[str, int], set[str]] = {}
     for c in checks:
         names.setdefault((c.app, c.suite), set()).add(c.name)
     cancelled = {(c.app, c.suite) for c in checks if c.conclusion == "cancelled"}
+    cancelled -= {
+        (c.app, c.suite) for c in checks if c.conclusion in ("failure", "timed_out") and c.name != CI_OK
+    }
     replaced = {
         (app, suite)
         for app, suite in cancelled
