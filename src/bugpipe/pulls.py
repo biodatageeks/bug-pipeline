@@ -332,6 +332,7 @@ class Pulls:
         self.pushed: list[str] = []
         self._repos: dict[str, _Git] = {}
         self._identity: tuple[str, str] | None = None
+        self.on_master: set[tuple[str, str]] = set()  # repo, commit: GitHub has said so, see _check_base
 
     def git(self, repo: str) -> _Git:
         if self.work is None:
@@ -430,11 +431,14 @@ def publish_set(
     data = {r: patches[r].read_bytes() for r in repos}
     digest = patch_digest(data)  # what the proof must have tested
 
+    # Also the repos without a patch: heads.json records every base, and the next round checks them
+    # all out in the job that has Claude's login.
+    for r, base in s.base.items():
+        _check_base(gh, r, base)
     # Nobody else pushed: before anything is written. The commits above the record are the
     # pipeline's own, pushed by a run whose end was not recorded (or by an earlier call).
     found, unrecorded = {}, {}
     for r in repos:
-        _check_base(gh, r, s.base[r])
         git = gh.git(r)
         found[r] = git.remote_head(name)
         git.fetch(s.base[r], s.heads.get(r), found[r])
@@ -543,10 +547,13 @@ def _merges(had: _Commit) -> str | None:
 def _check_base(gh: Pulls, repo: str, base: str) -> None:
     """That the starting point is on master. It comes from an artifact and is merged into the branch,
     and Claude's review shows only what differs from it. Without an answer of GitHub this raises
-    GhError, which is no refusal: the next run asks again. 1 call."""
+    GhError, which is no refusal: the next run asks again. 1 call for each repo and commit."""
+    if (repo, base) in gh.on_master:
+        return
     path = f"repos/{gh.config.repos[repo]}/compare/{base}...master?per_page=1"
     if api(gh.runner, "GET", path)["status"] not in ("ahead", "identical"):
         raise PublishError(f"the starting point in {repo} is not on its master")
+    gh.on_master.add((repo, base))
 
 
 def _to_merge(git: _Git, s: FixSet, repo: str, found: str | None, unrecorded: Sequence[str]) -> str | None:

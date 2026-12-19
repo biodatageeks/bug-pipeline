@@ -567,6 +567,35 @@ def test_a_base_that_is_not_on_master_is_refused_before_anything_is_written(worl
     assert world.pushes() == [] and not world.hub.pulls and not world.hub.comments
 
 
+@pytest.mark.parametrize("repo", ["formats", "functions"])
+def test_the_base_of_a_repo_without_a_patch_must_be_on_master_too(world, repo):
+    """heads.json records it, and the next round checks it out beside Claude's login."""
+    s = a_set(world)
+    patches = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"])}
+    world.hub.off_master.add(s.base[repo])
+    with pytest.raises(PublishError, match=f"starting point in {repo} is not on its master"):
+        publish(world, s, answer(patches), patches)
+    assert world.pushes() == [] and not world.hub.pulls and not world.hub.comments
+
+
+def test_github_is_asked_once_about_each_base(world, monkeypatch):
+    s = a_set(world)
+    patches = {r: world.patch(r, FIXES[r]) for r in ("formats", "polars-bio")}
+    asked, real = [], api
+
+    def count(runner, method, path, *a, **kw):
+        if "/compare/" in path:
+            asked.append(path)
+        return real(runner, method, path, *a, **kw)
+
+    monkeypatch.setattr("bugpipe.pulls.api", count)
+    gh = world.pulls()
+    for _ in range(2):  # the second call is the stage with the lockfile
+        with pytest.raises(NeedsLock):
+            publish_set(gh, s, answer(patches), patches)
+    assert len(asked) == len(set(asked)) == len(s.base) == 3
+
+
 def test_no_answer_about_the_base_is_no_refusal(world, monkeypatch):
     s = a_set(world)
     patches = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"])}
