@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-19T14:20:52+00:00",
+  "updated": "2026-12-19T14:38:37+00:00",
   "enabled": true,
   "today": {
     "used": 7,
@@ -36,7 +36,7 @@
       "confirmed": 7,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 1,
+      "waiting": 0,
       "bugs": {
         "confirmed": 7,
         "needs_info": 0,
@@ -60,7 +60,7 @@
       "confirmed": 3,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 1,
+      "waiting": 0,
       "bugs": {
         "confirmed": 3,
         "needs_info": 0,
@@ -86,22 +86,7 @@
     "L": 5,
     "XL": 0
   },
-  "waiting": [
-    {
-      "repo": "formats",
-      "number": 304,
-      "title": "VCF: the GT string drops an explicit leading phasing indicator (`|0/1/2` reads\u2026",
-      "action": "decide",
-      "url": "https://github.com/biodatageeks/datafusion-bio-formats/issues/304"
-    },
-    {
-      "repo": "functions",
-      "number": 345,
-      "title": "depth() block mode, 1-based: the last block is dropped when coverage reaches a\u2026",
-      "action": "decide",
-      "url": "https://github.com/biodatageeks/datafusion-bio-functions/issues/345"
-    }
-  ],
+  "waiting": [],
   "fixes": [],
   "fixes_limit": 3
 }
