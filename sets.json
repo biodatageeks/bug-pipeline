@@ -140,5 +140,35 @@
     "evidence": "missing",
     "fix_run": 0,
     "resolved": []
+  },
+  {
+    "issue_repo": "formats",
+    "number": 302,
+    "size": "M",
+    "status": "fixing",
+    "round": 1,
+    "base": {
+      "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
+      "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
+      "functions": "56a042c67f3b38808a7e58eb0e3dfe00aeadc912"
+    },
+    "prs": {},
+    "heads": {},
+    "open_findings": [],
+    "updated": "2026-12-19T00:01:18.113962+00:00",
+    "started": "2026-12-19T00:01:18.113962+00:00",
+    "attempts": 1,
+    "fix_starts": [
+      "2026-12-19T00:01:18.113962+00:00"
+    ],
+    "blocked": [],
+    "codex_asked": [],
+    "resumed_round": 0,
+    "stopped_in": null,
+    "hand_overs": 0,
+    "moved": {},
+    "evidence": "missing",
+    "fix_run": 0,
+    "resolved": []
   }
 ]
