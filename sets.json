@@ -185,8 +185,8 @@
     "issue_repo": "formats",
     "number": 304,
     "size": "S",
-    "status": "reviewing",
-    "round": 1,
+    "status": "fixing",
+    "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
       "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
@@ -201,11 +201,12 @@
       "polars-bio": "59a65ccf3d1f515e0b19a773d805613b91e6b6b5"
     },
     "open_findings": [],
-    "updated": "2026-12-19T01:39:32.712592+00:00",
-    "started": null,
-    "attempts": 0,
+    "updated": "2026-12-19T01:40:32.255848+00:00",
+    "started": "2026-12-19T01:40:32.255848+00:00",
+    "attempts": 1,
     "fix_starts": [
-      "2026-12-19T00:20:22.823556+00:00"
+      "2026-12-19T00:20:22.823556+00:00",
+      "2026-12-19T01:40:32.255848+00:00"
     ],
     "blocked": [],
     "codex_asked": [],
