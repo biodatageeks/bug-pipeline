@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-19T07:00:28+00:00",
+  "updated": "2026-12-19T07:20:21+00:00",
   "enabled": true,
   "today": {
     "used": 5,
@@ -36,7 +36,7 @@
       "confirmed": 7,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0,
+      "waiting": 1,
       "bugs": {
         "confirmed": 7,
         "needs_info": 0,
@@ -93,6 +93,13 @@
       "title": "[Bug]: scan_vcf of one file from several threads panics with \"The table <stem>\u2026",
       "action": "decide",
       "url": "https://github.com/biodatageeks/polars-bio/issues/535"
+    },
+    {
+      "repo": "formats",
+      "number": 304,
+      "title": "VCF: the GT string drops an explicit leading phasing indicator (`|0/1/2` reads\u2026",
+      "action": "decide",
+      "url": "https://github.com/biodatageeks/datafusion-bio-formats/issues/304"
     },
     {
       "repo": "functions",
