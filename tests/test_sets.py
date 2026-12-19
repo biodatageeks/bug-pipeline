@@ -774,7 +774,6 @@ def changed(**change):
         "{}",
         "[1]",
         "[{}]",
-        changed(extra=1),
         changed(issue_repo="other"),
         changed(number=True),
         changed(number=0),
@@ -818,6 +817,34 @@ def test_a_record_from_before_a_field_was_added():
         del old[0][name]
     loaded = Sets(runner=FakeGh({LOAD: file_json(json.dumps(old))})).load_sets()
     assert loaded == [new_set("formats", 2, "M", {}, NOW)]
+
+
+def test_a_record_with_fields_of_a_newer_version():
+    newer = json.loads(text_of(FULL, fix_set(number=1)))
+    newer[0] |= {"release_seen": "0.38.0", "updating": True, "conflicts": ["formats Cargo.lock"], "tags": {}}
+    gh = FakeGh({LOAD: file_json(json.dumps(newer)), PUT: {"content": {"sha": "def"}}})
+    record = Sets(runner=gh)
+    loaded = record.load_sets()
+    assert loaded == [FULL, fix_set(number=1)]
+    record.save_sets(loaded)  # nothing has changed, so the newer fields stay in the file
+    assert gh.writes == []
+    record.save_sets([FULL, fix_set(number=1, round=2)])  # now they are lost, also those of the other set
+    [(_, _, payload)] = gh.writes
+    assert json.loads(base64.b64decode(payload["content"])) == json.loads(text_of(FULL, fix_set(number=1, round=2)))
+
+
+@pytest.mark.parametrize("change", [{"status": "landing"}, {"stopped_in": "landing"}])
+def test_a_status_of_a_newer_version_is_refused_by_name(change):
+    record = Sets(runner=FakeGh({LOAD: file_json(changed(**change))}))
+    with pytest.raises(StateError, match=r"functions #345: this version does not know the status 'landing'"):
+        record.load_sets()
+
+
+def test_a_field_that_is_missing_is_named():
+    item = json.loads(text_of(FULL))[0]
+    del item["heads"], item["prs"]
+    with pytest.raises(ValueError, match="a set lacks prs, heads"):
+        module.from_json(item | {"release_seen": "0.38.0"})
 
 
 def test_what_could_not_be_loaded_again_is_not_saved():

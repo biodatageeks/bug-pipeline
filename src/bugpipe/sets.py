@@ -632,9 +632,20 @@ def _resolved(item: Any) -> str:
 def _fix_set(item: Any) -> FixSet:
     if not isinstance(item, dict):
         raise ValueError("a set is not a table")
-    item = _defaults() | item
-    if item.keys() != {f.name for f in fields(FixSet)}:
-        raise ValueError("a set has the wrong fields")
+    # A newer version may have written the file, and this code may run after a revert. A field that
+    # it does not know is dropped, so one new field does not stop all sets. The next save writes all
+    # sets without such fields: what the newer version noted in them is lost for good.
+    names = [f.name for f in fields(FixSet)]
+    item = {name: value for name, value in (_defaults() | item).items() if name in names}
+    if missing := [name for name in names if name not in item]:
+        raise ValueError(f"a set lacks {', '.join(missing)}")
+    # A status that it does not know stops all sets, on purpose. Left out, the issue would get a second
+    # set with the same branches. Read as another status, nobody would be told that a PR of it may be
+    # in a merge queue, which this code does not watch. So a person has to look first.
+    for status in (item["status"], item["stopped_in"]):
+        if isinstance(status, str) and status not in get_args(SetStatus):
+            where = f"{item['issue_repo']} #{item['number']}"
+            raise ValueError(f"{where}: this version does not know the status {status!r}")
     s = FixSet(
         issue_repo=_one_of(ISSUE_REPOS, item["issue_repo"]),
         number=_int(item["number"], 1),
