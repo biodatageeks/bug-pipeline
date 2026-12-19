@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated": "2026-12-18T23:30:25+00:00",
+  "updated": "2026-12-19T00:00:54+00:00",
   "enabled": true,
   "today": {
-    "used": 13,
+    "used": 2,
     "limit": 15
   },
   "repos": {
@@ -17,7 +17,7 @@
         "confirmed": 4,
         "needs_info": 0,
         "other": 0,
-        "retrying": 3
+        "retrying": 2
       },
       "features": {
         "exists": 0,
@@ -60,7 +60,7 @@
       "confirmed": 3,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0,
+      "waiting": 1,
       "bugs": {
         "confirmed": 3,
         "needs_info": 0,
@@ -93,6 +93,13 @@
       "title": "[Bug]: scan_vcf of one file from several threads panics with \"The table <stem>\u2026",
       "action": "decide",
       "url": "https://github.com/biodatageeks/polars-bio/issues/535"
+    },
+    {
+      "repo": "functions",
+      "number": 345,
+      "title": "depth() block mode, 1-based: the last block is dropped when coverage reaches a\u2026",
+      "action": "decide",
+      "url": "https://github.com/biodatageeks/datafusion-bio-functions/issues/345"
     }
   ],
   "fixes": [],
