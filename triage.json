@@ -209,13 +209,6 @@
   },
   {
     "repo": "polars-bio",
-    "number": 534,
-    "reporter": "winternewt",
-    "at": "2026-12-18T12:29:29.074356+00:00",
-    "status": "waiting"
-  },
-  {
-    "repo": "polars-bio",
     "number": 532,
     "reporter": "CalvinRusley",
     "at": "2026-12-18T12:29:34.859795+00:00",
@@ -253,6 +246,13 @@
     "number": 298,
     "reporter": "winternewt",
     "at": "2026-12-19T00:00:41.977104+00:00",
+    "status": "started"
+  },
+  {
+    "repo": "polars-bio",
+    "number": 534,
+    "reporter": "winternewt",
+    "at": "2026-12-19T00:01:02.738975+00:00",
     "status": "started"
   }
 ]
