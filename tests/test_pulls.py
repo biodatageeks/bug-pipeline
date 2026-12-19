@@ -281,10 +281,9 @@ class World:
         tree = self.clone(repo, rev)
         (tree / "by-hand.txt").write_text("x\n")
         git("add", "--all", cwd=tree)
-        env = {}
-        if who:
-            env = {"GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
-                   "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}  # fmt: skip
+        name, email = who or ("Somebody", "somebody@example.com")  # a CI runner has no identity
+        env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+               "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}  # fmt: skip
         subprocess.run(["git", "commit", "--quiet", "-m", message], cwd=tree, check=True, env=git_env() | env)
         git("push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}", cwd=tree)
         return git("rev-parse", "HEAD", cwd=tree).strip()
