@@ -153,7 +153,7 @@
     "issue_repo": "formats",
     "number": 302,
     "size": "M",
-    "status": "fixing",
+    "status": "reviewing",
     "round": 3,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -166,12 +166,12 @@
     },
     "heads": {
       "formats": "058f733fef18af498c9994d1256063677b777022",
-      "polars-bio": "6b5d793e8c551bdf599ac749af31a66d483c5db3"
+      "polars-bio": "ad51283ede12b237917834118da581b03cf40713"
     },
     "open_findings": [],
-    "updated": "2026-12-19T02:10:24.588314+00:00",
-    "started": "2026-12-19T02:10:24.588314+00:00",
-    "attempts": 1,
+    "updated": "2026-12-19T03:23:40.184209+00:00",
+    "started": null,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-19T00:01:18.113962+00:00",
       "2026-12-19T00:50:24.570724+00:00",
@@ -184,7 +184,7 @@
     "hand_overs": 0,
     "moved": {},
     "evidence": "passed",
-    "fix_run": 50421050985,
+    "fix_run": 50429949433,
     "resolved": []
   },
   {
