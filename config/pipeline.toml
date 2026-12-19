@@ -14,7 +14,7 @@ sets_fixing = 3
 sets_open = 8
 rounds = 5
 rounds_without_progress = 2
-fix_rounds_per_day = 10
+fix_rounds_per_day = 20
 
 [repos]
 polars-bio = "biodatageeks/polars-bio"

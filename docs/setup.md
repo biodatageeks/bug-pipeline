@@ -116,7 +116,7 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
 - The scan starts new sets only if `FIXES_ENABLED` and `PIPELINE_ENABLED` are both `true`, for issues with `confirmed`
   and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.
-- Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 10 fix rounds a day.
+- Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 20 fix rounds a day.
 - When a set needs a person, the issue and the first PR get `needs-human`, and one comment on the issue says why. Then:
   remove `needs-human` to let it go on, add `accept:review` to overrule the reviews of the current commits, or close the
   PRs to end it. A label that somebody else removed is put back.
