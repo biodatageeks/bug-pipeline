@@ -256,16 +256,18 @@
       "polars-bio": "f434132bab189f669db7b927f6df6c5861fb950d"
     },
     "open_findings": [],
-    "updated": "2026-12-19T12:33:19.986666+00:00",
-    "started": null,
-    "attempts": 0,
+    "updated": "2026-12-19T12:39:20.058439+00:00",
+    "started": "2026-12-19T12:39:20.058439+00:00",
+    "attempts": 1,
     "fix_starts": [
       "2026-12-19T05:30:31.011085+00:00",
       "2026-12-19T10:40:28.684562+00:00",
       "2026-12-19T11:30:23.114905+00:00"
     ],
     "blocked": [],
-    "codex_asked": [],
+    "codex_asked": [
+      "2026-12-19T12:39:20.058439+00:00"
+    ],
     "resumed_round": 0,
     "stopped_in": null,
     "hand_overs": 0,
