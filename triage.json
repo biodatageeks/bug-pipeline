@@ -239,7 +239,9 @@
     "number": 298,
     "reporter": "winternewt",
     "at": "2026-12-19T00:00:41.977104+00:00",
-    "status": "started"
+    "status": "done",
+    "kind": "bug",
+    "outcome": "reproduced"
   },
   {
     "repo": "polars-bio",
