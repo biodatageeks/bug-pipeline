@@ -195,7 +195,7 @@
     "issue_repo": "formats",
     "number": 304,
     "size": "S",
-    "status": "reviewing",
+    "status": "needs_human",
     "round": 4,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -214,7 +214,7 @@
       1,
       1
     ],
-    "updated": "2026-12-19T06:54:02.175142+00:00",
+    "updated": "2026-12-19T07:11:27.590618+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -228,8 +228,8 @@
       "2026-12-19T06:50:23.409794+00:00"
     ],
     "resumed_round": 0,
-    "stopped_in": null,
-    "hand_overs": 0,
+    "stopped_in": "reviewing",
+    "hand_overs": 1,
     "moved": {},
     "evidence": "passed",
     "fix_run": 50449254666,
