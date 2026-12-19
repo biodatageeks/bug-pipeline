@@ -494,7 +494,7 @@ For maintainers. Do the steps in this order.
 
 7. **The other sets.** Approve several ready sets together. They share the releases.
 
-8. **After that.** Note for each set in `evals/fixes.csv` (the file is made later) the hours from the approval to the
+8. **After that.** Note for each set in `evals/fixes.csv` the hours from the approval to the
    last merge, the releases, and the hand-overs with their reason. From then on merge PRs of the pipeline by label, and
    keep `--admin` for emergencies.
 
