@@ -171,6 +171,70 @@ def test_a_conflict_that_no_file_can_show_goes_to_a_person(admit, monkeypatch):
     assert (saved().status, saved().stopped_in) == ("needs_human", "reviewing")
 
 
+def hand_over(admit, monkeypatch, found):
+    """What the jobs `refuse` and `refused` do with the artifact. Returns the comment."""
+    labels, texts = [], []
+    writer = SimpleNamespace(
+        add_labels=lambda repo, n, names: labels.append((repo, names)),
+        comment_once=lambda repo, n, key, text: texts.append(text),
+    )
+    monkeypatch.setattr(loop, "Writer", lambda *a: writer)
+    argv = ["fix-tell", "--round", str(admit.out / "set"), "--result", found["refusal"], "--login", "bot"]
+    assert cli.main(argv, runner=None, now=NOW) == 0  # type: ignore[arg-type]
+    assert ("polars-bio", ["needs-human"]) in labels
+    argv = ["fix-refused", "--repo", "polars-bio", "--number", "7", "--started", found["started"], "--handed", "true"]
+    assert cli.main(argv, runner=None, now=NOW) == 0  # type: ignore[arg-type]
+    (text,) = texts
+    return text
+
+
+def refusing(result, reason):
+    return lambda s, *a, **k: rounds.Checked(result, reason, "M")
+
+
+@pytest.mark.parametrize(
+    "result, reason",
+    [("refused", "a fix may not change a version number"), ("too_large", "450 changed lines need size L")],
+)
+def test_an_update_that_the_checks_refuse_goes_to_a_person_at_once_with_the_cause(admit, monkeypatch, result, reason):
+    release(admit.world)
+    monkeypatch.setattr(rounds, "check_fix", refusing(result, reason))
+    code, found = admit.run("--update")
+    assert code == 0 and (found["start"], found["refused"], found["refusal"]) == ("false", "true", "update")
+    assert not admit.round.exists()
+    text = hand_over(admit, monkeypatch, found)
+    assert reason in text and "in a row" not in text
+    assert (saved().status, saved().stopped_in, saved().started) == ("needs_human", "reviewing", None)
+
+
+def test_the_cause_names_the_repo_whose_fix_master_has_already(admit, monkeypatch):
+    on_master(admit.world, FIXES["formats"], repo="formats")
+    code, found = admit.run("--update")
+    assert code == 0 and found["refusal"] == "update"
+    assert "master already has all of the fix in formats" in hand_over(admit, monkeypatch, found)
+
+
+def test_the_cause_is_short_and_shown_as_plain_text(admit, monkeypatch):
+    release(admit.world)
+    monkeypatch.setattr(rounds, "check_fix", refusing("refused", "@codex <img src=x> #1 " + "x" * 5_000))
+    _, found = admit.run("--update")
+    text = hand_over(admit, monkeypatch, found)
+    assert "@codex" not in text and "<img" not in text and "#1 " not in text
+    assert text.count("x") < 700
+
+
+def test_an_update_that_gets_no_answer_is_tried_again(admit, monkeypatch):
+    release(admit.world)
+
+    def down(*a, **k):
+        raise pulls.GitError("git fetch failed in formats")
+
+    monkeypatch.setattr(pulls._Git, "fetch", down)
+    code, found = admit.run("--update")
+    assert code != 0 and "refused" not in found and saved() == admit.s
+    assert admit.slept == [15, 30]
+
+
 def test_github_is_asked_again_while_it_does_not_know(admit):
     release(admit.world)
     admit.mergeable = [None, None, False]

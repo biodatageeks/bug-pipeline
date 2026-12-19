@@ -5,7 +5,7 @@ name: fix
 #   admit -> write -> prove (prove.yml) -> push-1 -> lock-1 -> push-2 -> lock-2 -> push-3
 #         -> evidence, tell -> finish
 #   admit -> refuse -> refused (a feature request of a Rust repo, or a conflict with master that
-#         no file can show: handed over, no round)
+#         no file can show, or an update that the checks refuse: handed over, no round)
 #   admit -> prove -> push-1 ... -> finish (an update: the last patches on the newest master, as
 #         GitHub cannot merge a PR of the set; scan.yml starts it, and Claude does not run)
 #
@@ -75,7 +75,7 @@ jobs:
       started: ${{ steps.admit.outputs.started }}
       wheels: ${{ steps.admit.outputs.wheels }}
       refused: ${{ steps.admit.outputs.refused }}
-      refusal: ${{ steps.admit.outputs.refusal }} # rust-feature or conflict
+      refusal: ${{ steps.admit.outputs.refusal }} # rust-feature, conflict or update
       # `true` for an update. Then `admit` made the artifact `fix`, and these are what `write` says
       # for a round.
       update: ${{ steps.admit.outputs.update }}
@@ -134,7 +134,7 @@ jobs:
           path: ${{ runner.temp }}/round
           if-no-files-found: error
           retention-days: 30
-      # A feature request of a Rust repo gets no round: `refuse` hands it over.
+      # No round and no update is possible: `refuse` hands the issue over.
       - if: steps.admit.outputs.refused == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -601,7 +601,8 @@ jobs:
           uv run --no-sync --project bug-pipeline bugpipe fix-tell --round round --result "$RESULT" \
             --login "$BOT_LOGIN"
 
-  # An issue that no round can prove (a feature request of a Rust repo): the label and the comment.
+  # An issue that no round can prove (a feature request of a Rust repo), or a set whose patches do not
+  # fit the newest master: the label and the comment.
   # `refused` records the hand-over after this job, as the label goes first.
   refuse:
     needs: admit

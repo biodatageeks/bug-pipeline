@@ -1478,9 +1478,13 @@ def _carried(env: Env, r: "loop.Reader", s: FixSet, last: Path, out: Path, work:
     return Moved(base, found.conflicts)
 
 
+REFUSED_UPDATE = "refusal.json"  # why the checks refused an update, beside set.json in the artifact `refused`
+
+
 def _fix_update(args: argparse.Namespace, env: Env, r: "loop.Reader", config: Any, loaded: list[FixSet]) -> None:
     """Write the artifact `fix` of an update: the last patches on the newest master, for the proof and
-    the push. A conflict ends the update, and the scan then starts a round of Claude."""
+    the push. A conflict ends the update, and the scan then starts a round of Claude. If the checks
+    refuse the patches, a person gets the set at once: the same patches would be refused again."""
     _, admitted = rounds.admit_fix(
         loaded, args.repo, args.number, manual=args.manual or args.dry_run, size=None, base=None, config=config,
         now=env.now, update=True,
@@ -1513,6 +1517,15 @@ def _fix_update(args: argparse.Namespace, env: Env, r: "loop.Reader", config: An
         # The answers to the reviews were given in the last round.
         raw = json.dumps(json.loads(_read_answer(last / "round" / "fix.json")) | {"replies": []})
         files = {repo: p for repo in loop.ORDER if (p := patches / f"{repo}.patch").is_file()}
+
+        def refuse(why: str) -> None:
+            _write_json(args.out / "set" / "set.json", to_json(s))
+            _write_json(args.out / "set" / REFUSED_UPDATE, {"reason": why})
+            _output(start="false", refused="true", refusal="update", started=started)
+            print(f"Not started: {why}. The issue {args.repo} {args.number} goes to a maintainer.")
+
+        if done := [repo for repo, p in files.items() if not p.stat().st_size]:
+            return refuse(f"master already has all of the fix in {' and '.join(done)}")
         # The starting points as take_patch.sh leaves them: git folders, with the commit as HEAD.
         clean, gh = Path(temp) / "clean", Pulls(config, "", env.runner, work=work)
         clean.mkdir()
@@ -1522,7 +1535,7 @@ def _fix_update(args: argparse.Namespace, env: Env, r: "loop.Reader", config: An
             (clean / repo).symlink_to(gh.git(repo).folder / ".git")
         checked = rounds.check_fix(s, raw, [], files, clean)
         if checked.result != "fix" or checked.answer is None:
-            raise CommandError(f"the patches do not fit the newest master: {checked.reason}")
+            return refuse(f"the checks refuse the last patches on the newest master: {checked.reason}")
         run = json.loads((last / "run.json").read_text(encoding="utf-8"))
         _write_json(args.out / "set" / "set.json", to_json(s))
         _write_json(args.out / "meta" / "run.json", run)  # the next update and the landing read it
@@ -1712,9 +1725,15 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
         label = f"size:{s.size}"
         w.add_labels(s.issue_repo, s.number, [label])
         w.remove_label(s.issue_repo, s.number, "size:S" if s.size == "M" else "size:M")
-    elif args.result in ("give-up", "too-large", "rust-feature", "conflict"):
+    elif args.result in ("give-up", "too-large", "rust-feature", "conflict", "update"):
         if args.result == "rust-feature":
             reason = RUST_FEATURE
+        elif args.result == "update":
+            why = json.loads((args.round / REFUSED_UPDATE).read_text(encoding="utf-8"))["reason"]
+            if not isinstance(why, str):
+                raise CommandError("the reason of the refused update is damaged")
+            # The messages of the checks: no output of a command is in them.
+            reason = f"the PRs could not be updated with master: {why if len(why) <= 500 else why[:500] + '…'}"
         elif args.result == "conflict":
             files = ", ".join(f"`{x}`" for x in s.conflicts[:20])
             reason = f"the last patch conflicts with master, and git cannot show that inside a file: {files}"
