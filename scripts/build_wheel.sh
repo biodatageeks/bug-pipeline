@@ -16,6 +16,8 @@ set -euo pipefail
 
 sources=$1 out=$2 wheels=${3:-}
 pipeline=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/docker_retry.sh
+. "$pipeline/scripts/docker_retry.sh"
 commits=$sources/commits.json
 
 mkdir -p "$out"
@@ -37,9 +39,9 @@ source_of() {
 }
 
 repro=$pipeline/repro
-docker build --quiet -t bug-pipeline-repro-rust "$repro/rust"
-docker build --quiet -t bug-pipeline-repro-wheel "$repro/wheel"
-docker build --quiet -t bug-pipeline-repro "$repro"
+docker_build_retry --quiet -t bug-pipeline-repro-rust "$repro/rust"
+docker_build_retry --quiet -t bug-pipeline-repro-wheel "$repro/wheel"
+docker_build_retry --quiet -t bug-pipeline-repro "$repro"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$repro/build-wheel.sh" "$sources/polars-bio" \

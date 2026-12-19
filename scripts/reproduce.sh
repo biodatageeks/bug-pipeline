@@ -41,6 +41,8 @@ target=$1 prepared=$2 read=$3 out=$4
 REPRO_KIND=$(jq -r '.kind // ""' "$read/read.json" 2>/dev/null || true)
 export REPRO_KIND
 pipeline=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/docker_retry.sh
+. "$pipeline/scripts/docker_retry.sh"
 
 # version <repo>: its tag or commit for this target, empty if there is none
 version() {
@@ -74,13 +76,13 @@ if [ "$REPO" = polars-bio ]; then
     exit 1
   fi
   [ -n "$package" ] || unavailable
-  docker build --quiet -t bug-pipeline-repro "$pipeline/repro"
+  docker_build_retry --quiet -t bug-pipeline-repro "$pipeline/repro"
   "$pipeline/repro/run.sh" "$package" "$read/script.py" "$REPEAT" "$out"
   if [ -n "$proof" ]; then
     cp "$prepared/wheels/$target/source" "$out/wheel"
   fi
 elif [ -n "$proof" ]; then
-  docker build --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
+  docker_build_retry --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
   "$pipeline/repro/run-rust.sh" "$prepared/$target/$REPO" "$CRATE" "$read/script.rs" \
     "$REPEAT" "$out"
 else
@@ -96,7 +98,7 @@ else
       PYTHONPATH="$pipeline/src" python3 -m bugpipe.repin "checkout/$file" --formats "$(version formats)"
     done <<<"$files"
   fi
-  docker build --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
+  docker_build_retry --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
   "$pipeline/repro/run-rust.sh" checkout "$CRATE" "$read/script.rs" "$REPEAT" "$out"
 fi
 # One of the fixed words; the output is not printed.

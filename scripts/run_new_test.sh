@@ -12,15 +12,17 @@ set -euo pipefail
 
 side=$1 prepared=$2 out=$3
 pipeline=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/docker_retry.sh
+. "$pipeline/scripts/docker_retry.sh"
 
 case $TEST_KIND in
   rust)
-    docker build --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
+    docker_build_retry --quiet -t bug-pipeline-repro-rust "$pipeline/repro/rust"
     what=$TEST_CRATE
     ;;
   python)
-    docker build --quiet -t bug-pipeline-repro "$pipeline/repro"
-    docker build --quiet -t bug-pipeline-repro-pytest "$pipeline/repro/pytest"
+    docker_build_retry --quiet -t bug-pipeline-repro "$pipeline/repro"
+    docker_build_retry --quiet -t bug-pipeline-repro-pytest "$pipeline/repro/pytest"
     what=$(find "$prepared/wheels/$side" -maxdepth 1 -name '*.whl')
     ;;
   *)
