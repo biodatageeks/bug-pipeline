@@ -19,9 +19,9 @@
       "polars-bio": "c696d6ccf4b27d451170cbd71ac148dc1fa63a0c"
     },
     "open_findings": [],
-    "updated": "2026-12-19T21:30:09.699172+00:00",
-    "started": null,
-    "attempts": 1,
+    "updated": "2026-12-19T22:50:21.951047+00:00",
+    "started": "2026-12-19T22:50:21.951047+00:00",
+    "attempts": 2,
     "fix_starts": [
       "2026-12-18T15:58:06.081584+00:00",
       "2026-12-18T17:30:25.032340+00:00",
@@ -41,7 +41,8 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50530167010,
-    "resolved": []
+    "resolved": [],
+    "updating": true
   },
   {
     "issue_repo": "polars-bio",
@@ -226,9 +227,9 @@
     "open_findings": [
       1
     ],
-    "updated": "2026-12-19T22:44:43.786017+00:00",
-    "started": null,
-    "attempts": 0,
+    "updated": "2026-12-19T22:50:21.951047+00:00",
+    "started": "2026-12-19T22:50:21.951047+00:00",
+    "attempts": 1,
     "fix_starts": [
       "2026-12-19T00:20:22.823556+00:00",
       "2026-12-19T01:40:32.255848+00:00",
@@ -237,7 +238,9 @@
       "2026-12-19T21:16:15.231998+00:00"
     ],
     "blocked": [],
-    "codex_asked": [],
+    "codex_asked": [
+      "2026-12-19T22:50:21.951047+00:00"
+    ],
     "resumed_round": 4,
     "stopped_in": null,
     "hand_overs": 1,
