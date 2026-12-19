@@ -77,7 +77,7 @@
     "issue_repo": "formats",
     "number": 299,
     "size": "S",
-    "status": "full_ci",
+    "status": "ready",
     "round": 1,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -93,7 +93,7 @@
       "polars-bio": "476e84fddf360d7a4736e92323e331550216b5fd"
     },
     "open_findings": [],
-    "updated": "2026-12-18T23:21:15.649380+00:00",
+    "updated": "2026-12-19T00:11:31.068412+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
