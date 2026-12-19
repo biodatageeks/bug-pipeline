@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated": "2026-12-19T11:50:30+00:00",
+  "updated": "2026-12-19T12:20:24+00:00",
   "enabled": true,
   "today": {
-    "used": 5,
+    "used": 6,
     "limit": 15
   },
   "repos": {
@@ -12,7 +12,7 @@
       "confirmed": 4,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 1,
+      "waiting": 0,
       "bugs": {
         "confirmed": 4,
         "needs_info": 0,
@@ -87,13 +87,6 @@
     "XL": 0
   },
   "waiting": [
-    {
-      "repo": "polars-bio",
-      "number": 535,
-      "title": "[Bug]: scan_vcf of one file from several threads panics with \"The table <stem>\u2026",
-      "action": "decide",
-      "url": "https://github.com/biodatageeks/polars-bio/issues/535"
-    },
     {
       "repo": "formats",
       "number": 304,
