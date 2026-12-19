@@ -37,7 +37,7 @@ from bugpipe.github import (
     workflow_runs,
 )
 from bugpipe.evidence import load_proof, proof_state
-from bugpipe.pulls import ready_text, set_marker
+from bugpipe.pulls import ready_text, set_marker, unrecorded
 from bugpipe.reviews import Finding, Review
 from bugpipe.sets import (
     _FIXING,
@@ -143,6 +143,10 @@ class Reader:
 
     def commit_time(self, repo: str, commit: str) -> datetime:
         return self.hub.commit_time(repo, commit)
+
+    def unrecorded(self, s: FixSet, repo: str, head: str) -> bool:
+        """Whether the pipeline itself pushed `head` on top of what the set has recorded."""
+        return unrecorded(self.runner, self.config, s, repo, head)
 
     def newest(self, repo: str) -> str:
         return self.hub.newest_commit(repo)
@@ -393,6 +397,11 @@ def read_facts(r: Reader, s: FixSet, config: Config, now: datetime, claude: Stor
     if ACCEPT in issue.labels and events.labelled_by.get(ACCEPT) in config.approvers and s.heads:
         pushed = max(r.commit_time(repo, head) for repo, head in s.heads.items())
         accepted = events.labelled_at[ACCEPT] > pushed
+    own = frozenset(
+        repo for repo, p in pulls.items()
+        if "fixing" in (s.status, s.stopped_in) and p.open and p.head != s.heads.get(repo)
+        and r.unrecorded(s, repo, p.head)
+    )  # fmt: skip
     facts = Facts(
         issue_open=is_open,
         issue_labels=frozenset(issue.labels),
@@ -408,6 +417,7 @@ def read_facts(r: Reader, s: FixSet, config: Config, now: datetime, claude: Stor
         removed_by={k: v for k, v in events.removed_by.items() if k not in issue.labels},
         prs_merged=frozenset(repo for repo, p in pulls.items() if p.merged),
         review_accepted=accepted,
+        unrecorded=own,
     )
     return Seen(facts, claude, red, red_runs, resolve)
 
@@ -416,6 +426,7 @@ def facts_json(f: Facts) -> dict[str, Any]:
     data = asdict(f)
     data["issue_labels"] = sorted(f.issue_labels)
     data["prs_merged"] = sorted(f.prs_merged)
+    data["unrecorded"] = sorted(f.unrecorded)
     return json.loads(json.dumps(data))  # as it comes back from the artifact
 
 
@@ -441,6 +452,7 @@ def facts_from_json(data: dict[str, Any]) -> Facts:
         removed_by=dict(data["removed_by"]),
         prs_merged=frozenset(data["prs_merged"]),
         review_accepted=bool(data["review_accepted"]),
+        unrecorded=frozenset(data.get("unrecorded", ())),
     )
 
 
@@ -600,7 +612,10 @@ def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config) -> str:
     if disputed:
         lines = [f"- `{x.id}` in {config.repos.get(x.repo, x.repo)}, `{x.file}`" for x in disputed[:20]]
         parts.append("\n".join(["**Disputed:** the fix says these findings are wrong:", *lines]))
-    moved = [repo for repo in s.prs if f.heads.get(repo) not in (None, s.heads.get(repo))]
+    moved = [
+        repo for repo in s.prs
+        if f.heads.get(repo) not in (None, s.heads.get(repo)) and repo not in f.unrecorded
+    ]  # fmt: skip
     for repo in moved:
         parts.append(
             f"Somebody else changed the branch `{branch(s)}` in {config.repos[repo]}: the pipeline "

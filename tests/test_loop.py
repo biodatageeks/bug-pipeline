@@ -9,15 +9,16 @@ import shutil
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from bugpipe import loop, rounds
+from bugpipe import cli, loop, rounds
 from bugpipe.config import load_config
 from bugpipe.github import CheckRun, Comment, GhError, GitHub, Issue, LabelEvents, OpenIssue, PullState, WorkflowRun
 from bugpipe.reviews import Finding, Review
-from bugpipe.sets import comment_key, new_set, run_ended, to_json
-from fake_gh import FakeGh, pages
+from bugpipe.sets import comment_key, new_set, next_step, run_ended, to_json
+from fake_gh import NO_NETWORK, FakeGh, http_error, pages
 
 CONFIG = replace(
     load_config(Path("config/pipeline.toml")),
@@ -639,6 +640,90 @@ def test_heads_pushed_by_a_run_that_did_not_record_them_are_its_own():
         "reviewing", record["prs"], heads, "passed", run,
     )  # fmt: skip
     assert sim.steps == ["start_review"]
+
+
+@pytest.mark.parametrize(
+    "who, step",
+    [
+        ((APP, f"99+{APP}@users.noreply.github.com"), "start_fix_round"),
+        (("Mary", "mary@example.org"), "hand_over"),
+    ],
+)
+def test_a_head_that_no_record_knows_stops_the_set_only_if_it_is_somebody_else_s(who, step):
+    """As polars-bio#541, but in a later round: the PRs are recorded, the last push is not."""
+    old, new = sha("a1"), sha("a2")
+
+    person = {"name": who[0], "email": who[1]}
+    text = "Keep the end\n\nBug-pipeline-set: functions 345\nBug-pipeline-round: 2"
+    gh = FakeGh({  # the walk ends at the recorded head, so that one is not read
+        ("GET", "users/biodatageeks-bug-pipeline%5Bbot%5D"): {"login": APP, "id": 99},
+        ("GET", f"repos/biodatageeks/datafusion-bio-functions/commits/{new}"): {
+            "commit": {"tree": {"sha": sha("e")}, "author": person, "committer": person, "message": text},
+            "parents": [{"sha": old}],
+        },
+    })  # fmt: skip
+    world = World()
+    world.runner = gh
+    world.prs = {"functions": Pr(400, new)}
+    made = new_set("functions", 345, "S", BASE, NOW)
+    s = replace(made, round=2, started=None, prs={"functions": 400}, heads={"functions": old})
+    f = loop.read_facts(world, s, CONFIG, NOW).facts
+    assert f.unrecorded == ({"functions"} if step == "start_fix_round" else frozenset())
+    assert loop.facts_from_json(loop.facts_json(f)) == f
+    assert next_step(s, f, CONFIG, NOW)[0] == step
+    # And after a maintainer removed needs-human.
+    stopped = replace(s, status="needs_human", stopped_in="fixing", attempts=3, hand_overs=1)
+    f = replace(loop.read_facts(world, stopped, CONFIG, NOW).facts, removed_by={"needs-human": "mary"})
+    assert next_step(stopped, f, CONFIG, NOW)[0] == step
+    assert ("Somebody else changed" in loop.hand_over_text(s, "why", f, CONFIG)) == (step == "hand_over")
+    # Outside a fix round, no run can have pushed it: it is never taken for the pipeline's.
+    reviewing = replace(s, status="reviewing")
+    assert not loop.read_facts(world, reviewing, CONFIG, NOW).facts.unrecorded
+
+
+@pytest.mark.parametrize("broken", ["users", "commits"])
+@pytest.mark.parametrize(
+    "bad", [http_error(403, "rate limit"), http_error(404, "Not Found"), NO_NETWORK, {}, [], None],
+    ids=["403", "404", "network", "empty", "list", "null"],
+)  # fmt: skip
+def test_a_head_that_cannot_be_checked_leaves_out_its_set_only(broken, bad, monkeypatch, tmp_path, capsys):
+    """Nothing is decided about that set: no round starts on an unknown commit, and nobody is
+    blamed for it. The next scan tries again, and the other sets go on in this one."""
+    old, new = sha("a1"), sha("a2")
+    person = {"name": APP, "email": f"99+{APP}@users.noreply.github.com"}
+    text = "Keep the end\n\nBug-pipeline-set: functions 345\nBug-pipeline-round: 2"
+    user = {"login": APP, "id": 99}
+    commit = {
+        "commit": {"tree": {"sha": sha("e")}, "author": person, "committer": person, "message": text},
+        "parents": [{"sha": old}],
+    }  # fmt: skip
+    world = World()
+    world.runner = FakeGh({
+        ("GET", "users/biodatageeks-bug-pipeline%5Bbot%5D"): bad if broken == "users" else user,
+        ("GET", f"repos/biodatageeks/datafusion-bio-functions/commits/{new}"): bad if broken == "commits" else commit,
+    })  # fmt: skip
+    world.prs = {"functions": Pr(400, new), "polars-bio": Pr(600, sha("b1"))}
+    lost = replace(
+        new_set("functions", 345, "S", BASE, NOW),
+        round=2, started=None, prs={"functions": 400}, heads={"functions": old},
+    )  # fmt: skip
+    other = replace(
+        new_set("polars-bio", 7, "S", BASE, NOW),
+        round=2, started=None, prs={"polars-bio": 600}, heads={"polars-bio": sha("b1")},
+    )  # fmt: skip
+    saved, started = [], []
+    monkeypatch.setenv("PIPELINE_ENABLED", "true")
+    monkeypatch.delenv("FIXES_ENABLED", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(loop, "Reader", lambda *a: world)
+    monkeypatch.setattr(cli, "Sets", lambda **kw: SimpleNamespace(load_sets=lambda: [lost, other]))
+    monkeypatch.setattr(cli, "_update_sets", lambda env, change: saved.extend(change([lost, other])))
+    monkeypatch.setattr(cli, "start_workflow", lambda runner, file, inputs: started.append((file, inputs["number"])))
+    plan = tmp_path / "plan.json"
+    cli._sets(SimpleNamespace(plan=plan), SimpleNamespace(runner=world.runner, now=NOW))
+    assert saved[0] == lost and saved[1].started == NOW
+    assert started == [(loop.FIX, "7")] and json.loads(plan.read_text()) == []
+    assert "Left out functions 345: " in capsys.readouterr().out
 
 
 def test_a_run_that_ended_without_a_push_is_a_failed_round():

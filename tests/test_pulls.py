@@ -276,12 +276,18 @@ class World:
         out.write_text(git("diff", "--full-index", cwd=tree))
         return out
 
-    def push_as_somebody(self, repo, rev):
+    def push_as_somebody(self, repo, rev, message="by hand", who=None):
+        """A commit of a person on the branch. `who`: (name, email) as both author and committer."""
         tree = self.clone(repo, rev)
         (tree / "by-hand.txt").write_text("x\n")
         git("add", "--all", cwd=tree)
-        git("commit", "--quiet", "-m", "by hand", cwd=tree)
+        env = {}
+        if who:
+            env = {"GIT_AUTHOR_NAME": who[0], "GIT_AUTHOR_EMAIL": who[1],
+                   "GIT_COMMITTER_NAME": who[0], "GIT_COMMITTER_EMAIL": who[1]}  # fmt: skip
+        subprocess.run(["git", "commit", "--quiet", "-m", message], cwd=tree, check=True, env=git_env() | env)
         git("push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}", cwd=tree)
+        return git("rev-parse", "HEAD", cwd=tree).strip()
 
 
 @pytest.fixture
@@ -487,10 +493,142 @@ def test_a_repeated_call_for_the_same_round_pushes_and_opens_nothing(world):
 
 
 def test_an_own_commit_with_other_content_is_not_taken_for_this_round(world):
-    s, _, patches, _ = round_one(world)
+    """It is the push of an earlier run whose end was never recorded: the round pushes on top."""
+    s, _, patches, done = round_one(world)
     other = {r: world.patch(r, FIXES[r] | {"README.md": "x\n"}) for r in patches}
+    again = publish(world, s, answer(other), other)
+    for r in patches:
+        assert again.heads[r] != done.heads[r]
+        assert world.parents(r, again.heads[r]) == [done.heads[r]]
+        assert world.show(r, again.heads[r], "README.md") == "x\n"
+
+
+# --- a push that the set's record does not know (polars-bio#541) ---
+
+APP = (LOGIN, f"99+{LOGIN}@users.noreply.github.com")
+
+
+def test_a_retry_adopts_the_push_of_an_earlier_run_that_was_never_recorded(world):
+    """polars-bio#541: round 1 pushed and opened its PR, but its end was not recorded, so the
+    set still has no PR and no head. Three retries failed on that commit, and the set was
+    handed over. Once a maintainer lets it go on, the next run pushes on top of it."""
+    from bugpipe import loop
+    from bugpipe.sets import after, next_step
+
+    s = a_set(world)
+    first = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"])}
+    publish(world, s, answer(first), first)
+    lost = world.head("polars-bio")
+    assert len(world.hub.comments["polars-bio", 7]) == 1
+    # The record as the scan left it: no PR, no head, three runs that did not work.
+    stuck = replace(s, status="needs_human", stopped_in="fixing", attempts=3, started=None, hand_overs=1)
+    seen = replace(loop.neutral_facts(stuck), running=False, removed_by={"needs-human": "mwiewior"})
+    assert next_step(stuck, seen, CONFIG, NOW)[0] == "start_fix_round"
+    s = after(stuck, "start_fix_round", seen, CONFIG, NOW)
+    assert (s.round, s.prs, s.heads) == (1, {}, {})
+
+    retry = {"polars-bio": world.patch("polars-bio", FIXES["polars-bio"] | {"README.md": "retry\n"})}
+    done = publish(world, s, answer(retry), retry)
+    head = done.heads["polars-bio"]
+    assert head != lost and world.head("polars-bio") == head
+    assert world.parents("polars-bio", head) == [lost]  # on top: the PR keeps its history
+    assert world.show("polars-bio", head, "README.md") == "retry\n"
+    assert world.tree("polars-bio", head) != world.tree("polars-bio", lost)
+    assert done.prs == {"polars-bio": 100} and len(world.hub.pulls) == 1  # the PR of the first run
+    assert len(world.hub.comments["polars-bio", 7]) == 1  # the issue heard of the set once
+    assert world.record()["heads"] == {"polars-bio": head} and world.record()["complete"]
+
+
+def test_unrecorded_pushes_in_repos_that_pin_each_other_are_adopted_across_the_lockfile_stages(world):
+    """Each stage of the retry sees its own commit on top of the lost one, and pushes nothing twice."""
+    s, _, _, lost = round_one(world)
+    changes = {r: FIXES[r] | {"README.md": "retry\n"} for r in lost.heads}
+    retry = {r: world.patch(r, changes[r]) for r in lost.heads}
+    before = len(world.pushes())
+    done = publish(world, s, answer(retry), retry)  # `s`: the record never knew `lost`
+    assert world.pushes()[before:] == ["formats", "polars-bio"]
+    for r in lost.heads:
+        assert world.parents(r, done.heads[r]) == [lost.heads[r]]
+    assert f'rev = "{done.heads["formats"]}"' in world.show("polars-bio", done.heads["polars-bio"], "Cargo.toml")
+    assert done.prs == lost.prs
+
+
+@pytest.mark.parametrize(
+    "repos, changed", [(("formats", "polars-bio"), ()), (ORDER, ("polars-bio",))], ids=["disputes", "three-repos"]
+)
+def test_repos_that_pin_an_adopted_one_move_with_it(world, repos, changed):
+    """Round 2 pushed formats and was lost. Its retry leaves formats as the record has it, so
+    formats gets one more commit, and whoever pins formats must name that one."""
+    _, _, patches, done = round_one(world, repos)
+    s = replace(done, round=2)
+    newer = patches | {"formats": world.patch("formats", FIXES["formats"] | {"README.md": "lost\n"})}
+    with pytest.raises(NeedsLock):  # the run ended before its first lockfile
+        publish_set(world.pulls(), s, answer(newer), newer)
+    lost = world.head("formats")
+    assert lost != done.heads["formats"]
+    retry = patches | {r: world.patch(r, FIXES[r] | {"README.md": "retry\n"}) for r in changed}
+    again = publish(world, s, answer(retry), retry)
+    formats = again.heads["formats"]
+    assert world.parents("formats", formats) == [lost]
+    assert world.tree("formats", formats) == world.tree("formats", done.heads["formats"])
+    manifests = {"functions": "datafusion/bio-function-seq/Cargo.toml", "polars-bio": "Cargo.toml"}
+    for r in repos[1:]:
+        for path in (manifests[r], "Cargo.lock"):
+            text = world.show(r, again.heads[r], path)
+            assert formats in text and lost not in text and done.heads["formats"] not in text
+    if "functions" in repos:
+        assert again.heads["functions"] in world.show("polars-bio", again.heads["polars-bio"], "Cargo.toml")
+    before = len(world.pushes())
+    assert publish(world, s, answer(retry), retry) == again and len(world.pushes()) == before
+
+
+def test_the_same_content_as_the_unrecorded_push_is_not_pushed_again(world):
+    s, a, patches, lost = round_one(world)
+    before = len(world.pushes())
+    assert publish(world, s, a, patches).heads == lost.heads
+    assert len(world.pushes()) == before
+
+
+@pytest.mark.parametrize(
+    "who, message",
+    [
+        (None, "by hand\n\nBug-pipeline-set: polars-bio 7\nBug-pipeline-round: 1\n"),  # a person's trailers
+        (APP, "by hand"),  # the App's name, but no trailers of the set
+        (APP, "by hand\n\nBug-pipeline-set: polars-bio 8\nBug-pipeline-round: 1\n"),  # another set
+        (APP, "by hand\n\nBug-pipeline-set: polars-bio 7\nBug-pipeline-round: 2\n"),  # a later round
+        (APP, "by hand\n\nBug-pipeline-set: polars-bio 7\nBug-pipeline-round: \u00b2\n"),  # no number
+    ],
+)
+def test_a_commit_that_is_not_the_pipeline_s_own_still_stops_the_round(world, who, message):
+    patches = {r: world.patch(r, FIXES[r]) for r in ("formats", "polars-bio")}
+    moved = world.push_as_somebody("polars-bio", world.base["polars-bio"], message, who)
+    with pytest.raises(HeadMoved) as e:
+        publish_set(world.pulls(), a_set(world), answer(patches), patches)
+    assert (e.value.repo, e.value.found) == ("polars-bio", moved)
+    assert world.head("formats") is None and world.hub.writes == []
+
+
+def test_a_person_s_commit_on_top_of_an_unrecorded_push_still_stops_the_round(world):
+    s, _, patches, lost = round_one(world)
+    moved = world.push_as_somebody("polars-bio", lost.heads["polars-bio"])
+    writes, pushes = len(world.hub.writes), world.pushes()
+    other = {r: world.patch(r, FIXES[r] | {"README.md": "x\n"}) for r in patches}
+    with pytest.raises(HeadMoved) as e:
+        publish_set(world.pulls(), s, answer(other), other)
+    assert (e.value.repo, e.value.found) == ("polars-bio", moved)
+    assert world.head("polars-bio") == moved and world.head("formats") == lost.heads["formats"]
+    assert world.pushes() == pushes and len(world.hub.writes) == writes
+
+
+def test_a_branch_reset_to_an_older_own_commit_still_stops_the_round(world):
+    """Only commits on top of the recorded head are adopted, never a branch that went back."""
+    _, _, patches, done = round_one(world)
+    newer = FIXES["polars-bio"] | {"polars_bio/__init__.py": "newer\n"}
+    patches = patches | {"polars-bio": world.patch("polars-bio", newer)}
+    done2 = publish(world, replace(done, round=2), answer(patches), patches)
+    world.bare_git("polars-bio", "update-ref", f"refs/heads/{BRANCH}", done.heads["polars-bio"])
     with pytest.raises(HeadMoved):
-        publish(world, s, answer(other), other)
+        publish_set(world.pulls(), replace(done2, round=3), answer(patches), patches)
 
 
 def test_a_round_that_only_disputes_pushes_an_empty_commit(world):

@@ -11,6 +11,10 @@ order formats, functions, polars-bio, and raises NeedsLock at the first repo who
 missing. A repeated call finds the commits it pushed before, by their parent, their content
 and their trailers, and pushes nothing twice.
 
+A run may push and then end without its record, so the set does not know its commits. Those
+commits are the App's, with the trailers of the set: the next push adopts them, and pushes on
+top of them. Any other commit on the branch stops the round with HeadMoved.
+
 Command line, for the job with the key:
 
     python -m bugpipe.pulls push --set set.json --answer fix.json --patches <dir> \\
@@ -57,6 +61,9 @@ PR_MARKER = "<!-- bug-pipeline:pr -->"
 SET_TRAILER = "Bug-pipeline-set"
 ROUND_TRAILER = "Bug-pipeline-round"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
+# The most commits of the pipeline that a branch may have above the set's record. A run pushes
+# one to a repo, and after FAILURES_TO_GIVE_UP runs that failed, a person decides.
+_UNRECORDED = 10
 
 # Characters of Claude's texts.
 REASON_BUDGET = 3_000
@@ -116,6 +123,8 @@ class _Commit:
     tree: str
     parents: tuple[str, ...]
     message: str
+    author: tuple[str, str] = ("", "")  # name and e-mail
+    committer: tuple[str, str] = ("", "")
 
 
 class _Git:
@@ -185,7 +194,11 @@ class _Git:
         header, _, message = raw.partition("\n\n")
         fields = [line.split(" ", 1) for line in header.splitlines() if " " in line]
         tree = next(value for key, value in fields if key == "tree")
-        return _Commit(tree, tuple(value for key, value in fields if key == "parent"), message)
+        who = {key: _person(value) for key, value in fields if key in ("author", "committer")}
+        return _Commit(
+            tree, tuple(value for key, value in fields if key == "parent"), message,
+            who.get("author", ("", "")), who.get("committer", ("", "")),
+        )  # fmt: skip
 
     def build(self, start: str, patches: Sequence[bytes], refused: type[InvalidPatch] = InvalidPatch) -> str:
         """The tree of `start` with the patches."""
@@ -223,6 +236,12 @@ class _Git:
         lease = f"--force-with-lease=refs/heads/{name}:{expected or ''}"
         args = ("push", "--quiet", "--no-verify", lease, self.url, f"{commit}:refs/heads/{name}")
         return self._git(*args, check=False).returncode == 0
+
+
+def _person(value: str) -> tuple[str, str]:
+    """Name and e-mail of an author or committer line: "Name <e-mail> time zone"."""
+    m = re.fullmatch(r"(.*?) ?<([^<>]*)> \S+ \S+", value)
+    return (m[1], m[2]) if m else ("", "")
 
 
 class Pulls:
@@ -346,13 +365,14 @@ def publish_set(
     data = {r: patches[r].read_bytes() for r in repos}
     digest = patch_digest(data)  # what the proof must have tested
 
-    # Nobody else pushed: before anything is written.
-    found = {}
+    # Nobody else pushed: before anything is written. The commits above the record are the
+    # pipeline's own, pushed by a run whose end was not recorded (or by an earlier call).
+    found, unrecorded = {}, {}
     for r in repos:
         git = gh.git(r)
         found[r] = git.remote_head(name)
         git.fetch(s.base[r], s.heads.get(r), found[r])
-        _check_remote(git, s, r, found[r])
+        unrecorded[r] = _check_remote(git, s, r, found[r], gh.identity())
     # The patches, checked again as the write job did.
     trees = {}
     for r in repos:
@@ -371,8 +391,10 @@ def publish_set(
     moving: list[str] = []
     same = {r for r in repos if r in s.heads and not _changed(gh.git(r), trees[r], s.heads[r], _pinned(r, repos))}
     for r in repos:
-        if r not in same or r in replied or any(e in moving for e in _pinned(r, repos)):
-            moving.append(r)  # Codex looks again only at a new commit, so a reply moves too
+        # Codex looks again only at a new commit, so a reply moves too. An adopted repo gets
+        # another head than the record has, so those that pin it move with it.
+        if r not in same or r in replied or unrecorded[r] or any(e in moving for e in _pinned(r, repos)):
+            moving.append(r)
     if not moving:
         # Every round pushes, or the reviews would still be those of the last one. The last
         # repo, because no other one pins it.
@@ -381,8 +403,8 @@ def publish_set(
     prs, heads = dict(s.prs), dict(s.heads)
     for r in repos:
         git = gh.git(r)
-        earlier = found[r] if found[r] != s.heads.get(r) else None  # pushed by an earlier try
-        if r in moving or earlier:
+        earlier = found[r] if unrecorded[r] else None  # pushed by an earlier try or run
+        if r in moving:
             pins = {e: heads[e] for e in _pinned(r, repos)}
             tree = trees[r]
             if r in same and not any(e in moving for e in pins):
@@ -393,17 +415,16 @@ def publish_set(
                     _record(gh, done, digest, lock=r, pins=pins)
                     raise NeedsLock(r, pins, done)
                 tree = _with_lock(git, trees[r], s.base[r], data[r], locks[r].read_bytes(), pins)
-            parent = s.heads.get(r) or s.base[r]
-            if earlier:
-                had = git.commit_of(earlier)
-                if had.tree != tree or had.parents != (parent,):
-                    raise HeadMoved(r, earlier)
-                heads[r] = earlier
+            # On the branch as it is: the record's head, or the pipeline's commits above it.
+            parent = found[r] or s.base[r]
+            had = git.commit_of(earlier) if earlier else None
+            if had and had.tree == tree and _of_this_round(had.message, s):
+                heads[r] = earlier  # this round's content is there already
             else:
                 commit = git.commit(tree, parent, _message(s, answer.prs[r].title), *gh.identity())
-                if not git.push(commit, name, s.heads.get(r)):
+                if not git.push(commit, name, found[r]):
                     now = git.remote_head(name)
-                    if now != s.heads.get(r):
+                    if now != found[r]:
                         raise HeadMoved(r, now)
                     raise GitError(f"git push failed in {r}")
                 gh.pushed.append(r)
@@ -414,7 +435,8 @@ def publish_set(
         if s.round == 1:
             # As soon as the first PR is there: a round that stops later still told the issue.
             so_far = replace(s, prs=prs, heads=heads)
-            set_comment(gh, so_far, started_key(so_far), started_text(so_far, gh.config))
+            first = {e: unrecorded[e][-1] for e in repos if unrecorded[e] and e not in s.heads}
+            set_comment(gh, so_far, started_key(so_far, first), started_text(so_far, gh.config, first))
 
     done = replace(s, prs=prs, heads=heads)
     for r in repos:
@@ -438,16 +460,76 @@ def _of_this_round(message: str, s: FixSet) -> bool:
     return f"{SET_TRAILER}: {s.issue_repo} {s.number}" in lines and f"{ROUND_TRAILER}: {s.round}" in lines
 
 
-def _check_remote(git: _Git, s: FixSet, repo: str, found: str | None) -> None:
-    """The branch is where the pipeline left it, or has one commit of this round on top."""
-    expected = s.heads.get(repo)
-    if found == expected:
-        return
-    if found is not None:
-        had = git.commit_of(found)
-        if had.parents == (expected or s.base[repo],) and _of_this_round(had.message, s):
-            return  # its content is compared once it is known
-    raise HeadMoved(repo, found)
+def _of_this_set(had: _Commit, s: FixSet, app: tuple[str, str]) -> bool:
+    """Whether the pipeline made the commit for this set, in this round or an earlier one: the
+    App is its author and committer, and it has the set's trailers, as `_message` writes them."""
+    lines = had.message.splitlines()
+    rounds = [line.removeprefix(f"{ROUND_TRAILER}: ") for line in lines if line.startswith(f"{ROUND_TRAILER}: ")]
+    return (
+        had.author == app
+        and had.committer == app
+        and f"{SET_TRAILER}: {s.issue_repo} {s.number}" in lines
+        and len(rounds) == 1
+        and re.fullmatch(r"[0-9]{1,4}", rounds[0]) is not None
+        and 1 <= int(rounds[0]) <= s.round
+    )
+
+
+def _check_remote(git: _Git, s: FixSet, repo: str, found: str | None, app: tuple[str, str]) -> list[str]:
+    """The pipeline's commits above the set's record, the newest first. Raises HeadMoved
+    unless the branch is where the record has it, or has only such commits on top.
+
+    A run may push and end before its end is recorded (polars-bio#541): its commits are the
+    set's, and the round pushes on top of them. A commit of anybody else, below or above them,
+    stops the round, as does a branch that went back or was deleted.
+    """
+    if found == s.heads.get(repo):
+        return []
+
+    def read(sha: str) -> _Commit:
+        git.fetch(sha)
+        return git.commit_of(sha)
+
+    chain = own_commits(read, s, repo, found, app) if found else []
+    if not chain:
+        raise HeadMoved(repo, found)
+    return chain
+
+
+def own_commits(
+    read: Callable[[str], _Commit], s: FixSet, repo: str, found: str, app: tuple[str, str]
+) -> list[str]:
+    """The commits from `found` down to the set's record, the newest first, or none of them if
+    one is not the pipeline's own or if the record is not below. `app`: see Pulls.identity."""
+    expected = s.heads.get(repo) or s.base[repo]
+    chain: list[str] = []
+    at = found
+    while at != expected:
+        if len(chain) == _UNRECORDED:
+            return []
+        had = read(at)
+        if len(had.parents) != 1 or not _of_this_set(had, s, app):
+            return []
+        chain.append(at)
+        at = had.parents[0]
+    return chain
+
+
+def unrecorded(runner: Runner, config: Config, s: FixSet, repo: str, found: str) -> bool:
+    """Whether the pipeline pushed `found` on top of the set's record. For the scan, which has
+    no key and no git: the push checks it again before it pushes. Raises GhError if GitHub
+    does not answer, or not as expected: then the scan leaves out this set, and only this one."""
+
+    def read(sha: str) -> _Commit:
+        data = api(runner, "GET", f"repos/{config.repos[repo]}/commits/{sha}")
+        c = data["commit"]
+        author, committer = ((str(c[k]["name"]), str(c[k]["email"])) for k in ("author", "committer"))
+        return _Commit(c["tree"]["sha"], tuple(p["sha"] for p in data["parents"]), c["message"], author, committer)
+
+    try:
+        return bool(own_commits(read, s, repo, found, Pulls(config, config.app, runner).identity()))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise GhError(0, f"GET the commits above the record in {repo}", why="the answer has an unknown form") from None
 
 
 def _unpinned(text: str, repos: Sequence[str]) -> str:
@@ -730,16 +812,17 @@ def set_comment(gh: Pulls, s: FixSet, key: str, text: str) -> bool:
     return True
 
 
-def started_key(s: FixSet) -> str:
+def started_key(s: FixSet, first: Mapping[str, str] | None = None) -> str:
     """The key of the comment that a set started: its first commit in its lead repo, which is
-    new for every set, so that a later set for the same issue gets its own comment."""
+    new for every set, so that a later set for the same issue gets its own comment. `first`:
+    repo -> the oldest commit of an earlier run of round 1 that was never recorded."""
     lead = next(r for r in ORDER if r in s.heads)
-    return f"started-{s.heads[lead]}"
+    return f"started-{(first or {}).get(lead, s.heads[lead])}"
 
 
-def started_text(s: FixSet, config: Config) -> str:
+def started_text(s: FixSet, config: Config, first: Mapping[str, str] | None = None) -> str:
     return "\n\n".join([
-        set_marker(started_key(s)),
+        set_marker(started_key(s, first)),
         "An automatic fix for this issue has started. Its pull requests stay drafts while CI, "
         "the proof and two reviews run on them. Opened so far:",
         "\n".join(_pr_list(s, config)),

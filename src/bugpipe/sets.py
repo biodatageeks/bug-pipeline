@@ -126,6 +126,9 @@ class Facts:
     prs_merged: frozenset[str] = frozenset()  # repos whose PR was merged
     # A name in `approvers` set `accept:review` after the commits in `heads` were pushed.
     review_accepted: bool = False
+    # Repos where the pipeline itself pushed the commits above the set's record, in a run whose
+    # end was not recorded. Only read for a set that is fixing, or stopped while it was.
+    unrecorded: frozenset[str] = frozenset()
 
 
 def branch(s: FixSet) -> str:
@@ -349,7 +352,8 @@ def _decide(s: FixSet, f: Facts, config: Config, now: datetime) -> tuple[Step, s
     if gone:
         return "hand_over", f"the PR in {', '.join(gone)} was closed or merged"
     under_way = _under_way(s, f, now)
-    moved = _moved(s, f)
+    # The next fix run pushes on top of the pipeline's own commits (pulls.own_commits).
+    moved = [r for r in _moved(s, f) if not (s.status == "fixing" and r in f.unrecorded)]
     # A fix run pushes some time before it records the new heads. It never overwrites
     # a commit of a person, and the next scan after its end sees that commit.
     if moved and not (under_way and s.status == "fixing"):

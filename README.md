@@ -54,7 +54,7 @@ For a confirmed issue of size S or M, the job `sets` of `scan.yml` starts a set 
 2. `review.yml`: Claude reviews the PRs with tools that only read, and Codex is asked on each PR. The App answers Codex where Claude found its finding fixed, shows Claude's review on the first PR, and updates the evidence comment with the gates of that moment.
 3. The scan starts the next round while there are findings, a failed proof or failed CI. When all is green it marks the PRs as ready, which starts the full CI of polars-bio, and then tells the maintainer on the issue. A maintainer reviews and merges by hand. When the set ends (its PRs merged or closed, or its issue closed), the App deletes its branches, unless a PR is still open or somebody else pushed to them.
 
-A set that cannot go on gets `needs-human`, with one comment that says why: after 5 rounds, after 2 rounds without fewer findings, if the fix disputes all findings, if somebody else pushed, or if Claude gave up. See [docs/setup.md](docs/setup.md#fixes) for what a maintainer can do then.
+A set that cannot go on gets `needs-human`, with one comment that says why: after 5 rounds, after 2 rounds without fewer findings, if the fix disputes all findings, if somebody else pushed, or if Claude gave up. Commits that the pipeline pushed in a run whose end was not recorded do not count as somebody else's: the next round pushes on top of them. See [docs/setup.md](docs/setup.md#fixes) for what a maintainer can do then.
 
 Try a fix on an issue without pushing anything (the PRs are in the summary of the run):
 
