@@ -290,7 +290,7 @@
     "issue_repo": "polars-bio",
     "number": 538,
     "size": "M",
-    "status": "needs_human",
+    "status": "reviewing",
     "round": 5,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -303,12 +303,10 @@
     "heads": {
       "polars-bio": "8b58a682e39c4954be6827bbbaaf8d3087ac7415"
     },
-    "open_findings": [
-      1
-    ],
-    "updated": "2026-12-19T21:01:32.832916+00:00",
-    "started": null,
-    "attempts": 0,
+    "open_findings": [],
+    "updated": "2026-12-19T22:30:30.682669+00:00",
+    "started": "2026-12-19T22:30:30.682669+00:00",
+    "attempts": 1,
     "fix_starts": [
       "2026-12-19T10:40:28.684562+00:00",
       "2026-12-19T12:10:31.952963+00:00",
@@ -317,9 +315,11 @@
       "2026-12-19T19:30:27.550300+00:00"
     ],
     "blocked": [],
-    "codex_asked": [],
-    "resumed_round": 0,
-    "stopped_in": "reviewing",
+    "codex_asked": [
+      "2026-12-19T22:30:30.682669+00:00"
+    ],
+    "resumed_round": 5,
+    "stopped_in": null,
     "hand_overs": 1,
     "moved": {},
     "evidence": "passed",
