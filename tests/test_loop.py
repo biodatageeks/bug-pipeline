@@ -121,8 +121,8 @@ def test_a_new_set_needs_labels_that_rest_says_are_the_maintainer_s():
 # --- CI ---
 
 
-def check(name, status="completed", conclusion="success", started=NOW, app="github-actions"):
-    return CheckRun(7, name, app, status, conclusion, started)
+def check(name, status="completed", conclusion="success", started=NOW, app="github-actions", suite=0):
+    return CheckRun(7, name, app, status, conclusion, started, suite)
 
 
 def test_ci_takes_the_newest_run_of_each_check():
@@ -135,6 +135,48 @@ def test_ci_takes_the_newest_run_of_each_check():
     assert loop.ci_state(again) == ("passed", ())
     # Codex and other Apps review, they do not test.
     assert loop.ci_state([check("Codex", conclusion="failure", app="chatgpt-codex")]) == ("missing", ())
+
+
+def cancelled_run(suite=1):
+    """The jobs of polars-bio #548's run that GitHub cancelled, as a newer one replaced it."""
+    return [
+        check("changes", conclusion="cancelled", suite=suite),
+        check("linux_tests", conclusion="cancelled", suite=suite),  # its matrix was never made
+        check("ci-ok", conclusion="failure", suite=suite),  # sums up the jobs that were cancelled
+    ]
+
+
+def test_a_cancelled_run_does_not_count_once_a_newer_one_is_there():
+    newer = [
+        check("changes", started=NOW + MINUTE, suite=2),
+        check("linux_tests (x86_64, 3.14)", "in_progress", None, started=NOW + MINUTE, suite=2),
+    ]
+    for checks in (cancelled_run() + newer, newer + cancelled_run()):
+        assert loop.ci_state(checks) == ("running", ())
+        assert loop.ci_state(checks, NOW) == ("running", ())
+        assert loop.failed_runs(checks) == ()
+    done = [
+        newer[0],
+        check("linux_tests (x86_64, 3.14)", started=NOW + MINUTE, suite=2),
+        check("ci-ok", started=NOW + 2 * MINUTE, suite=2),
+    ]
+    assert loop.ci_state(cancelled_run() + done) == ("passed", ())
+    done[1] = check("linux_tests (x86_64, 3.14)", conclusion="failure", started=NOW + MINUTE, suite=2)
+    assert loop.ci_state(cancelled_run() + done) == ("failed", ("linux_tests (x86_64, 3.14)",))
+
+
+def test_a_cancelled_run_counts_if_nothing_replaced_it():
+    # A build that takes too long is cancelled as well, and then nothing else tells of it.
+    red = ("changes", "ci-ok", "linux_tests")
+    assert loop.ci_state(cancelled_run()) == ("failed", red)
+    # An older run, or one of another workflow, which has none of its jobs, replaces nothing.
+    assert loop.ci_state([*cancelled_run(2), check("changes", suite=1)])[0] == "failed"
+    assert loop.ci_state([*cancelled_run(), check("Analyze", suite=2)]) == ("failed", red)
+
+
+def test_a_run_that_failed_by_itself_still_counts_beside_a_newer_one():
+    old = [check("build", suite=1), check("lint", conclusion="failure", suite=1)]
+    assert loop.ci_state([*old, check("build", suite=2)]) == ("failed", ("lint",))
 
 
 def test_the_full_run_counts_only_after_the_pr_became_ready():

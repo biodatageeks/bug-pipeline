@@ -265,8 +265,9 @@ def failed_runs(checks: Sequence[CheckRun]) -> tuple[CheckRun, ...]:
 def ci_state(checks: Sequence[CheckRun], since: datetime | None = None) -> tuple[CiState, tuple[str, ...]]:
     """The state of CI from the check runs of a commit, and the names that failed.
 
-    For each name only the newest run counts, as a run started again replaces it. With
-    `since`, only runs that started after it.
+    For each name only the newest run counts, as a run started again replaces it, and nothing
+    of a run of CI that was cancelled for a newer one. With `since`, only runs that started
+    after it.
     """
     newest = _newest(checks, since)
     if not newest:
@@ -279,9 +280,29 @@ def ci_state(checks: Sequence[CheckRun], since: datetime | None = None) -> tuple
     return "passed", ()
 
 
+def without_replaced(checks: Sequence[CheckRun]) -> list[CheckRun]:
+    """The checks without those of a run of CI that GitHub cancelled for a newer one.
+
+    A push and an edit of the PR's text start two runs within a second. The cancelled one leaves
+    checks that the newer one may never replace by name: a red `ci-ok`, until the newer run
+    ends, and jobs whose matrix was never made. The newer run is one of the same workflow, so it
+    has a check of the same name. Without one, the cancelled run counts: nothing else tells of it.
+    """
+    names: dict[tuple[str, int], set[str]] = {}
+    for c in checks:
+        names.setdefault((c.app, c.suite), set()).add(c.name)
+    cancelled = {(c.app, c.suite) for c in checks if c.conclusion == "cancelled"}
+    replaced = {
+        (app, suite)
+        for app, suite in cancelled
+        if any(a == app and s > suite and names[a, s] & names[app, suite] for a, s in names)
+    }
+    return [c for c in checks if (c.app, c.suite) not in replaced]
+
+
 def _newest(checks: Sequence[CheckRun], since: datetime | None) -> dict[str, CheckRun]:
     newest: dict[str, CheckRun] = {}
-    for c in checks:
+    for c in without_replaced(checks):
         if c.app not in CI_APPS or since and (c.started is None or c.started < since):
             continue
         old = newest.get(c.name)

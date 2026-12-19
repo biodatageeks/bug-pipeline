@@ -742,14 +742,15 @@ def test_run_gh_uses_a_list_and_stdin(monkeypatch):
 def test_check_runs_have_the_job_id_and_the_log_is_text():
     path = f"{FORMATS}/commits/abc/check-runs?per_page=100"
     run = {"id": 99, "name": "build-test", "status": "completed", "conclusion": "failure",
-           "started_at": "2026-12-18T18:00:00Z", "app": {"slug": "github-actions"}}  # fmt: skip
+           "started_at": "2026-12-18T18:00:00Z", "app": {"slug": "github-actions"},
+           "check_suite": {"id": 1234}}  # fmt: skip
     log = f"{FORMATS}/actions/jobs/99/logs"
     hub, gh = github({
         ("GET", path): pages({"check_runs": [run]}),
         ("GET", log): subprocess.CompletedProcess(["gh"], 0, "2026-12-18T18:00:00Z error: x\n", ""),
     })  # fmt: skip
     (c,) = hub.check_runs("formats", "abc")
-    assert c.id == 99
+    assert (c.id, c.suite) == (99, 1234)
     assert hub.job_log("formats", c.id) == "2026-12-18T18:00:00Z error: x\n"
     (args,) = [a for m, p, a, _ in gh.calls if p == log]
     assert args == ["api", "--method", "GET", "--allow-escape-sequences", log]

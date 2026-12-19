@@ -369,6 +369,7 @@ class CheckRun:
     status: str  # queued, in_progress, completed, ...
     conclusion: str | None
     started: datetime | None
+    suite: int = 0  # its check suite: one for each run of a workflow, a newer one has a higher id
 
 
 @dataclass(frozen=True)
@@ -871,6 +872,7 @@ class GitHub:
                 status=c["status"],
                 conclusion=c.get("conclusion"),
                 started=datetime.fromisoformat(c["started_at"]) if c.get("started_at") else None,
+                suite=(c.get("check_suite") or {}).get("id") or 0,
             )
             for page in pages
             for c in page["check_runs"]
