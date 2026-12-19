@@ -115,8 +115,8 @@
     "issue_repo": "formats",
     "number": 301,
     "size": "S",
-    "status": "reviewing",
-    "round": 1,
+    "status": "fixing",
+    "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
       "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
@@ -129,11 +129,12 @@
       "formats": "b160f0345a71547eaf44925d084f32c4f60041c8"
     },
     "open_findings": [],
-    "updated": "2026-12-19T00:43:05.414994+00:00",
-    "started": null,
-    "attempts": 0,
+    "updated": "2026-12-19T00:50:24.570724+00:00",
+    "started": "2026-12-19T00:50:24.570724+00:00",
+    "attempts": 1,
     "fix_starts": [
-      "2026-12-18T23:30:25.740131+00:00"
+      "2026-12-18T23:30:25.740131+00:00",
+      "2026-12-19T00:50:24.570724+00:00"
     ],
     "blocked": [],
     "codex_asked": [],
@@ -149,8 +150,8 @@
     "issue_repo": "formats",
     "number": 302,
     "size": "M",
-    "status": "reviewing",
-    "round": 1,
+    "status": "fixing",
+    "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
       "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
@@ -163,11 +164,12 @@
       "formats": "058f733fef18af498c9994d1256063677b777022"
     },
     "open_findings": [],
-    "updated": "2026-12-19T00:46:13.281540+00:00",
-    "started": null,
-    "attempts": 0,
+    "updated": "2026-12-19T00:50:24.570724+00:00",
+    "started": "2026-12-19T00:50:24.570724+00:00",
+    "attempts": 1,
     "fix_starts": [
-      "2026-12-19T00:01:18.113962+00:00"
+      "2026-12-19T00:01:18.113962+00:00",
+      "2026-12-19T00:50:24.570724+00:00"
     ],
     "blocked": [],
     "codex_asked": [],
