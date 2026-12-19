@@ -253,7 +253,9 @@
     "number": 537,
     "reporter": "winternewt",
     "at": "2026-12-19T00:01:09.827026+00:00",
-    "status": "started"
+    "status": "done",
+    "kind": "feature",
+    "outcome": "feature_new"
   },
   {
     "repo": "polars-bio",
