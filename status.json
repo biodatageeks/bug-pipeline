@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-19T12:20:24+00:00",
+  "updated": "2026-12-19T12:30:22+00:00",
   "enabled": true,
   "today": {
     "used": 6,
@@ -12,7 +12,7 @@
       "confirmed": 4,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 0,
+      "waiting": 1,
       "bugs": {
         "confirmed": 4,
         "needs_info": 0,
@@ -87,6 +87,13 @@
     "XL": 0
   },
   "waiting": [
+    {
+      "repo": "polars-bio",
+      "number": 533,
+      "title": "[Feature]: x86_64 wheels that run on CPUs without AVX2 (import polars_bio dies\u2026",
+      "action": "decide",
+      "url": "https://github.com/biodatageeks/polars-bio/issues/533"
+    },
     {
       "repo": "formats",
       "number": 304,
