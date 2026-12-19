@@ -85,7 +85,7 @@
     "issue_repo": "formats",
     "number": 299,
     "size": "S",
-    "status": "ready",
+    "status": "closed",
     "round": 1,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -101,7 +101,7 @@
       "polars-bio": "476e84fddf360d7a4736e92323e331550216b5fd"
     },
     "open_findings": [],
-    "updated": "2026-12-19T00:11:31.068412+00:00",
+    "updated": "2026-12-19T19:47:50.900366+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -123,7 +123,7 @@
     "issue_repo": "formats",
     "number": 301,
     "size": "S",
-    "status": "ready",
+    "status": "closed",
     "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -139,7 +139,7 @@
       "polars-bio": "11e2a55141943cc6094e812c474021ce170ae9b5"
     },
     "open_findings": [],
-    "updated": "2026-12-19T05:21:30.760451+00:00",
+    "updated": "2026-12-19T19:47:50.900366+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -247,7 +247,7 @@
     "issue_repo": "functions",
     "number": 346,
     "size": "M",
-    "status": "ready",
+    "status": "closed",
     "round": 2,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -263,7 +263,7 @@
       "polars-bio": "f434132bab189f669db7b927f6df6c5861fb950d"
     },
     "open_findings": [],
-    "updated": "2026-12-19T14:43:34.546505+00:00",
+    "updated": "2026-12-19T19:47:50.900366+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
