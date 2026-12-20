@@ -22,7 +22,7 @@
       1,
       2
     ],
-    "updated": "2026-12-20T18:31:24.839674+00:00",
+    "updated": "2026-12-20T18:50:28.976011+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -56,10 +56,11 @@
     "approved_by": "mwiewior",
     "approved_at": "2026-12-20T18:18:26+00:00",
     "approvals": 1,
-    "queued": {
-      "functions": "2026-12-20T18:30:22.805663+00:00"
+    "merged": {
+      "functions": "65b1aaf7b203f30094f0960ab93628de2a8cd85e"
     },
     "reached": {
+      "merged functions": "2026-12-20T18:50:28.976011+00:00",
       "queued functions": "2026-12-20T18:31:24.839674+00:00",
       "approved": "2026-12-20T18:21:30.091907+00:00"
     }
