@@ -1,0 +1,16 @@
+[
+  {
+    "tag": "v1.17.3",
+    "status": "making",
+    "pr": null,
+    "head": null,
+    "merged": null,
+    "updated": "2026-12-20T07:50:23.637753+00:00",
+    "reason": "",
+    "stopping": false,
+    "started": "2026-12-20T07:50:23.637753+00:00",
+    "attempts": 1,
+    "release_asked": null,
+    "error": ""
+  }
+]
