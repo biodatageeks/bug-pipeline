@@ -22,7 +22,7 @@
       1,
       2
     ],
-    "updated": "2026-12-20T20:31:17.821270+00:00",
+    "updated": "2026-12-20T21:30:31.504187+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -57,7 +57,8 @@
     "approved_at": "2026-12-20T18:18:26+00:00",
     "approvals": 1,
     "merged": {
-      "functions": "65b1aaf7b203f30094f0960ab93628de2a8cd85e"
+      "functions": "65b1aaf7b203f30094f0960ab93628de2a8cd85e",
+      "polars-bio": "4693c49b8dd69eeb13b16bdb6c1207859539f812"
     },
     "tags": {
       "functions": "v0.27.6"
@@ -65,14 +66,12 @@
     "release_asked": {
       "functions": "2026-12-20T18:51:27.729559+00:00"
     },
-    "queued": {
-      "polars-bio": "2026-12-20T20:30:24.114400+00:00"
-    },
     "landed": {
       "polars-bio": "51969c7426895c6ce4a87309c7ddee09bef83a60"
     },
     "reached": {
       "merged functions": "2026-12-20T18:50:28.976011+00:00",
+      "merged polars-bio": "2026-12-20T21:30:31.504187+00:00",
       "released functions": "2026-12-20T19:00:27.044455+00:00",
       "landed polars-bio": "2026-12-20T20:20:30.953483+00:00",
       "queued polars-bio": "2026-12-20T20:31:17.821270+00:00",
