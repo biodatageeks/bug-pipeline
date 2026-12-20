@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-20T18:00:27+00:00",
+  "updated": "2026-12-20T18:20:29+00:00",
   "enabled": true,
   "today": {
     "used": 0,
@@ -12,7 +12,7 @@
       "confirmed": 4,
       "needs_info": 0,
       "fixing": 0,
-      "waiting": 1,
+      "waiting": 0,
       "bugs": {
         "confirmed": 4,
         "needs_info": 0,
@@ -86,15 +86,7 @@
     "L": 5,
     "XL": 0
   },
-  "waiting": [
-    {
-      "repo": "polars-bio",
-      "number": 538,
-      "title": "[Bug]: two polars-bio plans cannot run in one query (collect_all / join): \"Arro\u2026",
-      "action": "decide",
-      "url": "https://github.com/biodatageeks/polars-bio/issues/538"
-    }
-  ],
+  "waiting": [],
   "fixes": [],
   "fixes_limit": 3
 }
