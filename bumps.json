@@ -10,7 +10,7 @@
     "stopping": false,
     "started": null,
     "attempts": 0,
-    "release_asked": null,
+    "release_asked": "2026-12-20T08:21:32.959391+00:00",
     "error": ""
   }
 ]
