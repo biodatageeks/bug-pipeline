@@ -342,7 +342,7 @@
     "issue_repo": "polars-bio",
     "number": 538,
     "size": "M",
-    "status": "fixing",
+    "status": "reviewing",
     "round": 8,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -353,15 +353,15 @@
       "polars-bio": 548
     },
     "heads": {
-      "polars-bio": "5884843907222e6145d5ba26165c7f31b71e53a8"
+      "polars-bio": "4ef748811c792401c3eeb6c21066d6e1c8e94705"
     },
     "open_findings": [
       2,
       1
     ],
-    "updated": "2026-12-20T13:30:26.634562+00:00",
-    "started": "2026-12-20T13:30:26.634562+00:00",
-    "attempts": 1,
+    "updated": "2026-12-20T14:40:23.797075+00:00",
+    "started": null,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-19T10:40:28.684562+00:00",
       "2026-12-19T12:10:31.952963+00:00",
@@ -373,15 +373,13 @@
       "2026-12-20T13:30:26.634562+00:00"
     ],
     "blocked": [],
-    "codex_asked": [
-      "2026-12-20T13:10:29.850419+00:00"
-    ],
+    "codex_asked": [],
     "resumed_round": 5,
     "stopped_in": null,
     "hand_overs": 1,
     "moved": {},
     "evidence": "passed",
-    "fix_run": 50624393205,
+    "fix_run": 50631538780,
     "resolved": [
       "polars-bio PRRT_kwDONVKwjM7Ge0N9 8b58a682e39c4954be6827bbbaaf8d3087ac7415"
     ]
