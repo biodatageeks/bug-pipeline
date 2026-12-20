@@ -558,7 +558,7 @@ A refused file stops **all** sets, and no triage starts either. A revert of the 
    cd "$(mktemp -d)"
    gh api 'repos/biodatageeks/bug-pipeline/contents/sets.json?ref=state' --jq .sha > sha.txt
    gh api -H 'Accept: application/vnd.github.raw+json' 'repos/biodatageeks/bug-pipeline/contents/sets.json?ref=state' > before.json
-   jq 'map(del(.approved, .approved_by, .approved_at, .approvals, .merged, .tags, .queued, .release_asked, .landed, .land_problem, .reached, .land_error, .stopping, .updating, .conflicts, .release_seen, .release_done, .release_refused) | if .status == "landing" then .status = "ready" else . end | if .stopped_in == "landing" then .stopped_in = "ready" else . end)' before.json > after.json
+   jq 'map(del(.approved, .approved_by, .approved_at, .approvals, .merged, .tags, .queued, .release_asked, .landed, .land_problem, .reached, .land_error, .stopping, .updating, .conflicts, .push_refused, .release_seen, .release_done, .release_refused) | if .status == "landing" then .status = "ready" else . end | if .stopped_in == "landing" then .stopped_in = "ready" else . end)' before.json > after.json
    jq -c --slurpfile after after.json 'to_entries[] | select(.value != $after[0][.key]) | .value | [.issue_repo, .number, .status, .stopped_in]' before.json
    ```
 
