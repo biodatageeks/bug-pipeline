@@ -94,7 +94,7 @@
     "open_findings": [
       1
     ],
-    "updated": "2026-12-20T18:31:24.839674+00:00",
+    "updated": "2026-12-20T19:41:07.171814+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -127,10 +127,11 @@
     "approved_by": "mwiewior",
     "approved_at": "2026-12-20T18:17:54+00:00",
     "approvals": 1,
-    "queued": {
-      "polars-bio": "2026-12-20T18:30:22.805663+00:00"
+    "merged": {
+      "polars-bio": "189766e128562b8c7dbd2b60dc0c7116e71ecf6d"
     },
     "reached": {
+      "merged polars-bio": "2026-12-20T19:41:07.171814+00:00",
       "queued polars-bio": "2026-12-20T18:31:24.839674+00:00",
       "approved": "2026-12-20T18:21:30.091907+00:00"
     }
