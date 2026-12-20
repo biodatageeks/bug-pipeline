@@ -16,15 +16,15 @@
     },
     "heads": {
       "functions": "20eae5e1e77ef83b998481eaaf7a17919857846d",
-      "polars-bio": "91b0d1cf27d4244984df9185c47a2ecace736042"
+      "polars-bio": "51969c7426895c6ce4a87309c7ddee09bef83a60"
     },
     "open_findings": [
       1,
       2
     ],
-    "updated": "2026-12-20T19:00:27.044455+00:00",
-    "started": "2026-12-20T19:00:27.044455+00:00",
-    "attempts": 1,
+    "updated": "2026-12-20T20:11:21.308009+00:00",
+    "started": null,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-18T15:58:06.081584+00:00",
       "2026-12-18T17:30:25.032340+00:00",
@@ -64,6 +64,9 @@
     },
     "release_asked": {
       "functions": "2026-12-20T18:51:27.729559+00:00"
+    },
+    "landed": {
+      "polars-bio": "51969c7426895c6ce4a87309c7ddee09bef83a60"
     },
     "reached": {
       "landing run": "2026-12-20T19:00:27.044455+00:00",
