@@ -94,7 +94,7 @@
     "open_findings": [
       1
     ],
-    "updated": "2026-12-20T19:46:03.977390+00:00",
+    "updated": "2026-12-20T19:59:14.719325+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -134,7 +134,8 @@
       "merged polars-bio": "2026-12-20T19:41:07.171814+00:00",
       "queued polars-bio": "2026-12-20T18:31:24.839674+00:00",
       "approved": "2026-12-20T18:21:30.091907+00:00"
-    }
+    },
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "formats",
