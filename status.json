@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated": "2026-12-19T23:00:23+00:00",
+  "updated": "2026-12-20T00:00:30+00:00",
   "enabled": true,
   "today": {
-    "used": 7,
+    "used": 0,
     "limit": 15
   },
   "repos": {
