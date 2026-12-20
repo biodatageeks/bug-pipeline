@@ -3,8 +3,8 @@
     "issue_repo": "functions",
     "number": 345,
     "size": "M",
-    "status": "reviewing",
-    "round": 7,
+    "status": "fixing",
+    "round": 8,
     "base": {
       "polars-bio": "adabc1483140c83c74d10a3fc8a0c96f7887abf5",
       "formats": "23714b464c8e9512126ca4f77c4fec59f08a00f3",
@@ -18,9 +18,11 @@
       "functions": "fe11809a9636afdf05286ba6e6842fd5c932adda",
       "polars-bio": "4ab8910e898709027f9ff1a156bae186e7bb494a"
     },
-    "open_findings": [],
-    "updated": "2026-12-19T23:43:37.795639+00:00",
-    "started": null,
+    "open_findings": [
+      1
+    ],
+    "updated": "2026-12-20T00:00:30.922609+00:00",
+    "started": "2026-12-20T00:00:30.922609+00:00",
     "attempts": 1,
     "fix_starts": [
       "2026-12-18T15:58:06.081584+00:00",
@@ -29,7 +31,8 @@
       "2026-12-18T20:00:32.700024+00:00",
       "2026-12-18T21:20:30.669987+00:00",
       "2026-12-19T14:44:11.971703+00:00",
-      "2026-12-19T19:30:27.550300+00:00"
+      "2026-12-19T19:30:27.550300+00:00",
+      "2026-12-20T00:00:30.922609+00:00"
     ],
     "blocked": [],
     "codex_asked": [
@@ -47,8 +50,8 @@
     "issue_repo": "polars-bio",
     "number": 535,
     "size": "S",
-    "status": "needs_human",
-    "round": 5,
+    "status": "fixing",
+    "round": 6,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
       "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
@@ -60,9 +63,11 @@
     "heads": {
       "polars-bio": "a6c028051125f9cfc68ef28f2324f45bc550857d"
     },
-    "open_findings": [],
-    "updated": "2026-12-19T22:21:26.800589+00:00",
-    "started": null,
+    "open_findings": [
+      1
+    ],
+    "updated": "2026-12-20T00:00:30.922609+00:00",
+    "started": "2026-12-20T00:00:30.922609+00:00",
     "attempts": 1,
     "fix_starts": [
       "2026-12-18T21:00:34.951303+00:00",
@@ -72,14 +77,13 @@
       "2026-12-19T13:10:29.028704+00:00",
       "2026-12-19T14:44:11.971703+00:00",
       "2026-12-19T19:30:27.550300+00:00",
-      "2026-12-19T21:00:31.123621+00:00"
+      "2026-12-19T21:00:31.123621+00:00",
+      "2026-12-20T00:00:30.922609+00:00"
     ],
     "blocked": [],
-    "codex_asked": [
-      "2026-12-19T22:00:21.546163+00:00"
-    ],
-    "resumed_round": 0,
-    "stopped_in": "reviewing",
+    "codex_asked": [],
+    "resumed_round": 5,
+    "stopped_in": null,
     "hand_overs": 2,
     "moved": {},
     "evidence": "passed",
