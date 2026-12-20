@@ -22,7 +22,7 @@
       1,
       2
     ],
-    "updated": "2026-12-20T21:31:27.792909+00:00",
+    "updated": "2026-12-20T21:40:47.055436+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
@@ -79,7 +79,8 @@
       "asked functions": "2026-12-20T18:51:27.729559+00:00",
       "queued functions": "2026-12-20T18:31:24.839674+00:00",
       "approved": "2026-12-20T18:21:30.091907+00:00"
-    }
+    },
+    "release_seen": "0.38.0"
   },
   {
     "issue_repo": "polars-bio",
