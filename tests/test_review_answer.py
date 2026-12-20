@@ -69,12 +69,11 @@ def test_a_finding_that_is_closed(decision):
     assert parse(review(decisions=[decide("claude-101", decision)]), [OLD], round=2) == ()
 
 
-def test_only_its_own_blocking_findings_are_decided():
-    data = review(decisions=[decide("claude-101", "withdrawn")])
+def test_only_its_own_findings_are_decided():
+    data = review(decisions=[decide("claude-101", "withdrawn"), decide("claude-103", "withdrawn")])
     assert parse(data, [NOTE, OLD, CODEX], round=2) == ()
-    for other in (NOTE, CODEX):
-        refused(review(decisions=[decide("claude-101", "fixed"), decide(other.id, "fixed")]),
-                "may not decide", [OLD, other])
+    refused(review(decisions=[decide("claude-101", "fixed"), decide(CODEX.id, "fixed")]),
+            "may not decide", [OLD, CODEX])
 
 
 def test_every_finding_needs_one_decision():
@@ -108,8 +107,16 @@ def test_everything_that_was_decided_is_returned():
 
 
 def test_a_second_review_in_the_same_round_has_new_ids():
-    found = parse(review([NEW], [decide("claude-101", "open"), decide("claude-102", "open")]), [OLD, OLD_2, NOTE])
+    decisions = [decide("claude-101", "open"), decide("claude-102", "open"), decide("claude-103", "fixed")]
+    found = parse(review([NEW], decisions), [OLD, OLD_2, NOTE])
     assert [f.id for f in found] == ["claude-101", "claude-102", "claude-104"]
+
+
+def test_claude_decides_about_its_notes_too():
+    refused(review(), "no decision about claude-103", [NOTE])
+    assert parse(review(decisions=[decide("claude-103", "fixed")]), [NOTE], round=2) == ()
+    (left,) = parse(review(decisions=[decide("claude-103", "open", "It is still there.")]), [NOTE], round=2)
+    assert (left.id, left.severity) == ("claude-103", "note") and left.text.endswith("Still open: It is still there.")
 
 
 def test_two_values_with_one_name():

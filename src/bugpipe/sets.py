@@ -364,6 +364,8 @@ def after(
     s = replace(s, updated=now)
     if step in ("start_fix_round", "back_to_draft"):
         s = replace(s, updating=False)  # the round starts from the newest master too, if that is needed
+    if step == "back_to_draft" and s.status == "ready":
+        s = replace(s, resumed_round=s.round, open_findings=())  # it was green: all rounds again
     if step in ("start_fix_round", "back_to_draft") and s.status != "fixing":
         count = _open_findings(s, f)
         found = (*s.open_findings, count) if count else s.open_findings
@@ -672,6 +674,9 @@ def _decide(
     if s.status == "ready":
         if _stopped(f, config):
             return "wait", "the issue has the label needs-human"
+        if not f.review_accepted and _reviewed(f.claude, s.heads) and (count := len(f.claude.findings)):
+            # It became ready when notes did not count yet. Also if somebody has approved it since.
+            return "back_to_draft", f"{count} open finding{'s' if count > 1 else ''}"
         if f.approval in ("valid", "stranger", "too_early") and used_approval(s, f):
             return "refuse_approval", "approved:merge is from an approval that was used already"
         if f.approval == "valid":
@@ -825,16 +830,16 @@ def _codex_reviewed(s: FixSet, f: Facts, repo: str) -> bool:
     return repo in f.codex and _reviewed(f.codex[repo], {repo: s.heads[repo]})
 
 
-def _blocking(s: FixSet, f: Facts) -> list[Finding] | None:
-    """What must be fixed, or None if a review of the current commits is missing."""
+def _findings(s: FixSet, f: Facts) -> list[Finding] | None:
+    """What must be fixed, notes too, or None if a review of the current commits is missing."""
     if not _reviewed(f.claude, s.heads) or not all(_codex_reviewed(s, f, r) for r in s.prs):
         return None
     reviews = [f.claude, *(f.codex[repo] for repo in s.prs)]
-    return [finding for r in reviews for finding in r.findings if finding.severity != "note"]
+    return [finding for r in reviews for finding in r.findings]
 
 
 def _open_findings(s: FixSet, f: Facts) -> int | None:
-    found = _blocking(s, f)
+    found = _findings(s, f)
     return None if found is None else len(found)
 
 
@@ -843,7 +848,7 @@ def _only_disputed(s: FixSet, f: Facts) -> bool:
 
     Not in the round after which a person let the set go on: then the findings are to be fixed.
     """
-    found = _blocking(s, f)
+    found = _findings(s, f)
     return bool(found) and all(x.disputed for x in found) and s.round > s.resumed_round
 
 

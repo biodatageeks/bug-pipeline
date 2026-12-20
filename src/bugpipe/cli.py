@@ -1911,7 +1911,7 @@ def _review_check(args: argparse.Namespace, env: Env) -> None:
     review = rounds.check_review(s, _read_answer(args.answer), earlier)
     _write_json(args.out / "review.json", rounds.review_record(s, review))
     blocking = sum(f.severity == "blocking" for f in review.findings)
-    print(f"The review has {blocking} blocking findings.")
+    print(f"The review has {blocking} blocking findings and {len(review.findings) - blocking} notes.")
 
 
 def _review_gates(args: argparse.Namespace, env: Env) -> None:

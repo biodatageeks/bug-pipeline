@@ -1239,7 +1239,7 @@ def refused_text(s: FixSet, config: Config) -> str:
 
 def _open(s: FixSet, f: Facts) -> list[Finding]:
     reviews = [f.claude, *(f.codex.get(repo) for repo in s.prs)]
-    return [x for r in reviews if r for x in r.findings if x.severity != "note"]
+    return [x for r in reviews if r for x in r.findings]
 
 
 def close_text(s: FixSet, reason: str, fixed: bool = False) -> str:

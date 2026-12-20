@@ -13,14 +13,14 @@ class Finding:
     repo: str
     file: str
     line: int | None
-    severity: Literal["blocking", "note"]  # a note is shown, but keeps nothing from going on
+    severity: Literal["blocking", "note"]  # how bad it is. A set is ready only without either.
     text: str
     disputed: bool = False  # the fixer says that it is wrong, and only a person can decide
 
 
 @dataclass(frozen=True)
 class Review:
-    """A review that is done and has no blocking finding is green.
+    """A review that is done and has no finding, also no note, is green.
 
     So one that says it has findings, but whose findings cannot be read, is not "done".
     """

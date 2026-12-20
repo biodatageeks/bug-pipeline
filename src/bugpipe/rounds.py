@@ -226,11 +226,11 @@ def round_findings(r: Reader, s: FixSet, config: Config, now: datetime, temp: Pa
         return []
     seen = read_facts(r, replace(s, status="reviewing"), config, now)  # with Codex
     f = seen.facts
-    found = [x for x in f.claude.findings if x.severity == "blocking"] if seen.claude else []
+    found = list(f.claude.findings) if seen.claude else []
     for repo in ORDER:
         review = f.codex.get(repo)
         if review and review.status == "done" and review.commits.get(repo) == s.heads.get(repo):
-            found += [x for x in review.findings if x.severity == "blocking"]
+            found += review.findings
     items = [finding_item(x) for x in found]
     if s.evidence == "failed":
         # Also when the push stopped half way: then the proof did not count for what was pushed.

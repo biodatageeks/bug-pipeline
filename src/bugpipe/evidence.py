@@ -165,7 +165,7 @@ def _review(review: Review | None, heads: Mapping[str, str]) -> str:
         return "missing"
     current = all(review.commits.get(repo) == commit for repo, commit in heads.items())
     if review.status == "done" and current:
-        n = sum(f.severity != "note" for f in review.findings)
+        n = len(review.findings)
         return "no open findings" if n == 0 else f"{n} open finding{'s' if n > 1 else ''}"
     if review.status == "running" and current:
         return "running"

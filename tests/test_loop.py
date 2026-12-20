@@ -408,10 +408,12 @@ def writer(world):
     return w
 
 
-def stored_review(s, findings):
+def stored_review(s, findings, severity="blocking"):
+    if isinstance(findings, str):  # so many notes
+        findings, severity = int(findings), "note"
     found = [
         {"id": f"claude-{s.round}{i + 1:02d}", "repo": "functions", "file": "src/a.rs", "line": i,
-         "severity": "blocking", "text": "bad", "disputed": False}
+         "severity": severity, "text": "bad", "disputed": False}
         for i in range(findings)
     ]  # fmt: skip
     data = {
@@ -585,6 +587,19 @@ def test_a_set_from_its_start_to_ready():
     assert sim.the_set().status == "ready"
     assert comments_on_the_issue(world) == [loop.set_marker(comment_key(s, "announce_ready"))]
     assert "needs-human" not in world.labels_now
+
+
+def test_the_rounds_go_on_until_there_are_no_notes():
+    world = World()
+    sim = Sim(world, review_findings=["2", "1", 0])
+    sim.scan(new=[("functions", 345, "S")])
+    for _ in range(12):
+        sim.full_ci()
+        sim.scan()
+        if sim.the_set().status == "ready":
+            break
+    assert (sim.the_set().status, sim.the_set().round) == ("ready", 3)
+    assert sim.findings_given == [[], ["claude-101", "claude-102"], ["claude-201"]]
 
 
 def test_a_step_that_was_carried_out_but_not_recorded_is_not_done_twice():

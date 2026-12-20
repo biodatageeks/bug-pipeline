@@ -213,11 +213,16 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set(round=3, open_findings=(3, 3)), facts(codex=codex(2)), "start_fix_round", "2 open"),
         (fix_set(round=3, open_findings=(3, 2)), facts(codex=codex(2)), "start_fix_round", "2 open"),
         (fix_set(round=2, open_findings=(3,)), facts(codex=codex(3)), "start_fix_round", "3 open"),
-        (fix_set(), facts(claude=review(2, severity="note")), "mark_ready", "green"),
+        # Notes count like all others: the rounds go on until a review finds nothing.
+        (fix_set(), facts(claude=review(2, severity="note")), "start_fix_round", "2 open findings"),
+        (fix_set(round=5), facts(claude=review(1, severity="note")), "hand_over", "5 rounds"),
+        (fix_set(round=3, open_findings=(2, 2)), facts(claude=review(2, severity="note")), "hand_over", "2 rounds"),
+        (fix_set(), facts(claude=review(2, severity="note"), review_accepted=True), "mark_ready", "green"),
+        (fix_set("full_ci"), facts(claude=review(1, severity="note")), "back_to_draft", "1 open finding"),
         # Nobody but a person can decide about a finding of Codex that the fix disputes.
         (fix_set(), facts(codex=disputed()), "hand_over", "disputes"),
         (fix_set(round=5), facts(codex=disputed(2)), "hand_over", "disputes"),
-        (fix_set(), facts(codex=disputed(), claude=review(1, severity="note")), "hand_over", "disputes"),
+        (fix_set(), facts(codex=disputed(), claude=review(1, severity="note")), "start_fix_round", "2 open"),
         (fix_set(), facts(codex=disputed(1, others=1)), "start_fix_round", "2 open"),
         (fix_set(), facts(codex=disputed(), claude=review(1)), "start_fix_round", "2 open"),
         (fix_set(), facts(codex=disputed(), evidence="failed"), "start_fix_round", "evidence"),
@@ -251,6 +256,13 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set("full_ci", updated=NOW - 6 * HOUR), facts(claude=MISSING), "start_review", "Claude"),
         (fix_set("ready"), facts(), "wait", "merge"),
         (fix_set("ready", updated=NOW - 900 * HOUR), facts(), "wait", "merge"),
+        # It became ready when notes did not count. An approval does not make up for them.
+        (fix_set("ready"), facts(claude=review(1, severity="note")), "back_to_draft", "1 open finding"),
+        (fix_set("ready", round=9), facts(claude=review(2, severity="note"), approval="valid"), "back_to_draft", "2 open"),
+        (fix_set("ready"), facts(claude=review(1, severity="note"), review_accepted=True), "wait", "merge"),
+        (fix_set("ready"), facts(claude=review(1, severity="note"), issue_labels=NEEDS_HUMAN), "wait", "needs-human"),
+        (fix_set("ready"), facts(claude=review(1, severity="note", commits={"functions": "old"})), "wait", "merge"),
+        (fix_set("ready"), facts(claude=MISSING), "wait", "merge"),
         # Nothing moves and nobody was told.
         (fix_set(updated=NOW - 6 * HOUR), facts(ci=ci("missing")), "hand_over", "6 hours"),
         (fix_set(updated=NOW - 6 * HOUR), facts(evidence="missing"), "hand_over", "6 hours"),
@@ -355,6 +367,13 @@ def test_a_failed_full_ci_is_not_forgotten():
     assert next_step(s, facts(), CONFIG, NOW)[0] == "start_fix_round"
     s = after(s, "start_fix_round", facts(), NOW)
     assert (s.round, s.attempts) == (3, 1)
+
+
+def test_a_ready_set_with_notes_gets_all_its_rounds_again():
+    noted = facts(claude=review(2, severity="note"), codex={})
+    s = after(fix_set("ready", round=8, resumed_round=3, open_findings=(1,)), "back_to_draft", noted, NOW)
+    assert (s.status, s.round, s.resumed_round, s.open_findings) == ("fixing", 9, 8, ())
+    assert next_step(s, noted, CONFIG, NOW)[0] == "start_fix_round"
 
 
 def test_a_failed_full_ci_after_the_last_round_is_for_a_person():

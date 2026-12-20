@@ -60,7 +60,7 @@ def parse_review(
 
     `repos` are those of the set. `earlier` are the findings that were open after the last
     review, of both reviewers, and `said_fixed` the ids of those that the fixer says are fixed.
-    Claude must decide about each blocking finding of its own, and about each one of Codex that
+    Claude must decide about each finding of its own, also a note, and about each one of Codex that
     is said to be fixed. `round` is the round of the set and becomes a part of the new ids.
     """
     known = {f.id: f for f in earlier}
@@ -73,7 +73,7 @@ def parse_review(
 
     for name in CHECKS:
         _require_text(name, data["checks"][name]["why"])
-    own = [f for f in earlier if f.id.startswith("claude-") and f.severity == "blocking"]
+    own = [f for f in earlier if f.id.startswith("claude-")]
     codex = [f for f in earlier if f.id.startswith("codex-") and f.id in said_fixed]
     decisions = _decisions(data["decisions"], [f.id for f in own], [f.id for f in codex])
     still_open = [
