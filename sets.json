@@ -3,7 +3,7 @@
     "issue_repo": "functions",
     "number": 345,
     "size": "M",
-    "status": "ready",
+    "status": "landing",
     "round": 11,
     "base": {
       "polars-bio": "adabc1483140c83c74d10a3fc8a0c96f7887abf5",
@@ -22,9 +22,9 @@
       1,
       2
     ],
-    "updated": "2026-12-20T17:21:22.956194+00:00",
+    "updated": "2026-12-20T18:21:30.091907+00:00",
     "started": null,
-    "attempts": 1,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-18T15:58:06.081584+00:00",
       "2026-12-18T17:30:25.032340+00:00",
@@ -48,13 +48,23 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50635661013,
-    "resolved": []
+    "resolved": [],
+    "approved": {
+      "functions": "20eae5e1e77ef83b998481eaaf7a17919857846d",
+      "polars-bio": "91b0d1cf27d4244984df9185c47a2ecace736042"
+    },
+    "approved_by": "mwiewior",
+    "approved_at": "2026-12-20T18:18:26+00:00",
+    "approvals": 1,
+    "reached": {
+      "approved": "2026-12-20T18:21:30.091907+00:00"
+    }
   },
   {
     "issue_repo": "polars-bio",
     "number": 535,
     "size": "M",
-    "status": "ready",
+    "status": "landing",
     "round": 8,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -70,9 +80,9 @@
     "open_findings": [
       1
     ],
-    "updated": "2026-12-20T15:11:23.121725+00:00",
+    "updated": "2026-12-20T18:21:30.091907+00:00",
     "started": null,
-    "attempts": 1,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-18T21:00:34.951303+00:00",
       "2026-12-18T22:10:25.296068+00:00",
@@ -96,7 +106,16 @@
     "moved": {},
     "evidence": "passed",
     "fix_run": 50625400701,
-    "resolved": []
+    "resolved": [],
+    "approved": {
+      "polars-bio": "8d6052d05ec9961e41848b99e35c67830f9a9e46"
+    },
+    "approved_by": "mwiewior",
+    "approved_at": "2026-12-20T18:17:54+00:00",
+    "approvals": 1,
+    "reached": {
+      "approved": "2026-12-20T18:21:30.091907+00:00"
+    }
   },
   {
     "issue_repo": "formats",
