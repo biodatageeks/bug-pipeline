@@ -217,7 +217,7 @@
     "issue_repo": "formats",
     "number": 304,
     "size": "S",
-    "status": "reviewing",
+    "status": "full_ci",
     "round": 6,
     "base": {
       "polars-bio": "adabc1483140c83c74d10a3fc8a0c96f7887abf5",
@@ -236,7 +236,7 @@
       1,
       1
     ],
-    "updated": "2026-12-20T01:34:51.761964+00:00",
+    "updated": "2026-12-20T02:27:06.157500+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
