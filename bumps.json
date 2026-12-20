@@ -1,15 +1,15 @@
 [
   {
     "tag": "v1.17.3",
-    "status": "making",
-    "pr": null,
-    "head": null,
+    "status": "waiting",
+    "pr": 355,
+    "head": "5ffa35eb10253f72f4123353aa24facc4e0b5546",
     "merged": null,
-    "updated": "2026-12-20T07:50:23.637753+00:00",
+    "updated": "2026-12-20T07:51:56.373408+00:00",
     "reason": "",
     "stopping": false,
-    "started": "2026-12-20T07:50:23.637753+00:00",
-    "attempts": 1,
+    "started": null,
+    "attempts": 0,
     "release_asked": null,
     "error": ""
   }
