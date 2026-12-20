@@ -3,7 +3,7 @@
     "issue_repo": "functions",
     "number": 345,
     "size": "M",
-    "status": "reviewing",
+    "status": "full_ci",
     "round": 8,
     "base": {
       "polars-bio": "adabc1483140c83c74d10a3fc8a0c96f7887abf5",
@@ -21,7 +21,7 @@
     "open_findings": [
       1
     ],
-    "updated": "2026-12-20T01:23:39.872473+00:00",
+    "updated": "2026-12-20T02:11:22.610604+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
