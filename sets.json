@@ -342,7 +342,7 @@
     "issue_repo": "polars-bio",
     "number": 538,
     "size": "M",
-    "status": "reviewing",
+    "status": "needs_human",
     "round": 9,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -360,7 +360,7 @@
       1,
       1
     ],
-    "updated": "2026-12-20T16:24:42.405820+00:00",
+    "updated": "2026-12-20T17:01:40.378140+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
@@ -379,8 +379,8 @@
       "2026-12-20T16:20:27.765734+00:00"
     ],
     "resumed_round": 5,
-    "stopped_in": null,
-    "hand_overs": 1,
+    "stopped_in": "reviewing",
+    "hand_overs": 2,
     "moved": {},
     "evidence": "passed",
     "fix_run": 50642020310,
