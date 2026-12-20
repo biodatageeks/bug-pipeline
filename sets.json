@@ -3,8 +3,8 @@
     "issue_repo": "functions",
     "number": 345,
     "size": "M",
-    "status": "reviewing",
-    "round": 9,
+    "status": "fixing",
+    "round": 10,
     "base": {
       "polars-bio": "adabc1483140c83c74d10a3fc8a0c96f7887abf5",
       "formats": "23714b464c8e9512126ca4f77c4fec59f08a00f3",
@@ -18,9 +18,11 @@
       "functions": "0ba3baba69242f04072d2f6e87eeae6c15f5995d",
       "polars-bio": "267efb795fb955bb3b7ca3db37159be7632a4141"
     },
-    "open_findings": [],
-    "updated": "2026-12-20T12:23:25.262306+00:00",
-    "started": null,
+    "open_findings": [
+      1
+    ],
+    "updated": "2026-12-20T12:40:25.584321+00:00",
+    "started": "2026-12-20T12:40:25.584321+00:00",
     "attempts": 1,
     "fix_starts": [
       "2026-12-18T15:58:06.081584+00:00",
@@ -31,7 +33,8 @@
       "2026-12-19T14:44:11.971703+00:00",
       "2026-12-19T19:30:27.550300+00:00",
       "2026-12-20T00:00:30.922609+00:00",
-      "2026-12-20T11:00:28.733302+00:00"
+      "2026-12-20T11:00:28.733302+00:00",
+      "2026-12-20T12:40:25.584321+00:00"
     ],
     "blocked": [],
     "codex_asked": [
