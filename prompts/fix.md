@@ -29,7 +29,7 @@ If `case/set.json` has `"kind": "feature"`, the issue asks for something that is
 - Build what the request asks, along the plan in `case/judge.json`: `cause` and `fix` hold the triage's "What would change".
 - Each new test must fail because the feature is missing, and pass with it.
 - Document the new behaviour where the repo documents its API, such as docstrings and `docs/`.
-- Add only what was asked. A public API that the request asks for is allowed, and the rule on the public API under "Size" does not hold for it, but anything beyond the request needs a maintainer: leave it out, or give up.
+- Add only what was asked. Step 5 of "What to do" covers only the other entry points that the request names. A public API that the request asks for is allowed, and the rule on the public API under "Size" does not hold for it, but anything beyond the request needs a maintainer: leave it out, or give up.
 
 ## What to do
 

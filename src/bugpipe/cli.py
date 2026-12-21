@@ -1890,7 +1890,7 @@ def _review_inputs(args: argparse.Namespace, env: Env, r: "loop.Reader", hub: Gi
     for c in report["comments"]:
         c["body"] = rounds.lines(c["body"])
     _write_json(out / "case" / "issue.json", report)
-    _write_json(out / "case" / "set.json", {"repos": [x for x in loop.ORDER if x in s.prs], "size": s.size})
+    _write_json(out / "case" / "set.json", {"repos": [x for x in loop.ORDER if x in s.prs], "size": s.size, "kind": s.kind})
     if not s.fix_run:
         raise CommandError("the set has no fix run whose artifacts could be read")
     with tempfile.TemporaryDirectory() as temp:

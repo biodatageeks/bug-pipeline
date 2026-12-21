@@ -311,5 +311,7 @@ def test_the_review_prompt_explains_a_feature():
     text = " ".join((ROOT / "prompts/review.md").read_text().split())
     assert "## A feature request" in text
     assert '`"kind": "feature"`' in text and "`case/set.json`" in text
-    assert "A public API that the request asks for is allowed" in text
+    assert "a public API that the request asks for is allowed" in text
+    assert "replace the question of the same row" in text
+    assert "case/judge.json" not in text
     assert "anything beyond the request is a blocking finding" in text
