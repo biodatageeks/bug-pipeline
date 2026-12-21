@@ -111,3 +111,18 @@ def test_the_case_set_has_the_kind():
     base = {"polars-bio": "a" * 40}
     assert rounds.case_set(new_set("polars-bio", 1, "S", base, NOW, kind="feature"), [])["kind"] == "feature"
     assert rounds.case_set(new_set("polars-bio", 1, "S", base, NOW), [])["kind"] == "bug"
+
+
+@pytest.mark.parametrize(
+    "newest",
+    [(FEATURE_READ, {**JUDGE, "outcome": "reproduced"}), (READ, JUDGE)],
+    ids=["reproduced-feature", "bug"],
+)
+def test_a_feature_set_takes_only_the_newest_triage(triages, tmp_path, newest):
+    triages[1] = (FEATURE_READ, FEATURE_JUDGE)
+    runs_master[0][1] = "present"
+    triages[2] = newest
+    runs_master[0][2] = "present"
+    with pytest.raises(RustFeature):
+        _triage_files(env(), "polars-bio", 538, tmp_path, "feature")
+    assert not (tmp_path / "case").exists()

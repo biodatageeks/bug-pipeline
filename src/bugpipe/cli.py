@@ -1638,8 +1638,9 @@ def _triage_files(env: Env, repo: str, number: int, out: Path, kind: SetKind = "
         # so the proof reads the script as for a bug.
         outcome = json.loads(judge_raw)["outcome"]
         if kind == "feature":
+            # The newest triage that can be read decides: an older one must not prove the feature.
             if read.kind != "feature" or outcome != "feature_new" or not read.script:
-                continue
+                raise RustFeature(NOT_SHOWN_ON_MASTER)
             with tempfile.TemporaryDirectory() as temp:
                 got = "run-master" in artifact_names(env.runner, run)
                 if got:
