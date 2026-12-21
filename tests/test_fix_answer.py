@@ -418,3 +418,11 @@ def test_the_body_of_a_pr():
 def test_the_issue_of_a_pr_is_checked(issue):
     with pytest.raises(ValueError):
         render_pr_body(parse_fix(fix(), ALL, NONE), "formats", issue)
+
+
+def test_the_fix_prompt_explains_a_feature():
+    text = " ".join((ROOT / "prompts/fix.md").read_text().split())
+    assert "## A feature request" in text
+    assert '`"kind": "feature"`' in text and "`case/set.json`" in text
+    assert "A public API that the request asks for is allowed" in text
+    assert "anything beyond the request needs a maintainer" in text
