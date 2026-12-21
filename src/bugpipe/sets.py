@@ -60,6 +60,8 @@ PUSH_REFUSALS = {
 }
 
 Size = Literal["S", "M"]
+SetKind = Literal["bug", "feature"]
+APPROVE_FEATURE = "approved:feature"  # a maintainer lets the pipeline build a feature request
 SetStatus = Literal[
     "fixing",  # a fix round is under way, or must be started
     "reviewing",  # the PRs are drafts: short CI and the two reviews
@@ -158,6 +160,7 @@ class FixSet:
     release_seen: str = ""  # the newest version on PyPI that was looked at; it does not have the fix
     release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
     release_refused: datetime | None = None  # when GitHub refused first to close it; why: `land_error`
+    kind: SetKind = "bug"  # what the set is for; a feature request needs the label `approved:feature`
 
     def __post_init__(self) -> None:
         started = (self.started,) if self.started else ()
@@ -236,7 +239,12 @@ def comment_key(s: FixSet, step: Step, at: datetime | None = None) -> str:
 
 
 def new_set(
-    repo: IssueRepo, number: int, size: Size, base: Mapping[str, str], now: datetime
+    repo: IssueRepo,
+    number: int,
+    size: Size,
+    base: Mapping[str, str],
+    now: datetime,
+    kind: SetKind = "bug",
 ) -> FixSet:
     """A set whose first fix run is started now."""
     return FixSet(
@@ -253,6 +261,7 @@ def new_set(
         started=now,
         attempts=1,
         fix_starts=(now,),
+        kind=kind,
     )
 
 
@@ -885,15 +894,25 @@ def sets_to_start(
     )
     had_one = {(s.issue_repo, s.number) for s in sets}
     found = [
-        Found(i.repo, i.number, f"it is confirmed and has the size {size}")
+        Found(i.repo, i.number, _why(kind_of(i), size))
         for i in sorted(issues, key=lambda i: i.arrived)
         if (i.repo, i.number) not in had_one and (size := size_to_fix(i, config))
     ]
     return found[: max(0, slots)]
 
 
+def kind_of(issue: OpenIssue) -> SetKind:
+    """A confirmed issue is a bug, whatever else it has. Only without that, the label of a feature counts."""
+    return "feature" if "confirmed" not in issue.labels and APPROVE_FEATURE in issue.labels else "bug"
+
+
+def _why(kind: SetKind, size: Size) -> str:
+    what = "an approved feature request" if kind == "feature" else "confirmed"
+    return f"it is {what} and has the size {size}"
+
+
 def size_to_fix(issue: OpenIssue, config: Config) -> Size | None:
-    """The size of an issue that the pipeline may fix by itself, or None."""
+    """The size of an issue that the pipeline may fix or build by itself, or None."""
     if issue.is_locked or issue.fix_prs:
         return None
     # Other people can set and remove labels in these repositories too.
@@ -904,9 +923,21 @@ def size_to_fix(issue: OpenIssue, config: Config) -> Size | None:
         if _in_force(label, issue, trusted if own else set(config.approvers)):
             return None
     sizes = [label for label in issue.labels if label.startswith("size:")]
-    if "confirmed" not in issue.labels or sizes not in (["size:S"], ["size:M"]):
+    if sizes not in (["size:S"], ["size:M"]):
         return None
-    if not all(issue.labelled_by.get(label) in trusted for label in ("confirmed", *sizes)):
+    if kind_of(issue) == "feature":
+        # Like `confirmed`, `enhancement` and the size come from the App or a maintainer. The approval
+        # comes from a maintainer only: the App's own label never counts.
+        if "enhancement" not in issue.labels:
+            return None
+        if issue.labelled_by.get(APPROVE_FEATURE) not in config.approvers:
+            return None
+        needed = ("enhancement", *sizes)
+    elif "confirmed" in issue.labels:
+        needed = ("confirmed", *sizes)
+    else:
+        return None
+    if not all(issue.labelled_by.get(label) in trusted for label in needed):
         return None
     return "S" if sizes == ["size:S"] else "M"
 
@@ -944,14 +975,14 @@ class Sets(Record):
 
 def to_json(s: FixSet) -> dict[str, Any]:
     """One set as it is in sets.json, for example to pass it from one job to another."""
-    # Fields that came with landing or later are left out while they hold their default. That is no way
+    # Fields that came with landing or later, and `kind`, are left out while they hold their default. That is no way
     # back by itself: the first scan may note `release_seen` already, which stays for good. Code from
     # d5f8b38 on drops such fields when it reads them, and loses them when it saves. Code before that
     # refuses the file. For both see "Going back to an older version" in docs/setup.md.
     return {
         f.name: _plain(getattr(s, f.name))
         for f in fields(s)
-        if f.name not in _LANDING_FIELDS or getattr(s, f.name) != _default_of(f)
+        if f.name not in _OMITTED_AT_DEFAULT or getattr(s, f.name) != _default_of(f)
     }
 
 
@@ -966,6 +997,9 @@ _LANDING_FIELDS = frozenset({
     "reached", "land_error", "stopping", "updating", "conflicts", "push_refused",
     "release_seen", "release_done", "release_refused",
 })  # fmt: skip
+
+
+_OMITTED_AT_DEFAULT = _LANDING_FIELDS | {"kind"}  # a bug's JSON stays as it was before kinds
 
 
 def _default_of(f: Any) -> Any:
@@ -1078,6 +1112,7 @@ def _fix_set(item: Any) -> FixSet:
         release_seen=_string(item["release_seen"]),
         release_done=_bool(item["release_done"]),
         release_refused=None if item["release_refused"] is None else _time(item["release_refused"]),
+        kind=_one_of(get_args(SetKind), item["kind"]),
     )
     if s.release_seen and not RELEASE.fullmatch(s.release_seen):
         raise ValueError("a version has an unknown form")

@@ -1000,7 +1000,57 @@ def test_a_person_lets_a_set_with_a_dispute_go_on():
 
 
 def test_an_enhancement_with_a_size_is_not_fixed():
+    # without the approval of a maintainer, an enhancement gets no set
     assert module.size_to_fix(issue(labels=("enhancement", "size:S")), CONFIG) is None
+
+
+def feature(labels=("enhancement", "size:S", "approved:feature"), who="mary", **by):
+    """An issue whose approval label was set by `who`, the others by the App."""
+    made = issue(labels=labels)
+    labelled = {**made.labelled_by, "approved:feature": who, **by}
+    return replace(made, labelled_by=labelled)
+
+
+def test_an_approved_feature_gets_a_set():
+    i = feature()
+    assert module.size_to_fix(i, CONFIG) == "S"
+    assert module.kind_of(i) == "feature"
+    found = sets_to_start([i], [], CONFIG, NOW)
+    assert found[0].reason == "it is an approved feature request and has the size S"
+
+
+@pytest.mark.parametrize(
+    "i",
+    [
+        feature(who="alice"),  # the reporter
+        feature(who="pipeline[bot]"),  # the App's own label never counts
+        feature(labels=("enhancement", "size:S")),  # no approval
+        feature(labels=("enhancement", "size:L", "approved:feature")),
+        feature(labels=("size:S", "approved:feature")),  # no enhancement
+        feature(enhancement="alice"),  # enhancement set by the reporter
+    ],
+    ids=["reporter", "app", "missing", "size-L", "no-enhancement", "enhancement-by-reporter"],
+)
+def test_features_that_get_no_set(i):
+    assert module.size_to_fix(i, CONFIG) is None
+
+
+def test_a_confirmed_issue_is_a_bug_also_with_the_feature_label():
+    i = feature(labels=("confirmed", "size:M", "approved:feature", "enhancement"))
+    assert module.size_to_fix(i, CONFIG) == "M"
+    assert module.kind_of(i) == "bug"
+    assert sets_to_start([i], [], CONFIG, NOW)[0].reason == "it is confirmed and has the size M"
+
+
+def test_the_kind_is_kept_and_a_bug_has_none_in_json():
+    base = {"functions": "b1"}
+    feat = new_set("functions", 7, "S", base, NOW, kind="feature")
+    bug = new_set("functions", 8, "S", base, NOW)
+    assert module.to_json(feat)["kind"] == "feature"
+    assert "kind" not in module.to_json(bug)
+    assert module.from_json(module.to_json(feat)) == feat
+    assert module.from_json(module.to_json(bug)) == bug
+    assert module.from_json(module.to_json(bug)).kind == "bug"
 
 
 # --- the approval of the merge ---
