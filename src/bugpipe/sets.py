@@ -161,6 +161,10 @@ class FixSet:
     release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
     release_refused: datetime | None = None  # when GitHub refused first to close it; why: `land_error`
     kind: SetKind = "bug"  # what the set is for; a feature request needs the label `approved:feature`
+    # The ids of the findings that `open_findings` counts, round by round. Codex's keep theirs while
+    # the thread is open, and Claude's review keeps the id of one of its own that is still open. A
+    # record from before the ids were kept has fewer: the rounds without them count as progress.
+    open_ids: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
         started = (self.started,) if self.started else ()
@@ -374,13 +378,15 @@ def after(
     if step in ("start_fix_round", "back_to_draft"):
         s = replace(s, updating=False)  # the round starts from the newest master too, if that is needed
     if step == "back_to_draft" and s.status == "ready":
-        s = replace(s, resumed_round=s.round, open_findings=())  # it was green: all rounds again
+        s = replace(s, resumed_round=s.round, open_findings=(), open_ids=())  # it was green: all rounds again
     if step in ("start_fix_round", "back_to_draft") and s.status != "fixing":
-        count = _open_findings(s, f)
-        found = (*s.open_findings, count) if count else s.open_findings
-        if count == 0:  # nothing is less, so the next count is the first to compare with
-            found = ()
-        s = replace(s, status="fixing", round=s.round + 1, attempts=0, open_findings=found)
+        found = _findings(s, f)
+        if found:
+            ids = tuple(x.id for x in found)
+            s = replace(s, open_findings=(*s.open_findings, len(ids)), open_ids=(*s.open_ids, ids))
+        elif found is not None:  # none is open, so no finding can stay open from before
+            s = replace(s, open_findings=(), open_ids=())
+        s = replace(s, status="fixing", round=s.round + 1, attempts=0)
     if step in ("start_fix_round", "start_update", "start_review", "start_land"):
         s = replace(s, started=now, attempts=s.attempts + 1, push_refused="")
     match step:
@@ -510,6 +516,7 @@ def _resumed(s: FixSet, now: datetime) -> FixSet:
         # A round that is still to be done is the first of the new ones.
         resumed_round=s.round - 1 if status == "fixing" else s.round,
         open_findings=(),
+        open_ids=(),
         started=None,
         attempts=0,
         blocked=(),
@@ -724,8 +731,9 @@ def _decide(
             return _codex(s, f, late, now)
         if _only_disputed(s, f):
             return "hand_over", "the fix disputes all open findings, and only a person can decide"
-        if count := _open_findings(s, f):
-            return _fix(s, config, f"{count} open finding{'s' if count > 1 else ''}", count)
+        if found := _findings(s, f):
+            count = len(found)
+            return _fix(s, config, f"{count} open finding{'s' if count > 1 else ''}", [x.id for x in found])
     if waiting := [repo for repo in s.prs if ci.get(repo) != "passed"]:
         return "wait", f"CI has not finished in {', '.join(waiting)}"
     if f.evidence != "passed":
@@ -787,19 +795,20 @@ def _try(s: FixSet, step: Step, reason: str) -> tuple[Step, str]:
 
 
 def _fix(
-    s: FixSet, config: Config, reason: str, count: int | None = None
+    s: FixSet, config: Config, reason: str, found: Sequence[str] = ()
 ) -> tuple[Step, str]:
-    """Another round, if there may be one. `count`: the findings, if they are the reason."""
+    """Another round, if there may be one. `found`: the ids of the findings, if they are the reason.
+
+    No progress is a finding that is still open after the last `rounds_without_progress` rounds.
+    """
     reason += _where(s)
     if s.status == "full_ci":
         return "back_to_draft", reason  # the limits are checked before the round starts
     if s.round - s.resumed_round >= config.rounds:
         return "hand_over", f"not green after {config.rounds} rounds: {reason}"
     tries = config.rounds_without_progress
-    if count is not None and len(s.open_findings) >= tries:
-        before, *since = (*s.open_findings, count)[-tries - 1 :]
-        if min(since) >= before:
-            return "hand_over", f"no progress in {tries} rounds: {reason}"
+    if found and len(s.open_ids) >= tries and set(found).intersection(*s.open_ids[-tries:]):
+        return "hand_over", f"no progress in {tries} rounds: {reason}"
     return "start_fix_round", reason
 
 
@@ -845,11 +854,6 @@ def _findings(s: FixSet, f: Facts) -> list[Finding] | None:
         return None
     reviews = [f.claude, *(f.codex[repo] for repo in s.prs)]
     return [finding for r in reviews for finding in r.findings]
-
-
-def _open_findings(s: FixSet, f: Facts) -> int | None:
-    found = _findings(s, f)
-    return None if found is None else len(found)
 
 
 def _only_disputed(s: FixSet, f: Facts) -> bool:
@@ -975,8 +979,8 @@ class Sets(Record):
 
 def to_json(s: FixSet) -> dict[str, Any]:
     """One set as it is in sets.json, for example to pass it from one job to another."""
-    # Fields that came with landing or later, and `kind`, are left out while they hold their default. That is no way
-    # back by itself: the first scan may note `release_seen` already, which stays for good. Code from
+    # Fields that came with landing or later, `kind` and `open_ids`, are left out while they hold their default.
+    # That is no way back by itself: the first scan may note `release_seen` already, which stays for good. Code from
     # d5f8b38 on drops such fields when it reads them, and loses them when it saves. Code before that
     # refuses the file. For both see "Going back to an older version" in docs/setup.md.
     return {
@@ -999,7 +1003,8 @@ _LANDING_FIELDS = frozenset({
 })  # fmt: skip
 
 
-_OMITTED_AT_DEFAULT = _LANDING_FIELDS | {"kind"}  # a bug's JSON stays as it was before kinds
+# A bug's JSON stays as it was before kinds, and one without findings as before their ids.
+_OMITTED_AT_DEFAULT = _LANDING_FIELDS | {"kind", "open_ids"}
 
 
 def _default_of(f: Any) -> Any:
@@ -1113,6 +1118,7 @@ def _fix_set(item: Any) -> FixSet:
         release_done=_bool(item["release_done"]),
         release_refused=None if item["release_refused"] is None else _time(item["release_refused"]),
         kind=_one_of(get_args(SetKind), item["kind"]),
+        open_ids=tuple(tuple(_text(id) for id in _list(found)) for found in _list(item["open_ids"])),
     )
     if s.release_seen and not RELEASE.fullmatch(s.release_seen):
         raise ValueError("a version has an unknown form")

@@ -69,9 +69,15 @@ def fix_set(status="reviewing", **change):
     return replace(made, **change)
 
 
-def review(findings=0, commits=PUSHED, status="done", severity="blocking", by="claude"):
-    found = [Finding(f"{by}-{n}", "functions", "a.rs", 1, severity, "bad") for n in range(findings)]
+def review(findings=0, commits=PUSHED, status="done", severity="blocking", by="claude", first=0):
+    """`first`: the number of the first id. Claude's next review keeps the id of a finding that is still open."""
+    found = [Finding(f"{by}-{n}", "functions", "a.rs", 1, severity, "bad") for n in range(first, first + findings)]
     return Review(status, commits, tuple(found))
+
+
+def ids(by, n):
+    """The ids of the first `n` findings of `review` or `codex`."""
+    return tuple(f"{by}-{i}" for i in range(n))
 
 
 def codex(findings=0, commits=PUSHED, status="done"):
@@ -208,15 +214,29 @@ def started(ago, attempts=1, status="reviewing", **change):
         (fix_set(), facts(claude=review(2), codex=codex(1)), "start_fix_round", "3 open findings"),
         (fix_set(round=4), facts(claude=review(1)), "start_fix_round", "1 open finding"),
         (fix_set(round=5), facts(claude=review(1)), "hand_over", "5 rounds"),
-        (fix_set(round=3, open_findings=(3, 3)), facts(codex=codex(3)), "hand_over", "2 rounds"),
-        (fix_set(round=3, open_findings=(3, 5)), facts(codex=codex(4)), "hand_over", "2 rounds"),
-        (fix_set(round=3, open_findings=(3, 3)), facts(codex=codex(2)), "start_fix_round", "2 open"),
-        (fix_set(round=3, open_findings=(3, 2)), facts(codex=codex(2)), "start_fix_round", "2 open"),
-        (fix_set(round=2, open_findings=(3,)), facts(codex=codex(3)), "start_fix_round", "3 open"),
+        # No progress: a finding is still open after 2 more rounds. Fewer findings do not change that.
+        (fix_set(round=3, open_findings=(3, 3), open_ids=(ids("codex", 3),) * 2), facts(codex=codex(3)),
+         "hand_over", "no progress in 2 rounds: 3 open findings"),
+        (fix_set(round=3, open_findings=(3, 5), open_ids=(ids("codex", 3), ids("codex", 5))), facts(codex=codex(4)),
+         "hand_over", "2 rounds"),
+        (fix_set(round=3, open_findings=(3, 3), open_ids=(ids("codex", 3),) * 2), facts(codex=codex(1)),
+         "hand_over", "2 rounds"),
+        # Each of them was fixed once, in one round or the other.
+        (fix_set(round=3, open_findings=(3, 1), open_ids=(ids("codex", 3), ("codex-9",))), facts(codex=codex(1)),
+         "start_fix_round", "1 open"),
+        (fix_set(round=3, open_findings=(1, 1), open_ids=(("codex-0",), ("codex-9",))), facts(codex=codex(1)),
+         "start_fix_round", "1 open"),
+        (fix_set(round=2, open_findings=(3,), open_ids=(ids("codex", 3),)), facts(codex=codex(3)),
+         "start_fix_round", "3 open"),
+        # A record from before the ids were kept: what it counted is progress.
+        (fix_set(round=3, open_findings=(3, 3)), facts(codex=codex(3)), "start_fix_round", "3 open"),
+        (fix_set(round=4, open_findings=(3, 3, 3), open_ids=(ids("codex", 3),)), facts(codex=codex(3)),
+         "start_fix_round", "3 open"),
         # Notes count like all others: the rounds go on until a review finds nothing.
         (fix_set(), facts(claude=review(2, severity="note")), "start_fix_round", "2 open findings"),
         (fix_set(round=5), facts(claude=review(1, severity="note")), "hand_over", "5 rounds"),
-        (fix_set(round=3, open_findings=(2, 2)), facts(claude=review(2, severity="note")), "hand_over", "2 rounds"),
+        (fix_set(round=3, open_findings=(2, 2), open_ids=(ids("claude", 2),) * 2),
+         facts(claude=review(2, severity="note")), "hand_over", "2 rounds"),
         (fix_set(), facts(claude=review(2, severity="note"), review_accepted=True), "mark_ready", "green"),
         (fix_set("full_ci"), facts(claude=review(1, severity="note")), "back_to_draft", "1 open finding"),
         # Nobody but a person can decide about a finding of Codex that the fix disputes.
@@ -289,19 +309,73 @@ def test_removing_the_label_gives_five_more_rounds():
     bad = facts(claude=review(7))
     assert next_step(s, bad, CONFIG, NOW)[0] == "hand_over"
     s = after(s, "hand_over", bad, NOW)
-    for left in range(50, 45, -1):  # it falls in each round
-        bad = facts(claude=review(left))
+    for left in range(50, 45, -1):  # other findings in each round
+        bad = facts(claude=review(left, first=100 * left))
         assert next_step(s, bad, CONFIG, NOW)[0] == "start_fix_round"
         s = run_ended(after(s, "start_fix_round", bad, NOW), NOW, s.prs, s.heads)
     assert s.round == 10
     assert next_step(s, facts(claude=review(1)), CONFIG, NOW)[0] == "hand_over"
 
 
+def rounds_with(*reviews):
+    """A set through one round for each review of Claude, and the step after the last review."""
+    s = fix_set()
+    for found in reviews:
+        bad = facts(claude=found)
+        step, reason = next_step(s, bad, CONFIG, NOW)
+        if step != "start_fix_round":
+            return s, step, reason
+        s = run_ended(after(s, step, bad, NOW), NOW, s.prs, s.heads)
+    return s, "start_fix_round", reason
+
+
+def test_new_findings_each_round_are_progress():
+    # 1, 1 and 2 findings, but each round fixed the earlier ones: Claude's ids are new.
+    s, step, _ = rounds_with(review(1, first=101), review(1, first=201), review(2, first=301))
+    assert (step, s.round) == ("start_fix_round", 4)
+    assert s.open_ids == (("claude-101",), ("claude-201",), ("claude-301", "claude-302"))
+    assert s.open_findings == (1, 1, 2)
+    # The limit of rounds still stops it.
+    s, step, reason = rounds_with(*(review(1, first=100 * n + 1) for n in range(1, 7)))
+    assert (step, s.round) == ("hand_over", 5) and reason.startswith("not green after 5 rounds")
+
+
+def test_the_same_finding_open_for_two_rounds_hands_over():
+    # claude-101 is open after round 1, 2 and 3, while the others were fixed.
+    s, step, reason = rounds_with(review(2, first=101), review(1, first=101), review(2, first=201))
+    assert (step, s.round) == ("start_fix_round", 4)  # claude-101 was fixed in round 3
+    s, step, reason = rounds_with(review(2, first=101), review(1, first=101), review(1, first=101))
+    assert (step, s.round) == ("hand_over", 3) and reason == "no progress in 2 rounds: 1 open finding"
+    assert s.open_ids == (("claude-101", "claude-102"), ("claude-101",))
+    # A thread of Codex keeps its id across rounds too.
+    s = fix_set(round=3, open_findings=(1, 2), open_ids=(("codex-0",), ("codex-0", "claude-201")))
+    assert next_step(s, facts(codex=codex(1)), CONFIG, NOW)[0] == "hand_over"
+    assert next_step(s, facts(codex=codex(1), claude=review(1)), CONFIG, NOW)[0] == "hand_over"
+
+
+def test_the_ids_are_kept_and_dropped_with_the_counts():
+    bad = facts(claude=review(2, first=301))
+    s = after(fix_set(round=3, open_findings=(1, 1), open_ids=(("a",), ("b",))), "start_fix_round", bad, NOW)
+    assert (s.open_findings, s.open_ids) == ((1, 1, 2), (("a",), ("b",), ("claude-301", "claude-302")))
+    # Without both reviews, nothing is noted: a failed CI or proof is no finding.
+    one = dict(open_findings=(1,), open_ids=(("a",),))
+    s = after(fix_set(**one), "start_fix_round", facts(evidence="failed", codex={}), NOW)
+    assert (s.open_findings, s.open_ids) == ((1,), (("a",),))
+    # A round without findings starts again. So do a person who lets the set go on, and a ready set.
+    s = after(fix_set(**one), "start_fix_round", facts(ci=ci("failed")), NOW)
+    assert (s.open_findings, s.open_ids) == ((), ())
+    now_open = ((2,), (("claude-301", "claude-302"),))
+    s = after(fix_set("needs_human", stopped_in="reviewing", **one), "start_fix_round", bad, NOW)
+    assert (s.open_findings, s.open_ids) == now_open
+    s = after(fix_set("ready", **one), "back_to_draft", bad, NOW)
+    assert (s.open_findings, s.open_ids) == now_open
+
+
 def test_the_findings_before_a_person_let_the_set_go_on_do_not_count():
     bad = facts(claude=review(3))
-    s = after(fix_set(round=3, open_findings=(3, 3)), "hand_over", bad, NOW)
+    s = after(fix_set(round=3, open_findings=(3, 3), open_ids=(ids("claude", 3),) * 2), "hand_over", bad, NOW)
     s = after(s, "start_fix_round", bad, NOW)
-    assert (s.round, s.open_findings) == (4, (3,))
+    assert (s.round, s.open_findings, s.open_ids) == (4, (3,), (ids("claude", 3),))
 
 
 def test_a_first_round_that_failed_is_tried_again_as_the_first_round():
@@ -618,8 +692,15 @@ def test_a_set_that_nobody_changes_ends_with_a_word(status):
         assert 1 <= sum(said.values()) <= 1 + accepted and set(said.values()) == {1}, (said, same)
 
 
-@pytest.mark.parametrize("left, rounds", [(lambda n: 2, 3), (lambda n: 20 - n, 5)])
-def test_rounds_that_work_but_never_end_green(left, rounds):
+@pytest.mark.parametrize(
+    "left, first, rounds",
+    [
+        (lambda n: 2, lambda n: 0, 3),  # the same two stay open
+        (lambda n: 2, lambda n: 100 * n, 5),  # two new ones in each round
+        (lambda n: 20 - n, lambda n: 100 * n, 5),
+    ],
+)
+def test_rounds_that_work_but_never_end_green(left, first, rounds):
     def run(s, now):
         if s.status != "fixing" or not s.started:
             return s
@@ -628,7 +709,7 @@ def test_rounds_that_work_but_never_end_green(left, rounds):
     def seen(s):
         labels = NEEDS_HUMAN if s.status == "needs_human" else frozenset()
         return facts(
-            heads=s.heads, issue_labels=labels, claude=review(left(s.round), s.heads),
+            heads=s.heads, issue_labels=labels, claude=review(left(s.round), s.heads, first=first(s.round)),
             codex=codex(commits=s.heads),
         )
 
@@ -760,6 +841,7 @@ PUT = ("PUT", f"{REPO}/contents/sets.json")
 FULL = fix_set(
     "needs_human", stopped_in="full_ci", started=NOW, attempts=2, codex_asked=ASKED_TWICE,
     resumed_round=1, hand_overs=3, blocked=(NOW,), moved={"functions": "x"}, fix_starts=(NOW,), open_findings=(2, 1), round=3,
+    open_ids=(("claude-101", "codex-4309062972"), ("codex-4309062972",)),
 )
 
 
@@ -810,6 +892,10 @@ def changed(**change):
         changed(heads={"functions": 1, "polars-bio": "p1"}),
         changed(open_findings=[None]),
         changed(open_findings=3),
+        changed(open_ids="claude-101"),
+        changed(open_ids=["claude-101"]),
+        changed(open_ids=[["claude-101", 1]]),
+        changed(open_ids=[[""]]),
         changed(updated="2026-12-17T12:00:00"),
         changed(updated=None),
         changed(started="yesterday"),
@@ -836,6 +922,16 @@ def test_a_record_from_before_a_field_was_added():
         del old[0][name]
     loaded = Sets(runner=FakeGh({LOAD: file_json(json.dumps(old))})).load_sets()
     assert loaded == [new_set("formats", 2, "M", {}, NOW)]
+
+
+def test_a_record_from_before_the_ids_were_kept_counts_as_progress():
+    s = fix_set(round=3, open_findings=(3, 3))
+    item = module.to_json(s)
+    assert "open_ids" not in item  # omitted at its default, as the JSON was before
+    loaded = module.from_json(item)
+    assert loaded == s and loaded.open_ids == ()
+    assert next_step(loaded, facts(codex=codex(3)), CONFIG, NOW)[0] == "start_fix_round"
+    assert module.to_json(FULL)["open_ids"] == [["claude-101", "codex-4309062972"], ["codex-4309062972"]]
 
 
 def test_a_record_with_fields_of_a_newer_version():

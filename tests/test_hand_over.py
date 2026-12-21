@@ -23,6 +23,7 @@ from test_sets import (
     disputed,
     facts,
     fix_set,
+    ids,
     review,
     started,
 )
@@ -57,7 +58,7 @@ def handed(s, f):
         (fix_set(round=5), facts(evidence="failed"), False),
         (fix_set(round=5, conflicts=("polars-bio a.py",)), facts(), False),
         (fix_set("fixing", round=6), facts(claude=review(1)), False),
-        (fix_set(round=3, open_findings=(3, 3)), facts(codex=codex(3)), True),
+        (fix_set(round=3, open_findings=(3, 3), open_ids=(ids("codex", 3),) * 2), facts(codex=codex(3)), True),
         (fix_set(), facts(codex=disputed()), True),
         (fix_set(codex_asked=ASKED_TOO_LONG_AGO), facts(codex={}), True),
         (started(6 * HOUR, 3), facts(claude=MISSING), True),

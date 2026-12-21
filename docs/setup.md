@@ -121,6 +121,9 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
   and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.
 - Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 30 fix rounds a day.
+  No progress is a finding that is still open after 2 more rounds, also if others were fixed; new findings in each round
+  are progress. A finding of Codex keeps the id of its thread, and Claude's review keeps the id of its own that is still
+  open. This holds since 2026-12-21: rounds recorded before count as progress.
 - A set is ready only when the reviews have no finding left, also no note. This holds since 2026-12-20. A set that was
   ready before with notes goes back to draft by itself, with all its rounds. `accept:review` keeps the notes as they are.
   Bugs that were there before and are no part of the report are not findings: the review names them under `siblings`.

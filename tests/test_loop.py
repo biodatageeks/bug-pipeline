@@ -435,12 +435,14 @@ def writer(world):
 
 
 def stored_review(s, findings, severity="blocking"):
+    """`findings`: how many new ones, or a list of the ids of those that are still open."""
     if isinstance(findings, str):  # so many notes
         findings, severity = int(findings), "note"
+    ids = findings if isinstance(findings, list) else [f"claude-{s.round}{i + 1:02d}" for i in range(findings)]
     found = [
-        {"id": f"claude-{s.round}{i + 1:02d}", "repo": "functions", "file": "src/a.rs", "line": i,
+        {"id": id, "repo": "functions", "file": "src/a.rs", "line": i,
          "severity": severity, "text": "bad", "disputed": False}
-        for i in range(findings)
+        for i, id in enumerate(ids)
     ]  # fmt: skip
     data = {
         "issue_repo": s.issue_repo, "number": s.number, "round": s.round, "heads": dict(s.heads),
@@ -648,10 +650,13 @@ def test_a_step_that_was_carried_out_but_not_recorded_is_not_done_twice():
     assert sim.the_set().status == "ready"
 
 
+STILL_OPEN = ["claude-101", "claude-102"]  # the ids that Claude's review keeps for findings that stay open
+
+
 def test_a_set_without_progress_waits_for_the_maintainer():
-    """Two findings in each round: after round 3 there was no progress in 2 rounds."""
+    """The same two findings in each round: after round 3 there was no progress in 2 rounds."""
     world = World()
-    sim = Sim(world, review_findings=[2, 2, 2, 2])
+    sim = Sim(world, review_findings=[STILL_OPEN] * 4)
     sim.scan(new=[("functions", 345, "S")])
     for _ in range(8):
         sim.scan()
@@ -659,6 +664,7 @@ def test_a_set_without_progress_waits_for_the_maintainer():
             break
     s = sim.the_set()
     assert s.status == "needs_human" and s.round == 3 and s.open_findings == (2, 2)
+    assert s.open_ids == (tuple(STILL_OPEN),) * 2
     assert sim.steps[-1] == "hand_over"
     assert sim.steps.count("start_fix_round") == 2
     # needs-human on the issue and on the lead PR, and one comment that says why.
@@ -674,9 +680,25 @@ def test_a_set_without_progress_waits_for_the_maintainer():
     assert sim.steps[-3:] == ["wait"] * 3
 
 
+def test_new_findings_in_each_round_go_on_until_the_limit():
+    """Two findings in each round, but always other ones: only the limit of 5 rounds stops the set."""
+    world = World()
+    sim = Sim(world, review_findings=[2] * 5)
+    sim.scan(new=[("functions", 345, "S")])
+    for _ in range(20):
+        sim.scan()
+        if sim.the_set().status == "needs_human":
+            break
+    s = sim.the_set()
+    assert s.status == "needs_human" and s.round == 5 and s.open_findings == (2, 2, 2, 2)
+    assert sim.steps.count("start_fix_round") == 4
+    (text,) = [c.body for c in world.comments[("functions", 345)]]
+    assert "not green after 5 rounds" in text and "no progress" not in text
+
+
 def test_a_label_that_somebody_else_removed_is_put_back():
     world = World()
-    sim = Sim(world, review_findings=[2, 2, 2])
+    sim = Sim(world, review_findings=[STILL_OPEN] * 3)
     sim.scan(new=[("functions", 345, "S")])
     for _ in range(8):
         sim.scan()
@@ -691,7 +713,7 @@ def test_a_label_that_somebody_else_removed_is_put_back():
 
 def test_a_maintainer_lets_the_set_go_on_within_the_limit():
     world = World()
-    sim = Sim(world, review_findings=[2, 2, 2, 0])
+    sim = Sim(world, review_findings=[STILL_OPEN] * 3 + [0])
     sim.scan(new=[("functions", 345, "S")])
     for _ in range(8):
         sim.scan()
