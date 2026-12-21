@@ -26,6 +26,7 @@ WAITING_TEXT = (
     "off, the pipeline leaves the issue alone."
 )
 
+
 def waiting_text(kind: SetKind = "bug") -> str:
     """What the issue is told about the label: the same words for a feature, but for what is fixed."""
     if kind == "feature":

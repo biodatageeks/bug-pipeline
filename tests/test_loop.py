@@ -154,6 +154,11 @@ def test_the_feature_refusal_text():
         "The triage could not show on master that this feature is missing, so no automatic change "
         "could be proven. A maintainer can build it by hand, or re-run the triage."
     ) in own
+    assert (
+        "Once a new triage shows on master that the feature is missing, remove the label needs-human "
+        "and the change goes on. Removing it without a new triage gets the same answer again."
+    ) in own
+    assert "does not help" not in own
     rust = loop.refused_text(new_set("formats", 7, "S", base, NOW, kind="feature"), CONFIG)
     assert "does not fix feature requests in formats and functions" in rust
 

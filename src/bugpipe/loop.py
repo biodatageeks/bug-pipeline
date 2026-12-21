@@ -1235,7 +1235,8 @@ def refused_text(s: FixSet, config: Config) -> str:
             set_marker(comment_key(s, "hand_over")),
             "The triage could not show on master that this feature is missing, so no automatic change "
             "could be proven. A maintainer can build it by hand, or re-run the triage.",
-            "Removing the label needs-human does not help: the pipeline would refuse the issue again.",
+            "Once a new triage shows on master that the feature is missing, remove the label needs-human "
+            "and the change goes on. Removing it without a new triage gets the same answer again.",
             DISCLAIMER,
         ]) + "\n"  # fmt: skip
     return "\n\n".join([
@@ -1429,7 +1430,7 @@ def plan(
 
     `seen` has the facts that were read, with the version of the set they were read for. A
     set that has changed since is left for the next scan. `ended` has the runs that ended
-    without a record. `new` are issues that may get a set (repo, number, size), the oldest
+    without a record. `new` are issues that may get a set (repo, number, size, kind), the oldest
     first, with `base`, the newest commits. Without `landing`, no approval counts. Without
     `with_bump` nothing is decided about the bump. Pure: it changes nothing outside.
     """

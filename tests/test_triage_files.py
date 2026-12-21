@@ -93,6 +93,13 @@ def test_a_feature_set_refuses_a_triage_not_shown_on_master(triages, tmp_path, s
         _triage_files(env(), "polars-bio", 538, tmp_path, "feature")
 
 
+def test_a_feature_set_without_a_readable_triage_is_refused_once(triages, tmp_path):
+    with pytest.raises(RustFeature, match="did not show on master"):
+        _triage_files(env(), "polars-bio", 538, tmp_path, "feature")
+    with pytest.raises(CommandError, match="re-run the triage of polars-bio 538"):
+        _triage_files(env(), "polars-bio", 538, tmp_path)
+
+
 def test_a_feature_set_of_a_rust_repo_is_refused(triages, tmp_path):
     triages[1] = (FEATURE_READ, FEATURE_JUDGE)
     runs_master[0][1] = "present"

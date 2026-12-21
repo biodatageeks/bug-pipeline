@@ -33,12 +33,14 @@ class FakeSets:
 
 
 class FakeHub:
+    labels = ["confirmed", "size:S"]
+
     def __init__(self, *a, **k):
         pass
 
     def issue(self, repo, number):
         return SimpleNamespace(
-            is_moved=False, is_pull_request=False, is_open=True, is_locked=False, labels=["confirmed", "size:S"]
+            is_moved=False, is_pull_request=False, is_open=True, is_locked=False, labels=list(FakeHub.labels)
         )
 
 
@@ -221,3 +223,40 @@ def test_fix_tell_labels_and_comments(tmp_path, monkeypatch):
     assert "feature requests in formats and functions by itself yet" in text
     assert "by hand, or close the issue" in text
     assert "Ways on" not in text and "This happened in" not in text
+
+
+@pytest.mark.parametrize("labels, kind", [
+    (["enhancement", "size:S", "approved:feature"], "feature"),
+    (["enhancement", "size:S", "approved:feature", "confirmed"], "bug"),
+    (["confirmed", "size:S"], "bug"),
+])  # fmt: skip
+def test_a_manual_admit_gives_the_set_the_kind_of_the_issue(admit, monkeypatch, labels, kind):
+    monkeypatch.setattr(FakeHub, "labels", labels)
+    monkeypatch.setattr(
+        cli, "_fix_inputs", lambda args, *a: cli._write_json(args.out / "case" / "set.json", {"local": []})
+    )
+    code, found, _ = admit.run("polars-bio", "--manual")
+    assert code == 0 and found["start"] == "true"
+    (s,) = FakeSets.saved
+    assert s.kind == kind
+
+
+def test_fix_inputs_gives_the_kind_of_the_set_to_the_triage(tmp_path, monkeypatch):
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def triage(env, repo, number, out, kind="bug"):
+        seen.append(kind)
+        raise Stop
+
+    monkeypatch.setattr(cli, "_triage_files", triage)
+    monkeypatch.setattr(cli, "_report", lambda *a: json.dumps({"body": "", "comments": []}))
+    hub = SimpleNamespace(issue=lambda *a: None, comments=lambda *a: [])
+    args = SimpleNamespace(out=tmp_path / "input", repo="polars-bio", number=7, login="bot")
+    for kind in ("feature", "bug"):
+        s = new_set("polars-bio", 7, "S", BASE, NOW, kind=kind)
+        with pytest.raises(Stop):
+            cli._fix_inputs(args, cli.Env(runner=None, now=NOW, sleep=lambda x: None), None, hub, s, None, CONFIG)  # type: ignore[arg-type]
+    assert seen == ["feature", "bug"]

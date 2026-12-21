@@ -67,7 +67,7 @@ from bugpipe.scan import (
 )
 from bugpipe.evidence import put_evidence
 from bugpipe.pulls import GitError, Pulls
-from bugpipe.sets import PUSH_REFUSALS, FixSet, Sets, SetKind, comment_key, from_json, land_ended, stuck_sets, to_json
+from bugpipe.sets import PUSH_REFUSALS, FixSet, Sets, SetKind, comment_key, from_json, kind_of, land_ended, stuck_sets, to_json
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -1344,12 +1344,13 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
     loaded = Sets(runner=env.runner).load_sets()
     own = [s for s in loaded if (s.issue_repo, s.number) == (args.repo, args.number)]
     manual = args.manual or args.dry_run
+    kind = kind_of(issue)  # the kind of a set that a person starts
     if args.update:
         return _fix_update(args, env, r, config, loaded)
     base = None if own or not manual else {repo: r.newest(repo) for repo in ISSUE_REPOS}
     # First what Claude gets: if that fails, nothing is recorded.
     _, first = rounds.admit_fix(
-        loaded, args.repo, args.number, manual=manual, size=size, base=base, config=config, now=env.now
+        loaded, args.repo, args.number, manual=manual, size=size, base=base, config=config, now=env.now, kind=kind
     )
     if first.s is None:
         _output(start="false")
@@ -1374,7 +1375,8 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
 
         def change(sets: list[FixSet]) -> list[FixSet]:
             changed, decided = rounds.admit_fix(
-                sets, args.repo, args.number, manual=args.manual, size=size, base=base, config=config, now=env.now
+                sets, args.repo, args.number, manual=args.manual, size=size, base=base, config=config,
+                now=env.now, kind=kind,
             )
             found[:] = [decided]
             return changed
@@ -1615,8 +1617,9 @@ class RustFeature(CommandError):
 def _triage_files(env: Env, repo: str, number: int, out: Path, kind: SetKind = "bug") -> list[str]:
     """The verdict and script of the newest triage that has both. Returns the judged repos.
 
-    A feature set takes only a triage that judged the feature `feature_new` and whose script
-    ended `present` on master: that is the proof that the feature is missing."""
+    For a feature set the newest readable triage decides. It must have judged the feature
+    `feature_new`, and its script must have ended `present` on master: that is the proof that the
+    feature is missing. If no triage can be read, the set is refused like one that lacks the proof."""
     if kind == "feature" and repo in _RUST_REPOS:
         raise RustFeature(RUST_FEATURE)
     for run in finished_triages(env.runner, f"triage {repo} {number}", env.now - ARTIFACTS_KEPT)[:RUNS_TO_TRY]:
@@ -1660,6 +1663,8 @@ def _triage_files(env: Env, repo: str, number: int, out: Path, kind: SetKind = "
         (out / "read" / name).write_text(read.script, encoding="utf-8")
         _write_json(out / "meta" / "run.json", {"repeat": read.repeat, "crate": read.crate})
         return [str(x) for x in judge["repos"]]
+    if kind == "feature":
+        raise RustFeature(NOT_SHOWN_ON_MASTER)
     raise CommandError(
         f"there is no triage of this issue with a verdict and a script in today's format: re-run the triage of {repo} {number}"
     )

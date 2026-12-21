@@ -45,7 +45,7 @@ from bugpipe.patch import (
 from bugpipe.pulls import GitError, Pulls
 from bugpipe.review_answer import ClaudeReview, parse_review
 from bugpipe.reviews import Finding
-from bugpipe.sets import _FIXING, CODEX_ASK_AGAIN, FixSet, after, new_set, next_step, rounds_left, run_ended, to_json
+from bugpipe.sets import _FIXING, CODEX_ASK_AGAIN, FixSet, SetKind, after, new_set, next_step, rounds_left, run_ended, to_json
 from bugpipe.verdict import ISSUE_REPOS, InvalidAnswer, _load
 
 UPSTREAM = ("formats", "functions")
@@ -79,6 +79,7 @@ def admit_fix(
     config: Config,
     now: datetime,
     update: bool = False,
+    kind: SetKind = "bug",
 ) -> tuple[list[FixSet], Admitted]:
     """Whether a fix run may start, and the sets with its start recorded.
 
@@ -86,7 +87,7 @@ def admit_fix(
 
     The scan records a run before it starts it, so a run of the scan only checks that.
     A person's run is recorded here: in a set that exists a new round, or a new set.
-    `size` is the size label of the issue, `base` the newest commits.
+    `size` is the size label of the issue, `base` the newest commits, `kind` the kind of a new set.
     """
     s = _find(sets, repo, number)
     if update:
@@ -117,7 +118,7 @@ def admit_fix(
             return sets, Admitted(None, f"{config.sets_fixing} sets are in work already")
         if sum(x.status != "closed" for x in sets) >= config.sets_open:
             return sets, Admitted(None, f"{config.sets_open} sets are open already")
-        made = new_set(repo, number, size, base, now)  # type: ignore[arg-type]
+        made = new_set(repo, number, size, base, now, kind)  # type: ignore[arg-type]
         return [*sets, made], Admitted(made, "a new set, started by a person")
     changed = after(s, "start_fix_round", neutral_facts(s), config, now)
     return [changed if x is s else x for x in sets], Admitted(changed, "started by a person")

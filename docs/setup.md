@@ -123,10 +123,15 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
 - A feature request of size S or M gets a set too, if all of this holds: the issue has `enhancement` and `size:S` or
   `size:M`, set by the App or an approver, and no `confirmed` (an issue with `confirmed` is always a bug); and it has
   `approved:feature`, set by a name in `approvers`. The label of the App never counts. L and XL features get no set.
+  A set keeps the kind it started with. If an approved feature is later confirmed as a bug, the feature set keeps
+  refusing. A maintainer can then build it by hand, or close the issue's set.
 - **The proof of a feature.** A feature set starts only if the newest readable triage of the issue judged it
   `feature_new`, with a script, and that script ended `present` on master (exit 42: the feature is missing). Otherwise
   the set is handed over once (`needs-human`), with a comment that says the triage could not show on master that the
-  feature is missing, and no round runs. The limits are shared with bugs, the branch is `bugfix/<repo>-<number>`, and
+  feature is missing, and no round runs. The same holds if no triage can be read. The comment says that a maintainer
+  can build the feature by hand, or re-run the triage; once a new triage shows the feature missing on master, removing
+  `needs-human` lets the change go on, and without a new triage the answer is the same. A refused feature set
+  (`needs-human`, no PR) still counts toward `sets_open` until the issue is closed, the same as a refused Rust set. The limits are shared with bugs, the branch is `bugfix/<repo>-<number>`, and
   the prompts of the fix and the review have a section "A feature request".
 - Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 30 fix rounds a day.
   No progress is a finding that is still open after 2 more rounds, also if others were fixed; new findings in each round
@@ -139,7 +144,7 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
   names the ways on that help in that state: remove `needs-human` to let it go on (and what must change first, if it
   would only stop again), add `accept:review` to overrule the reviews of the current commits (only if nothing but the
   reviews holds it up), or close the PRs to end it. A label that somebody else removed is put back.
-- A feature request in formats or functions that triage found broken or fixed upstream gets no fix round: its script is
+- A feature set in formats or functions gets no fix round, whatever the triage found: its script is
   Rust, which a round cannot prove. `fix-admit` hands the issue over at once (`needs-human` and one comment, the job
   `refuse`, then `fix-refused` records it). If that fails, the set waits 6 hours and is tried again; no round is spent.
   Feature requests in polars-bio are fixed as before, if they have the proof above.
