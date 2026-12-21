@@ -389,8 +389,8 @@
     "issue_repo": "polars-bio",
     "number": 538,
     "size": "M",
-    "status": "full_ci",
-    "round": 13,
+    "status": "fixing",
+    "round": 14,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
       "formats": "97f821eddce27f48ff49bccd17200ccd64457178",
@@ -402,13 +402,10 @@
     "heads": {
       "polars-bio": "55bca661b368c8519762e7b3a128a8560695abbe"
     },
-    "open_findings": [
-      1,
-      1
-    ],
-    "updated": "2026-12-21T00:41:21.799935+00:00",
+    "open_findings": [],
+    "updated": "2026-12-21T01:11:06.487845+00:00",
     "started": null,
-    "attempts": 1,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-19T10:40:28.684562+00:00",
       "2026-12-19T12:10:31.952963+00:00",
