@@ -304,6 +304,9 @@ def test_the_prompt_asks_for_nothing_that_the_fixer_cannot_do():
     # Every finding starts a round, so one about the script's lockfile would never be settled.
     text = " ".join((ROOT / "prompts/review.md").read_text().split())
     assert "What changes in a `Cargo.lock` is no finding either" in text
+    # The fixer may not touch CHANGELOG.md (fix.md, patch.py), so a note asking for an entry
+    # could never close and would stop the set (the note on polars-bio #552, 2026-12-21).
+    assert "A missing or wrong entry in a `CHANGELOG.md`, and a version number, are no finding either" in text
     assert "every finding whose id starts with `claude-`, also a note" in text
 
 
