@@ -456,7 +456,7 @@
     "issue_repo": "polars-bio",
     "number": 534,
     "size": "M",
-    "status": "full_ci",
+    "status": "ready",
     "round": 3,
     "base": {
       "polars-bio": "c61ee33ed4e4506a3f880c1858c9a5536c0bc6a1",
@@ -473,7 +473,7 @@
       1,
       1
     ],
-    "updated": "2026-12-21T17:41:15.098924+00:00",
+    "updated": "2026-12-21T18:41:06.903406+00:00",
     "started": null,
     "attempts": 1,
     "fix_starts": [
