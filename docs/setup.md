@@ -45,7 +45,7 @@ other way round, see [Landing](#the-release-app).
 
 - Labels, the same in all three: `confirmed`, `needs-info`, `fixed-on-master`, `needs-human`, `pipeline:skip`,
   `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`. Also `accept:review` and
-  `approved:merge`, see [Landing](#the-labels).
+  `approved:merge` and `approved:feature`, see [Landing](#the-labels) and [Fixes](#fixes).
 - `master` is protected in all three: one approval, no force push, and only admins may push. In formats and functions
   the release App may push too. The [rulesets](#rulesets-and-the-merge-queue) replace this.
 - No workflow of the pipeline is stored there. Issues and new commits are found by `scan.yml` in this repository.
@@ -120,6 +120,14 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
 - The scan starts new sets only if `FIXES_ENABLED` and `PIPELINE_ENABLED` are both `true`, for issues with `confirmed`
   and one of `size:S` and `size:M`, set by the App or a maintainer. A maintainer can start `fix.yml` by hand at any time;
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.
+- A feature request of size S or M gets a set too, if all of this holds: the issue has `enhancement` and `size:S` or
+  `size:M`, set by the App or an approver, and no `confirmed` (an issue with `confirmed` is always a bug); and it has
+  `approved:feature`, set by a name in `approvers`. The label of the App never counts. L and XL features get no set.
+- **The proof of a feature.** A feature set starts only if the newest readable triage of the issue judged it
+  `feature_new`, with a script, and that script ended `present` on master (exit 42: the feature is missing). Otherwise
+  the set is handed over once (`needs-human`), with a comment that says the triage could not show on master that the
+  feature is missing, and no round runs. The limits are shared with bugs, the branch is `bugfix/<repo>-<number>`, and
+  the prompts of the fix and the review have a section "A feature request".
 - Limits (`config/pipeline.toml`): 3 sets in work, 8 open, 5 rounds, 2 rounds without progress, 30 fix rounds a day.
   No progress is a finding that is still open after 2 more rounds, also if others were fixed; new findings in each round
   are progress. A finding of Codex keeps the id of its thread, and Claude's review keeps the id of its own that is still
@@ -134,7 +142,7 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
 - A feature request in formats or functions that triage found broken or fixed upstream gets no fix round: its script is
   Rust, which a round cannot prove. `fix-admit` hands the issue over at once (`needs-human` and one comment, the job
   `refuse`, then `fix-refused` records it). If that fails, the set waits 6 hours and is tried again; no round is spent.
-  Feature requests in polars-bio are fixed as before.
+  Feature requests in polars-bio are fixed as before, if they have the proof above.
 - If Claude gives no answer, the run is tried again every 6 hours, and after 24 hours `scan.yml` opens the issue
   "Fixes are stuck" here.
 - When a set is ready, a maintainer merges its PRs by hand, in the order formats, functions, polars-bio, or lets the
@@ -278,6 +286,7 @@ approver in person: a label that was set through an App, also with the maintaine
 | Label | Where | What it does |
 | --- | --- | --- |
 | `approved:merge` | the first PR of a ready set, in the order formats, functions, polars-bio | Approves the merge of the whole set, at its newest commits. It must be newer than these commits. It does nothing while `LANDING_ENABLED` is not `true` |
+| `approved:feature` | the issue | Lets the pipeline build this feature request (size S or M), if triage also proved on master that the feature is missing, see [Fixes](#fixes). It does not approve a merge |
 | `accept:review` | the issue | Overrules the findings of Claude and Codex for the newest commits. It must be newer than these commits. CI and the proof must still be green. It does not approve the merge |
 
 If `approved:merge` on a ready set does not count, the App removes it, and a comment on that PR says why. If somebody
@@ -427,11 +436,12 @@ For maintainers. Do the steps in this order.
      --jq '.check_runs[] | "\(.name): \(.conclusion), \(.output.title)"'
    ```
 
-2. **The labels.** `approved:merge` is new, and `accept:review` was missing on 2026-12-19:
+2. **The labels.** `approved:merge` and `approved:feature` are new, and `accept:review` was missing on 2026-12-19:
 
    ```
    for repo in polars-bio datafusion-bio-formats datafusion-bio-functions; do
      gh label create approved:merge -R "biodatageeks/$repo" --description "An approver lets the pipeline merge this set"
+     gh label create approved:feature -R "biodatageeks/$repo" --description "A maintainer lets the pipeline build this feature request (size S or M)"
      gh label create accept:review -R "biodatageeks/$repo" --description "An approver overrules the reviews of this fix"
    done
    ```
@@ -530,6 +540,11 @@ for an approval:
 A refused file stops **all** sets, and no triage starts either. A revert of the merge of plan 3 gives code that has
 `d5f8b38`. So before the first approval such a revert works by itself, and after it as long as no set has `landing` in
 `status` or `stopped_in`.
+
+**Features.** A feature set has `kind` and, while a finding is open, `open_ids`; a bug set has neither in the file. Code
+from before the feature sets ignores `kind`, so it reads a feature set as a bug. The same code drops `open_ids` (code with `d5f8b38` or later; before it, the file is refused as
+above). Take `approved:feature` off open issues before you
+go back.
 
 **What is lost.** The first save of the older code removes the new fields from all sets, for good:
 
