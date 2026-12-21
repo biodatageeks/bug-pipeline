@@ -456,7 +456,7 @@
     "issue_repo": "polars-bio",
     "number": 534,
     "size": "M",
-    "status": "fixing",
+    "status": "reviewing",
     "round": 2,
     "base": {
       "polars-bio": "c61ee33ed4e4506a3f880c1858c9a5536c0bc6a1",
@@ -467,28 +467,26 @@
       "polars-bio": 552
     },
     "heads": {
-      "polars-bio": "3df1b0e03022d088779d579c1fb7f3657cce7bd4"
+      "polars-bio": "16d1be7b3242b5bdbccbd1f63ce24e3211ce8053"
     },
     "open_findings": [
       1
     ],
-    "updated": "2026-12-21T14:50:30.174365+00:00",
-    "started": "2026-12-21T14:50:30.174365+00:00",
-    "attempts": 1,
+    "updated": "2026-12-21T15:39:13.541270+00:00",
+    "started": null,
+    "attempts": 0,
     "fix_starts": [
       "2026-12-21T13:30:29.610157+00:00",
       "2026-12-21T14:50:30.174365+00:00"
     ],
     "blocked": [],
-    "codex_asked": [
-      "2026-12-21T14:30:23.655864+00:00"
-    ],
+    "codex_asked": [],
     "resumed_round": 0,
     "stopped_in": null,
     "hand_overs": 0,
     "moved": {},
     "evidence": "passed",
-    "fix_run": 50811610094,
+    "fix_run": 50826700664,
     "resolved": [],
     "kind": "feature",
     "open_ids": [
