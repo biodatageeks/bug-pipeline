@@ -3008,3 +3008,15 @@ def test_the_red_ci_ok_of_a_cancelled_run_is_not_the_answer_of_ci():
     assert loop.ci_ok_state([*cancelled_run(), *newer, check("ci-ok", suite=2)]) == "passed"
     assert loop.ci_ok_state(cancelled_run()) == "failed"
     assert loop.ci_ok_state([check("ci-ok"), check("benchmark", conclusion="failure")]) == "passed"
+
+
+def test_the_hand_over_and_the_close_say_change_for_a_feature_set():
+    s = replace(new_set("functions", 345, "S", BASE, NOW), status="reviewing", round=1)
+    feat = replace(s, kind="feature")
+    f = loop.neutral_facts(s)
+    assert "The automatic fix stopped" in loop.hand_over_text(s, "why", f, CONFIG)
+    assert "The automatic change stopped" in loop.hand_over_text(feat, "why", f, CONFIG)
+    assert "The automatic fix for this issue has ended" in loop.close_text(s, "why")
+    assert "The automatic change for this issue has ended" in loop.close_text(feat, "why")
+    assert "The fix is merged:" in loop.finish_text(s, f, CONFIG)
+    assert "The change is merged:" in loop.finish_text(feat, f, CONFIG)

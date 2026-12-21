@@ -1336,10 +1336,17 @@ def started_key(s: FixSet, first: Mapping[str, str] | None = None) -> str:
     return f"started-{(first or {}).get(lead, s.heads[lead])}"
 
 
+def change_word(s: FixSet) -> str:
+    """What the pipeline makes for the set, as the comments call it."""
+    return "change" if s.kind == "feature" else "fix"
+
+
 def started_text(s: FixSet, config: Config, first: Mapping[str, str] | None = None) -> str:
     return "\n\n".join([
         set_marker(started_key(s, first)),
-        "An automatic fix for this issue has started. Its pull requests stay drafts while CI, "
+        ("An automatic change for this feature request has started." if s.kind == "feature"
+         else "An automatic fix for this issue has started.")
+        + " Its pull requests stay drafts while CI, "
         "the proof and two reviews run on them. Opened so far:",
         "\n".join(_pr_list(s, config)),
         "This issue gets one more comment when they are ready for a maintainer, or when a person "
@@ -1359,7 +1366,7 @@ def ready_text(s: FixSet, config: Config, landing: bool = False) -> str:
     )
     return "\n\n".join([
         set_marker(comment_key(s, "announce_ready")),
-        "The automatic fix is ready for a maintainer. CI, the proof and both reviews are green "
+        f"The automatic {change_word(s)} is ready for a maintainer. CI, the proof and both reviews are green "
         "on the newest commits of these pull requests:",
         "\n".join(_pr_list(s, config)),
         ending,
@@ -1373,7 +1380,7 @@ def hand_over_text(
     """For the step `hand_over`. `moved`: repo -> the commit that somebody else pushed."""
     parts = [
         set_marker(comment_key(s, "hand_over")),
-        "The automatic fix stopped, and a maintainer has to decide how it goes on.",
+        f"The automatic {change_word(s)} stopped, and a maintainer has to decide how it goes on.",
         f"**Why:** {_claude(reason, 1_500)}",
     ]
     if listed := _pr_list(s, config):

@@ -14,7 +14,7 @@ from typing import Any, Literal, get_args
 from bugpipe.comment import DISCLAIMER
 from bugpipe.fix_answer import free_text
 from bugpipe.github import PIPELINE_REPO
-from bugpipe.sets import RELEASE, FixSet, from_json, to_json
+from bugpipe.sets import RELEASE, FixSet, SetKind, from_json, to_json
 
 FIXED = "fixed-on-master"
 PROJECT = "https://pypi.org/project/polars-bio"
@@ -25,6 +25,13 @@ WAITING_TEXT = (
     "release of polars-bio with the fix is on PyPI, and then the pipeline closes it. If somebody takes the label "
     "off, the pipeline leaves the issue alone."
 )
+
+def waiting_text(kind: SetKind = "bug") -> str:
+    """What the issue is told about the label: the same words for a feature, but for what is fixed."""
+    if kind == "feature":
+        return WAITING_TEXT.replace("it is fixed,", "it is done,").replace("with the fix", "with the change")
+    return WAITING_TEXT
+
 
 Step = Literal["close", "stop"]  # "stop": GitHub refuses to close the issue, so a person has to
 
@@ -127,16 +134,19 @@ def recorded(
 
 def comment(a: ReleaseAction) -> tuple[str, str]:
     """The key of the comment and its text, without the marker."""
+    feature = a.set.kind == "feature"
+    done = "The change" if feature else "The fix"
     there = f"polars-bio {a.version}, which is on PyPI: {PROJECT}/{a.version}/"
     if a.step == "close":
         parts = [
-            f"The fix is in {there}",
-            "So the pipeline closes this issue. If the bug is still there in that version, reopen the issue: the "
-            "pipeline does not close it again.",
+            f"{done} is in {there}",
+            "So the pipeline closes this issue. If "
+            + ("the feature still does not work" if feature else "the bug is still there")
+            + " in that version, reopen the issue: the pipeline does not close it again.",
         ]
     else:
         parts = [
-            f"The fix is in {there}",
+            f"{done} is in {there}",
             "But the pipeline could not close this issue for 6 hours, so a maintainer has to do it.",
             f"**Why:** this failed last: {free_text(a.set.land_error, 1_000)}. "
             f"The runs are in https://github.com/{PIPELINE_REPO}/actions/workflows/scan.yml",

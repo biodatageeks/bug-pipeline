@@ -79,7 +79,7 @@ from bugpipe.merge_checks import (
     wanted_reports,
 )
 from bugpipe.cargo_lock import NoIndex
-from bugpipe.pulls import GitError, InvalidLock, Pulls, PublishError, check_bump, ready_text, set_marker, unrecorded
+from bugpipe.pulls import GitError, InvalidLock, Pulls, PublishError, check_bump, ready_text, set_marker, unrecorded, change_word
 from bugpipe.release import FIXED, IssueState, ReleaseAction
 from bugpipe.repin import set_pins
 from bugpipe.reviews import Finding, Review
@@ -1126,7 +1126,7 @@ def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config, result: str
     `result`: that of the run of fix.yml that hands the set over, see `fix-tell`."""
     parts = [
         set_marker(comment_key(s, "hand_over")),
-        "The automatic fix stopped, and a maintainer has to decide how it goes on.",
+        f"The automatic {change_word(s)} stopped, and a maintainer has to decide how it goes on.",
         f"**Why:** {free_text(reason, 1_500)}",
     ]
     landing = s.status == "landing"
@@ -1200,10 +1200,10 @@ def finish_text(s: FixSet, f: Facts, config: Config) -> str:
     releases = [f"- {config.repos[r]} {tags[r]}" for r in UPSTREAM if r in s.prs and r in tags]
     return "\n\n".join(p for p in [
         set_marker(comment_key(s, "finish_landing")),
-        "The fix is merged:",
+        f"The {change_word(s)} is merged:",
         _pr_list(s, config, merged),
         "\n".join(["These releases have it:", *releases]) if releases else "",
-        release.WAITING_TEXT if f.issue_open else "",
+        release.waiting_text(s.kind) if f.issue_open else "",
         DISCLAIMER,
     ] if p) + "\n"  # fmt: skip
 
@@ -1256,8 +1256,8 @@ def close_text(s: FixSet, reason: str, fixed: bool = False) -> str:
     """`fixed`: the issue waits for a release now."""
     return "\n\n".join([
         set_marker(comment_key(s, "close")),
-        f"The automatic fix for this issue has ended: {free_text(reason, 500)}.",
-        *([release.WAITING_TEXT] if fixed else []),
+        f"The automatic {change_word(s)} for this issue has ended: {free_text(reason, 500)}.",
+        *([release.waiting_text(s.kind)] if fixed else []),
         DISCLAIMER,
     ]) + "\n"  # fmt: skip
 

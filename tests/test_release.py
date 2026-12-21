@@ -709,3 +709,13 @@ def test_what_github_refuses_is_recorded_by_the_commands(commands):
     c.world.clock += 7 * HOUR
     assert look(c.world, s, now=c.world.clock).actions[0].step == "stop"
     assert look(c.world, s, now=c.world.clock - 2 * HOUR).actions[0].step == "close"
+
+
+def test_the_release_comment_says_change_and_feature_for_a_feature_set():
+    bug = release.comment(CLOSE)[1]
+    feat = release.comment(replace(CLOSE, set=replace(CLOSE.set, kind="feature")))[1]
+    assert "The fix is in polars-bio 0.39.0" in bug and "If the bug is still there in that version, reopen" in bug
+    assert "The change is in polars-bio 0.39.0" in feat
+    assert "If the feature still does not work in that version, reopen the issue" in feat
+    stopped = replace(CLOSE, step="stop", set=replace(CLOSE.set, kind="feature", land_error="x"))
+    assert "The change is in polars-bio" in release.comment(stopped)[1]

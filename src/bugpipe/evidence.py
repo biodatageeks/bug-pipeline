@@ -258,7 +258,11 @@ def evidence(
         tags = " and ".join(f"{repo} {moved[repo]}" for repo in ORDER if repo in moved)
         head.append(f"Run again after the pins moved to {tags}.")
     if state == "passed":
-        head.append("**The proof holds**: the bug shows on the starting point, and not with the fix.")
+        head.append(
+            "**The proof holds**: the feature is missing on the starting point, and works with the change."
+            if s.kind == "feature"
+            else "**The proof holds**: the bug shows on the starting point, and not with the fix."
+        )
     elif state == "failed":
         lines = [f"- {plain(x, 500)[0]}" for x in found]
         head.append("\n".join(["**The proof does not hold.**", *lines]))

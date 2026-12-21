@@ -1076,3 +1076,23 @@ def test_a_push_that_stops_half_way_is_the_pipeline_s_and_the_next_round_pushes_
     done = publish(world, s, answer(again), again)
     assert done.round == 2 and world.parents("formats", done.heads["formats"]) == [first]
     assert done.prs == {"formats": 100, "polars-bio": 100}
+
+
+# --- texts for a feature set ---
+
+
+def _listed(kind):
+    s = new_set("polars-bio", 7, "M", {"polars-bio": "a" * 40, "formats": "b" * 40}, NOW, kind=kind)
+    return replace(s, prs={"polars-bio": 540}, heads={"polars-bio": "2" * 40})
+
+
+def test_the_comments_of_a_pull_request_say_feature_and_change_for_a_feature_set():
+    from bugpipe import pulls
+
+    bug, feat = _listed("bug"), _listed("feature")
+    assert "An automatic fix for this issue has started" in pulls.started_text(bug, CONFIG)
+    assert "An automatic change for this feature request has started" in pulls.started_text(feat, CONFIG)
+    assert "The automatic fix is ready for a maintainer" in pulls.ready_text(bug, CONFIG)
+    assert "The automatic change is ready for a maintainer" in pulls.ready_text(feat, CONFIG)
+    assert "The automatic fix stopped" in pulls.hand_over_text(bug, "why", CONFIG)
+    assert "The automatic change stopped" in pulls.hand_over_text(feat, "why", CONFIG)

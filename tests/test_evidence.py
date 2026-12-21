@@ -270,3 +270,10 @@ def test_the_command_does_not_count_a_proof_of_other_patches(tmp_path):
             "--runs", str(tmp_path / "runs"), "--run-url", URL, "--login", CONFIG.app]  # fmt: skip
     assert main(args, hub) == 0
     assert "**There is no proof for these commits.**" in hub.comments["formats", 12][0]["body"]
+
+
+def test_the_headline_of_a_feature_set_says_feature():
+    bug = render(proof())
+    feat = evidence(replace(a_set(), kind="feature"), proof(), pending(a_set()), URL, CONFIG.repos, patches=DIGEST)
+    assert "**The proof holds**: the bug shows on the starting point, and not with the fix." in bug
+    assert "**The proof holds**: the feature is missing on the starting point, and works with the change." in feat
