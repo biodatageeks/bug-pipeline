@@ -129,7 +129,33 @@ def test_a_new_set_needs_labels_that_rest_says_are_the_maintainer_s():
     world.events = LabelEvents({"confirmed": APP, "size:S": f"mary via {REQUEST_APP}"}, {}, {})
     assert loop.new_candidates(world, [issue], [], CONFIG, NOW) == []
     world.events = LabelEvents({"confirmed": APP, "size:S": "mary"}, {}, {})
-    assert loop.new_candidates(world, [issue], [], CONFIG, NOW) == [("functions", 345, "S")]
+    assert loop.new_candidates(world, [issue], [], CONFIG, NOW) == [("functions", 345, "S", "bug")]
+
+
+def test_an_approved_feature_starts_a_set_of_kind_feature():
+    issue = OpenIssue(
+        "polars-bio", 77, "reporter", NOW - timedelta(days=1), frozenset({"enhancement", "size:S", "approved:feature"}),
+        labelled_by={"enhancement": APP, "size:S": "mary", "approved:feature": "mary"},
+    )  # fmt: skip
+    world = World()
+    world.events = LabelEvents({"enhancement": APP, "size:S": "mary", "approved:feature": "mary"}, {}, {})
+    new = loop.new_candidates(world, [issue], [], CONFIG, NOW)
+    assert new == [("polars-bio", 77, "S", "feature")]
+    planned = loop.plan([], {}, {}, CONFIG, NOW, new, BASE)
+    assert [s.kind for s in planned.sets] == ["feature"]
+    assert [x.file for x in planned.starts] == [loop.FIX]
+    assert planned.lines[-1].endswith("a new set of size S (feature).")
+
+
+def test_the_feature_refusal_text():
+    base = {"polars-bio": "a" * 40, "formats": "b" * 40}
+    own = loop.refused_text(new_set("polars-bio", 7, "S", base, NOW, kind="feature"), CONFIG)
+    assert (
+        "The triage could not show on master that this feature is missing, so no automatic change "
+        "could be proven. A maintainer can build it by hand, or re-run the triage."
+    ) in own
+    rust = loop.refused_text(new_set("formats", 7, "S", base, NOW, kind="feature"), CONFIG)
+    assert "does not fix feature requests in formats and functions" in rust
 
 
 # --- CI ---
@@ -456,6 +482,7 @@ class Sim:
             if found:
                 ended[s.issue_repo, s.number] = found
             seen[s.issue_repo, s.number] = (s, facts)
+        new = [x if len(x) == 4 else (*x, "bug") for x in new]
         planned = loop.plan(self.sets, seen, ended, CONFIG, self.clock, new, BASE if new else None)
         self.sets = planned.sets
         said = [line.split(": ", 1)[1] for line in planned.lines]

@@ -266,7 +266,7 @@ def case_set(s: FixSet, judged: Sequence[str]) -> dict[str, Any]:
     """case/set.json: one file for both prompts."""
     repos = [r for r in ORDER if r in s.prs] or [r for r in ORDER if r in judged] or [s.issue_repo]
     marked = [dict(zip(("repo", "file"), x.split(" ", 1), strict=True)) for x in s.conflicts]
-    return {"repos": repos, "size": s.size, "local": local_repos(s, judged)} | ({"conflicts": marked} if marked else {})
+    return {"repos": repos, "size": s.size, "kind": s.kind, "local": local_repos(s, judged)} | ({"conflicts": marked} if marked else {})
 
 
 def judge_file(raw: str) -> dict[str, Any]:

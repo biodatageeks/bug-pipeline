@@ -90,12 +90,14 @@ from bugpipe.sets import (
     CiState,
     Facts,
     FixSet,
+    SetKind,
     Step,
     after,
     branch,
     comment_key,
     ends_fixed,
     from_json,
+    kind_of,
     land_ended,
     new_set,
     next_step,
@@ -1227,7 +1229,15 @@ def refusal_text(s: FixSet, f: Facts, config: Config) -> str:
 
 
 def refused_text(s: FixSet, config: Config) -> str:
-    """The comment for a feature request of formats or functions: no round was run."""
+    """The comment for a feature request that no round can prove: no round was run."""
+    if s.kind == "feature" and s.issue_repo == "polars-bio":
+        return "\n\n".join([
+            set_marker(comment_key(s, "hand_over")),
+            "The triage could not show on master that this feature is missing, so no automatic change "
+            "could be proven. A maintainer can build it by hand, or re-run the triage.",
+            "Removing the label needs-human does not help: the pipeline would refuse the issue again.",
+            DISCLAIMER,
+        ]) + "\n"  # fmt: skip
     return "\n\n".join([
         set_marker(comment_key(s, "hand_over")),
         "The pipeline does not fix feature requests in formats and functions by itself yet, so it "
@@ -1410,7 +1420,7 @@ def plan(
     ended: Mapping[tuple[str, int], Ended],
     config: Config,
     now: datetime,
-    new: Sequence[tuple[str, int, str]] = (),
+    new: Sequence[tuple[str, int, str, SetKind]] = (),
     base: Mapping[str, str] | None = None,
     landing: bool = False,
     with_bump: BumpSeen | None = None,
@@ -1532,15 +1542,15 @@ def plan(
         pair = (after_bump, with_bump.facts) if with_bump and after_bump else None
         _ask_for_releases(out, seen, idle, config, now, pair)
     out.sets.sort(key=lambda s: places[_key(s)])
-    for repo, number, size in new:
+    for repo, number, size, kind in new:
         if base is None:
             break
-        made = new_set(repo, number, size, base, now)
+        made = new_set(repo, number, size, base, now, kind)
         if not _may_start(out.sets, config, now):
             break
         out.sets.append(made)
         out.starts.append(Start(FIX, {"repo": repo, "number": str(number), "dry_run": "false"}))
-        out.lines.append(f"{repo} {number}: a new set of size {size}.")
+        out.lines.append(f"{repo} {number}: a new set of size {size}{' (feature)' if kind == 'feature' else ''}.")
     return out
 
 
@@ -1615,7 +1625,7 @@ def _may_start(sets: list[FixSet], config: Config, now: datetime) -> bool:
 
 def new_candidates(
     r: Reader, issues: list[OpenIssue], sets: list[FixSet], config: Config, now: datetime
-) -> list[tuple[str, int, str]]:
+) -> list[tuple[str, int, str, SetKind]]:
     """The issues that may get a set now, after their labels were read with REST.
 
     GraphQL does not tell a label of the Codex request App from one of the maintainer. An
@@ -1638,7 +1648,7 @@ def new_candidates(
         if size is None:
             print(f"Left out {issue.repo} {issue.number}: a label was set or removed by somebody else.")
             continue
-        found.append((issue.repo, issue.number, size))
+        found.append((issue.repo, issue.number, size, kind_of(checked)))
     return found
 
 

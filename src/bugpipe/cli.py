@@ -67,7 +67,7 @@ from bugpipe.scan import (
 )
 from bugpipe.evidence import put_evidence
 from bugpipe.pulls import GitError, Pulls
-from bugpipe.sets import PUSH_REFUSALS, FixSet, Sets, comment_key, from_json, land_ended, stuck_sets, to_json
+from bugpipe.sets import PUSH_REFUSALS, FixSet, Sets, SetKind, comment_key, from_json, land_ended, stuck_sets, to_json
 from bugpipe.state import State, StateConflict, StateError
 from bugpipe.verdict import (
     ISSUE_REPOS,
@@ -1110,7 +1110,7 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
         if found:
             ended[s.issue_repo, s.number] = found
         seen[s.issue_repo, s.number] = (s, facts)
-    new: list[tuple[str, int, str]] = []
+    new: list[tuple[str, int, str, SetKind]] = []
     base = None
     if _fixes_enabled():
         issues = [i for repo in config.repos for i in r.open_issues(repo)]
@@ -1569,7 +1569,7 @@ def _fix_inputs(
     for c in report["comments"]:
         c["body"] = rounds.lines(c["body"])
     _write_json(out / "case" / "issue.json", report)
-    judged = _triage_files(env, args.repo, args.number, out)
+    judged = _triage_files(env, args.repo, args.number, out, s.kind)
     moved = None
     with tempfile.TemporaryDirectory() as temp:
         findings = rounds.round_findings(r, before, config, env.now, Path(temp)) if before else []
@@ -1605,12 +1605,20 @@ _RUST_REPOS = ("formats", "functions")
 RUST_FEATURE = "it is a feature request of a Rust repo, and the pipeline does not fix those by itself yet"
 
 
+NOT_SHOWN_ON_MASTER = "the triage did not show on master that the feature is missing"
+
+
 class RustFeature(CommandError):
-    """The triage read a feature request, and its script is Rust: no fix round can prove it."""
+    """No fix round can prove this feature request: its script is Rust, or the triage did not show on master that it is missing."""
 
 
-def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
-    """The verdict and script of the newest triage that has both. Returns the judged repos."""
+def _triage_files(env: Env, repo: str, number: int, out: Path, kind: SetKind = "bug") -> list[str]:
+    """The verdict and script of the newest triage that has both. Returns the judged repos.
+
+    A feature set takes only a triage that judged the feature `feature_new` and whose script
+    ended `present` on master: that is the proof that the feature is missing."""
+    if kind == "feature" and repo in _RUST_REPOS:
+        raise RustFeature(RUST_FEATURE)
     for run in finished_triages(env.runner, f"triage {repo} {number}", env.now - ARTIFACTS_KEPT)[:RUNS_TO_TRY]:
         if not {"read", "judge"} <= artifact_names(env.runner, run):
             continue
@@ -1628,11 +1636,22 @@ def _triage_files(env: Env, repo: str, number: int, out: Path) -> list[str]:
         # A feature judged reproduced or fixed_upstream is a bug now: its script ends 42 when
         # the feature is missing or broken, as a bug script does. fix.yml has no read.json,
         # so the proof reads the script as for a bug.
-        feature_bug = read.kind == "feature" and json.loads(judge_raw)["outcome"] in _FEATURE_BUG_OUTCOMES
-        if (read.kind != "bug" and not feature_bug) or not read.script:
-            continue
-        if feature_bug and repo in _RUST_REPOS:
-            raise RustFeature(RUST_FEATURE)
+        outcome = json.loads(judge_raw)["outcome"]
+        if kind == "feature":
+            if read.kind != "feature" or outcome != "feature_new" or not read.script:
+                continue
+            with tempfile.TemporaryDirectory() as temp:
+                got = "run-master" in artifact_names(env.runner, run)
+                if got:
+                    download_artifact(env.runner, run, "run-master", Path(temp) / "runs")
+                if not got or _read_run(Path(temp) / "runs", "master").status != "present":
+                    raise RustFeature(NOT_SHOWN_ON_MASTER)
+        else:
+            feature_bug = read.kind == "feature" and outcome in _FEATURE_BUG_OUTCOMES
+            if (read.kind != "bug" and not feature_bug) or not read.script:
+                continue
+            if feature_bug and repo in _RUST_REPOS:
+                raise RustFeature(RUST_FEATURE)
         _write_json(out / "case" / "judge.json", judge)
         name = "script.py" if repo == "polars-bio" else "script.rs"
         (out / "case" / name).write_text(read.script, encoding="utf-8")
