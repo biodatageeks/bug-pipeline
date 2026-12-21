@@ -389,7 +389,7 @@
     "issue_repo": "polars-bio",
     "number": 538,
     "size": "M",
-    "status": "landing",
+    "status": "closed",
     "round": 14,
     "base": {
       "polars-bio": "cf62e36356e440e6e9ee7df87798acb589c15ea5",
@@ -403,7 +403,7 @@
       "polars-bio": "4d849917240fad0b8b07469b012dfc4ac62de10c"
     },
     "open_findings": [],
-    "updated": "2026-12-21T08:20:29.625038+00:00",
+    "updated": "2026-12-21T08:21:22.646100+00:00",
     "started": null,
     "attempts": 0,
     "fix_starts": [
