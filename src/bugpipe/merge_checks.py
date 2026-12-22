@@ -2,7 +2,9 @@
 
 `bug-pipeline/approval`: a pipeline PR may merge only while its set is landing, or if it is exactly
 the bump (bump.py); any other PR only with an approver's approval of its current head, and not one
-by the account that CODEX_REQUEST_TOKEN acts as.
+by the account that CODEX_REQUEST_TOKEN acts as, or with the label `approved:merge` that an
+approver added after its current head was pushed (`by_label`). Such a PR the App then puts into
+the merge queue (`to_queue`), unless it changes `.github/`: the App may not merge workflows.
 `bug-pipeline/pins`: functions and polars-bio must not pin formats or functions by `rev` or
 `branch`. No network here.
 """
@@ -11,6 +13,7 @@ import re
 import tomllib
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote
 
@@ -21,6 +24,7 @@ if TYPE_CHECKING:  # sets.py imports github.py, which imports this module
     from bugpipe.sets import FixSet
 
 APPROVAL_CHECK, PINS_CHECK = "bug-pipeline/approval", "bug-pipeline/pins"
+LABEL = "approved:merge"  # as land.APPROVE, which imports this module
 
 # In `OpenPull.checks`, for a red pins report that says only that the manifests could not be read.
 # It is no conclusion of GitHub: the manifests are read again, and what they say is reported.
@@ -53,6 +57,16 @@ class OpenPull:
     # `files` and `changedFiles` as GitHub lists them, for a PR whose manifests matter; see GitHub.read_pins.
     files: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
     branch: str | None = None  # None for a branch of a fork
+    draft: bool = False
+    labels: frozenset[str] = frozenset()  # on the PR now
+    # When the head was pushed at the latest: the newest of its commit time, of a force push, and
+    # of a run of a `pull_request` workflow on it (`GitHub.pushed_at`). None if not known.
+    pushed: datetime | None = None
+    # The newest `labeled` event of LABEL, as in LabelEvents: who, when. Read only for a PR that
+    # has the label (loop.due_checks). `label_unread`: its events could not be read in this scan.
+    labelled: tuple[str, datetime] | None = None
+    label_unread: bool = False
+    workflows: bool | None = False  # whether it changes a file under .github/; None if not known
 
     @property
     def commits(self) -> tuple[str, ...]:
@@ -114,18 +128,54 @@ def _approval(
                 return True, "The set is approved for landing"
         return False, "The set of this PR is not approved for landing"
     approvers = {a.lower() for a in config.approvers}
-    if p.author.lower() in approvers:
-        return False, "An approver's own PR is merged by an admin, by hand"
-    if p.reviews_cut:
-        return False, "The reviews cannot be read completely"
+    own = p.author.lower() in approvers
     opinions = {login.lower(): v for login, v in p.reviews.items()}
-    if any(opinions.get(a, ("", ""))[0] == "CHANGES_REQUESTED" for a in approvers):
-        return False, "An approver asks for changes"
+    # A counting approval or a change request of an approver decides first; the label comes after.
+    if not own:
+        if p.reviews_cut:
+            return False, "The reviews cannot be read completely"
+        if any(opinions.get(a, ("", ""))[0] == "CHANGES_REQUESTED" for a in approvers):
+            return False, "An approver asks for changes"
     # An approval with CODEX_REQUEST_TOKEN looks like one of this account, so none of its own counts.
     counting = [a for a in config.approvers if a.lower() != config.request_user.lower()]
-    if any(opinions.get(a.lower()) == ("APPROVED", p.head) for a in counting):
+    if not own and any(opinions.get(a.lower()) == ("APPROVED", p.head) for a in counting):
         return True, "An approver approved this commit"
+    labelled = by_label(p, config)
+    if labelled is not None:
+        return labelled
+    if own:
+        return False, f"An approver's own PR is merged by an admin, by hand, or with the label {LABEL}"
     return False, _missing_approval(counting, config)
+
+
+def by_label(p: OpenPull, config: Config) -> tuple[bool | None, str] | None:
+    """What LABEL says on a PR that is not the pipeline's, None if it says nothing: the PR is a
+    draft, has no such label, or the label was not added by an approver in person. It counts like
+    an approval of the head if it was added after the head was pushed. Its newest `labeled` event
+    decides, so somebody else adding it again takes it away.
+    """
+    if p.draft or LABEL not in p.labels or p.author == config.app:
+        return None
+    if p.label_unread:
+        return None, f"The events of {LABEL} could not be read in this scan"
+    if p.labelled is None or p.labelled[0].lower() not in {a.lower() for a in config.approvers}:
+        return None  # also an App, whose actor is "<login> via <app>" or "<slug>[bot]"
+    if p.workflows is not False:
+        why = "changes files under .github/" if p.workflows else "changes files that cannot all be listed"
+        return False, f"The PR {why}, which the App may not merge: needs a merge by an admin"
+    if p.pushed is None:
+        return None, "When the newest commit was pushed could not be read in this scan"
+    if p.labelled[1] <= p.pushed:
+        return False, f"New commits came after {LABEL}: an approver must add the label again for this commit"
+    return True, f"{p.labelled[0]} added {LABEL} after this commit"
+
+
+def to_queue(p: OpenPull, config: Config) -> bool:
+    """Whether the App puts this PR into the merge queue: it is not the pipeline's, it is green by
+    LABEL, and it is not in the queue yet. A set's PRs and the bump have their own steps."""
+    if p.author == config.app or p.base != BASE or p.queue_commit or p.draft:
+        return False
+    return _approval(p, (), config, None, False)[0] is True and (by_label(p, config) or (False,))[0] is True
 
 
 def _missing_approval(counting: Sequence[str], config: Config) -> str:

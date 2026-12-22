@@ -745,7 +745,7 @@ def scan_job(monkeypatch, tmp_path, landing):
     monkeypatch.setattr(cli, "_read_bump", lambda env: (None, False))  # test_bump.py has the bump
     seen = []
 
-    def due(r, sets, config, b):
+    def due(r, sets, config, b, queue=None):
         seen.append((r, list(sets)))
         return [loop.Report("formats", sha("a"), loop.APPROVAL_CHECK, "failure", "no")], ["a line"]
 

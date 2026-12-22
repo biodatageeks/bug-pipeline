@@ -214,12 +214,23 @@ most 40 in one scan. `bug-pipeline/approval` is green for:
   a new commit it needs a new approval. An approval by `request_user` does not count, see the warning
   [above](#codex), but this account can still ask for changes. So these PRs need the other approver, or an
   admin who merges them.
+- Any PR that is not the pipeline's (of somebody else, of a fork, or an approver's own) and not a draft, if an
+  approver added the label `approved:merge` after its newest commit was pushed. The newest `labeled` event of the
+  label counts, so it must be the approver's own, not one through an App. The scan then puts the PR into the merge
+  queue with the PR App, once, and its queue commit gets the check too. When the newest commit was pushed is the
+  newest of its commit time, a force push, and the runs of `pull_request` workflows on it, which GitHub starts at each
+  push: a commit time alone can be old. After a new commit the check is red again until an approver adds the label
+  again; GitHub takes a PR out of the queue when it gets a new commit, and its queue commit would get the red check
+  too. A PR that left the queue after the label (red CI, a person) is not put back until the label is added again.
+  A PR that changes a file under `.github/` stays red with the label: the PR App may not change workflows, so an
+  admin merges it. An approver's request for changes still wins over the label.
 - A PR of the pipeline, only while its set is landing and its newest commit is the recorded one.
 - The automatic bump, see below.
 
 So these PRs stay red, and only an admin can merge them, past the rules:
 
-- a PR that an approver opened, also if another approver approved it
+- a PR that an approver opened, also if another approver approved it, unless it has `approved:merge`
+- a PR that changes `.github/` and has no approval in a review
 - a PR of the pipeline that is not landing
 
 ```

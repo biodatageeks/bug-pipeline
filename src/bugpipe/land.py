@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING, Literal
 
 from bugpipe.config import Config
 from bugpipe.github import QueueRemoval, WorkflowRun
-from bugpipe.merge_checks import required_checks
+from bugpipe.merge_checks import LABEL, required_checks
 from bugpipe.repin import newer_tag
 
 if TYPE_CHECKING:  # sets.py imports this module
     from bugpipe.bump import Bump, BumpFacts
     from bugpipe.sets import CiState, Facts, FixSet, Step
 
-APPROVE = "approved:merge"
+APPROVE = LABEL
 ORDER = ("formats", "functions", "polars-bio")  # the order in which the PRs merge
 UPSTREAM = ("formats", "functions")  # the repos that the pipeline releases
 QUEUE_TIME = timedelta(hours=4)

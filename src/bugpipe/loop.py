@@ -4,7 +4,8 @@
 runs of `fix.yml`, `review.yml` and `land.yml` are recorded and started at once; comments, labels,
 drafts, the merge queue and releases are carried out by a job with the PR App's key (`carry_out`),
 and recorded after it (`record_done`). These workflows record their start and end here too. The
-same job reports the checks of merge_checks.py on all open PRs (`due_checks`, `report_checks`).
+same job reports the checks of merge_checks.py on all open PRs (`due_checks`, `report_checks`), and
+puts the other PRs that `approved:merge` approves into the merge queue (`queue_labelled`).
 
 Every record goes through `_update_sets` in cli.py, which may call a change again on newer
 sets. So the functions that change sets decide and do nothing else.
@@ -76,6 +77,7 @@ from bugpipe.merge_checks import (
     due_reports,
     is_bump,
     reading_order,
+    to_queue,
     wanted_reports,
 )
 from bugpipe.cargo_lock import NoIndex
@@ -247,6 +249,9 @@ class Reader:
 
     def read_pins(self, p: OpenPull) -> OpenPull:
         return self.hub.read_pins(p)
+
+    def pushed_at(self, p: OpenPull) -> datetime | None:
+        return self.hub.pushed_at(p)
 
     def own_checks(self, repo: str, commit: str) -> dict[str, str]:
         return self.hub.own_checks(repo, commit)
@@ -424,6 +429,22 @@ class Writer:
         if (pull.author, pull.branch, pull.base) != (self.config.app, bump.BRANCH, BASE):
             raise Changed("the PR is not the one of the bump")
         self._queue(bump.REPO, b.pr, pull)
+
+    def enqueue_labelled(self, q: "Queued") -> None:
+        """Put a PR that is not the pipeline's into the merge queue, only with this head, and only
+        if `approved:merge` is still the label of the approver that the scan found. Fine if it is
+        there already. The App's green check on the head was reported before."""
+        pull = self.hub.pull(q.repo, q.number)
+        if not pull.open or pull.head != q.head or pull.draft or pull.base != BASE:
+            raise Changed("the PR has changed since the scan")
+        if pull.author == self.config.app:
+            raise Changed("a PR of the pipeline is queued only by its own steps")
+        state, a = _read_label(self, q.repo, q.number, None, self.config)
+        if not a.present or a.at != q.at or a.by is None or a.by.lower() not in {x.lower() for x in self.config.approvers}:
+            raise Changed("approved:merge has changed since the scan")
+        if left_queue(self.hub.merge_state(q.repo, q.number).removals, q.at, self.config):
+            raise Changed("the PR left the merge queue after approved:merge")
+        self._queue(q.repo, q.number, pull)
 
     def _queue(self, repo: str, n: int, pull: PullState) -> None:
         try:
@@ -1679,11 +1700,12 @@ def _is_exact(r: Reader, b: Bump) -> bool | None:
 
 
 def due_checks(
-    r: Reader, sets: Sequence[FixSet], config: Config, b: Bump | None = None
+    r: Reader, sets: Sequence[FixSet], config: Config, b: Bump | None = None, queue: "list[Queued] | None" = None
 ) -> tuple[list[Report], list[str]]:
     """The checks to report now on the open PRs of all repos, and what the scan prints about it.
 
     `sets` and the bump as they are after this scan. Their PRs come first, as they wait for it.
+    `queue` gets the PRs that `approved:merge` puts into the merge queue (merge_checks.to_queue).
     """
     end = monotonic() + REPORTS_SECONDS
     listed: list[OpenPull] = []
@@ -1693,6 +1715,7 @@ def due_checks(
             listed += r.open_pulls(repo)
         except Unreadable as e:
             lines.append(f"No checks in {repo} in this scan: {e}.")
+    listed = [_read_label_of(r, p, config) for p in listed]
     landing = {(repo, n) for s in sets if s.status == "landing" for repo, n in s.prs.items()}
     ours = [p for p in listed if is_bump(p, b, config)]
     landing |= {(p.repo, p.number) for p in ours}
@@ -1713,7 +1736,76 @@ def due_checks(
     )
     if len(due) > REPORTS_PER_SCAN:
         lines.append(f"{len(due) - REPORTS_PER_SCAN} more checks are left for the next scan.")
-    return due[:REPORTS_PER_SCAN], lines
+    shown = due[:REPORTS_PER_SCAN]
+    for p in pulls:
+        if queue is None or not to_queue(p, config) or p.labelled is None:
+            continue
+        if (p.repo, p.head, APPROVAL_CHECK) in {(x.repo, x.commit, x.name) for x in due[REPORTS_PER_SCAN:]}:
+            continue  # its green report waits for the next scan
+        try:
+            left = left_queue(r.merge_state(p.repo, p.number).removals, p.labelled[1], config)
+        except GhError as e:
+            lines.append(f"Whether {p.repo} {p.number} left the merge queue could not be read: {e}.")
+            continue
+        if left:
+            lines.append(f"{p.repo} {p.number} left the merge queue after approved:merge ({left}); it needs the label again.")
+            continue
+        queue.append(Queued(p.repo, p.number, p.head, p.labelled[1]))
+        lines.append(f"{p.repo} {p.number} goes into the merge queue: {p.labelled[0]} added approved:merge.")
+    return shown, lines
+
+
+def _read_label_of(r: Reader, p: OpenPull, config: Config) -> OpenPull:
+    """The PR with who added `approved:merge` last and when its head was pushed, if the label is
+    on a PR that is not the pipeline's. If that cannot be read, its label decides nothing new."""
+    if APPROVE not in p.labels or p.draft or p.author == config.app or p.base != BASE:
+        return p
+    try:
+        events = r.labels(p.repo, p.number)
+        by, at = events.labelled_by.get(APPROVE), events.labelled_at.get(APPROVE)
+        labelled = (by, at) if by and at and APPROVE not in events.removed_by else None
+        return replace(p, labelled=labelled, pushed=r.pushed_at(p))
+    except (GhError, KeyError, TypeError, ValueError):
+        return replace(p, label_unread=True)
+
+
+@dataclass(frozen=True)
+class Queued:
+    """A PR that is not the pipeline's, for the merge queue: its head, and when the label that
+    approves it was added."""
+
+    repo: str
+    number: int
+    head: str
+    at: datetime
+
+
+def queue_json(found: Sequence[Queued]) -> str:
+    return json.dumps([{**asdict(q), "at": q.at.isoformat()} for q in found], indent=1)
+
+
+def queue_from_json(text: str) -> list[Queued]:
+    """What `due_checks` put into `queue`. Raises ValueError for anything that it does not write."""
+    found = []
+    for x in json.loads(text):
+        if not isinstance(x, dict) or x.keys() != {"repo", "number", "head", "at"} or x["repo"] not in ORDER:
+            raise ValueError("a PR for the merge queue has an unknown form")
+        if type(x["number"]) is not int or not re.fullmatch(r"[0-9a-f]{40}", str(x["head"])):
+            raise ValueError("a PR for the merge queue has an unknown form")
+        found.append(Queued(x["repo"], x["number"], x["head"], datetime.fromisoformat(x["at"])))
+    return found
+
+
+def queue_labelled(w: "Writer", found: Sequence[Queued]) -> int:
+    """Put the PRs into the merge queue. Returns how many are there now; an error costs only its PR."""
+    done = 0
+    for q in found:
+        try:
+            w.enqueue_labelled(q)
+            done += 1
+        except (GhError, Changed) as e:
+            print(f"{q.repo} {q.number} was not put into the merge queue: {e}")
+    return done
 
 
 def reports_json(reports: Sequence[Report]) -> str:

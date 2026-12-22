@@ -86,6 +86,7 @@ from bugpipe.verdict import (
 from bugpipe.versions import InvalidVersions, Versions, load
 
 RELEASED = "released.json"  # beside the plan: the fixed issues to close, and what became of them
+QUEUE_FILE = "queue.json"  # beside the checks: the PRs that approved:merge puts into the merge queue
 CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "pipeline.toml"
 
 SAVE_ATTEMPTS = 5
@@ -1198,12 +1199,14 @@ def _sets_checks(args: argparse.Namespace, env: Env) -> None:
         return
     config = load_config(CONFIG_FILE)
     sets, (last, _) = Sets(runner=env.runner).load_sets(), _read_bump(env)
-    checks, lines = loop.due_checks(loop.Reader(config, env.runner), sets, config, last)
+    queue: list[loop.Queued] = []
+    checks, lines = loop.due_checks(loop.Reader(config, env.runner), sets, config, last, queue)
     for line in lines:
         print(line)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(loop.reports_json(checks), encoding="utf-8")
-    _output(due=_true_or_false(bool(checks)))
+    args.out.with_name(QUEUE_FILE).write_text(loop.queue_json(queue), encoding="utf-8")
+    _output(due=_true_or_false(bool(checks or queue)))
 
 
 def _sets_released(args: argparse.Namespace, env: Env) -> None:
@@ -1246,6 +1249,14 @@ def _sets_steps(args: argparse.Namespace, env: Env) -> None:
             print(f"Reported {loop.report_checks(writer, checks)} of {len(checks)} checks.")
         except Exception as e:  # whatever it is, the steps of the sets go on
             print(f"No checks were reported any further: {type(e).__name__}.")
+        # After the checks: the queue asks for them. Not a PR of a set, so the record has nothing.
+        queued = args.checks.with_name(QUEUE_FILE)
+        if queued.is_file():
+            try:
+                found = loop.queue_from_json(queued.read_text(encoding="utf-8"))
+                print(f"Put {loop.queue_labelled(writer, found)} of {len(found)} PRs with approved:merge into the merge queue.")
+            except Exception as e:
+                print(f"No PR with approved:merge was put into the merge queue: {type(e).__name__}.")
     errors: dict[int, str] = {}
     only = loop.recorded(actions, Sets(runner=env.runner).load_sets()) if actions else set()
     done = loop.carry_out(writer, actions, env.now, errors, only)

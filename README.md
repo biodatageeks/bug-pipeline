@@ -69,6 +69,8 @@ gh workflow run fix.yml -f repo=polars-bio -f number=535
 
 While the repository variable `LANDING_ENABLED` is `true`, a maintainer can let the pipeline merge a ready set: with the label `approved:merge` on its first PR. The scan then puts the PRs into the merge queues of their repos, one after another, and asks for the release of an upstream repo once its PR is merged. A PR that pins a commit never merges. `land.yml` first merges master into it and moves the pins to the releases: `merge` runs cargo without a secret, `push` checks the result with the PR App's key and pushes it, and then the proof runs again on the new commit. Every failure hands the set over with one comment. Without the variable the label does nothing, and maintainers merge by hand. The pipeline never releases polars-bio.
 
+The same label on any other open PR to master that is not a draft, also of a fork, makes its check `bug-pipeline/approval` green and the scan puts it into the merge queue, if an approver added it after the newest commit was pushed. After a new commit an approver must add it again, and a PR that changes `.github/` needs an admin. A review approval by `biodatageek` counts as before; see [docs/setup.md](docs/setup.md#rulesets-and-the-merge-queue).
+
 Landing needs rulesets in the three repos. With them a PR merges only through the queue, after CI and the checks that the scan reports on all open PRs; only admins can bypass them. [docs/setup.md](docs/setup.md#landing) says how to switch landing on, approve a set, stop a landing, and go on after a hand-over.
 
 See the landing commit that a ready set would get from the newest releases, without pushing anything. The number is that of the issue:

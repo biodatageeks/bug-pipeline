@@ -741,12 +741,17 @@ query($owner: String!, $name: String!, $app: Int!, $endCursor: String) {
         isCrossRepository
         baseRefName
         changedFiles
+        isDraft
+        labels(first: 100) { nodes { name } }
         timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) {
           nodes { ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } }
         }
+        forced: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+          nodes { ... on HeadRefForcePushedEvent { createdAt } }
+        }
         author { __typename login }
         mergeQueueEntry { headCommit { ...own } }
-        commits(last: 1) { nodes { commit { ...own } } }
+        commits(last: 1) { nodes { commit { ...own committedDate } } }
         latestOpinionatedReviews(first: 100) {
           pageInfo { hasNextPage }
           nodes { state submittedAt author { __typename login } commit { oid } }
@@ -1323,13 +1328,41 @@ class GitHub:
         queue = (n.get("mergeQueueEntry") or {}).get("headCommit") or {}
         commits = [x["commit"] for x in (n.get("commits") or {}).get("nodes") or ()]
         pinned = repo in _PIN_REPOS
+        # A commit time can be anything; a force push has GitHub's time. A plain push has none
+        # here: `pushed_at` adds the runs of the head's `pull_request` workflows.
+        times = [
+            *(datetime.fromisoformat(c["committedDate"]) for c in commits if c.get("oid") == n["headRefOid"]
+              and c.get("committedDate")),
+            *(datetime.fromisoformat(e["createdAt"]) for e in ((n.get("forced") or {}).get("nodes") or ()) if e),
+        ]  # fmt: skip
+        files = n.get("files") or {}
+        listed = [f["path"] for f in files.get("nodes") or ()]
+        whole = not (files.get("pageInfo") or {}).get("hasNextPage") and len(listed) >= n.get("changedFiles", 0)
+        workflows = True if any(f.startswith(".github/") for f in listed) else (False if whole else None)
         return OpenPull(
             repo, n["number"], n["headRefOid"], _actor(n.get("author")), reviews, {}, queue.get("oid"),
             n["baseRefName"], None, review["pageInfo"]["hasNextPage"], pins_skipped=pinned,
             checks={c["oid"]: found for c in (*commits, queue) if (found := _conclusions(c))},
             files={"files": n["files"], "changedFiles": n["changedFiles"]} if pinned else None,
             branch=n.get("headRefName") if n.get("isCrossRepository") is False else None,
+            draft=bool(n.get("isDraft")),
+            labels=frozenset(x["name"] for x in ((n.get("labels") or {}).get("nodes") or ())),
+            pushed=max(times) if any(c.get("oid") == n["headRefOid"] for c in commits) and times else None,
+            workflows=workflows,
         )
+
+    def pushed_at(self, p: OpenPull) -> datetime | None:
+        """`p.pushed`, or the newest run of a `pull_request` or `pull_request_target` workflow on the
+        head if it is newer: GitHub starts them on each push, with its own time. Runs of other
+        events (a review, a comment) do not count, as they come also after a label. None if
+        `p.pushed` is. 1 call per 100 runs."""
+        path = f"repos/{self._full_name(p.repo)}/actions/runs?head_sha={p.head}&per_page=100"
+        pages = _run(self._runner, path, ["api", "--method", "GET", path, "--paginate", "--slurp"])
+        runs = [
+            datetime.fromisoformat(r["created_at"]) for page in pages for r in page["workflow_runs"]
+            if r.get("head_sha") == p.head and r.get("event") in ("pull_request", "pull_request_target")
+        ]  # fmt: skip
+        return max([p.pushed, *runs]) if p.pushed else None
 
     def read_pins(self, p: OpenPull) -> OpenPull:
         """The PR with its manifests, for a PR with `files`. Raises nothing.
