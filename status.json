@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-22T13:00:27+00:00",
+  "updated": "2026-12-22T13:20:46+00:00",
   "enabled": true,
   "today": {
     "used": 0,
@@ -9,12 +9,12 @@
   "repos": {
     "polars-bio": {
       "triaged": 9,
-      "confirmed": 4,
+      "confirmed": 3,
       "needs_info": 0,
       "fixing": 0,
       "waiting": 0,
       "bugs": {
-        "confirmed": 4,
+        "confirmed": 3,
         "needs_info": 0,
         "other": 0,
         "retrying": 0
@@ -83,7 +83,7 @@
   "sizes": {
     "S": 0,
     "M": 2,
-    "L": 5,
+    "L": 4,
     "XL": 0
   },
   "waiting": [],
