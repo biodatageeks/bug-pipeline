@@ -22,7 +22,7 @@ HOUR = timedelta(hours=1)
 POLARS = "repos/biodatageeks/polars-bio"
 
 
-def fixed_set(number=299, prs=None, repo="formats", **more):
+def fixed_set(number=299, prs=None, repo="polars-bio", **more):
     prs = prs if prs is not None else {"formats": 306, "polars-bio": 542}
     s = new_set(repo, number, "S", {}, NOW)
     return replace(s, status="closed", started=None, prs=prs, heads={r: sha(f"{n}") for r, n in prs.items()}, **more)
@@ -162,6 +162,7 @@ class Releases(LandWorld):
         self.broken = None  # PyPI gives this error
         self.unread = set()  # names of calls that GitHub does not answer
         self.history = {}  # issue -> who closed it
+        self.released = {}  # upstream repo -> the tag of its newest release
 
     def _read(self, name):
         self.calls.append(name)
@@ -185,6 +186,11 @@ class Releases(LandWorld):
     def merge_state(self, repo, n):
         self._read("merge_state")
         return super().merge_state(repo, n)
+
+    def newest_release(self, repo):
+        self._read("newest_release")
+        assert repo in ("formats", "functions")
+        return self.released.get(repo)
 
     def tag_commit(self, repo, tag):
         self._read("tag_commit")
@@ -230,6 +236,7 @@ def waiting_world():
     w.merge("formats", 306, "m306")
     w.merge("polars-bio", 542, "m542")
     w.label("formats", 299, FIXED, "mary")
+    w.label("polars-bio", 299, FIXED, "mary")
     w.on_pypi.append("0.39.0")
     w.tagged["0.39.0"] = {"old", "m542"}
     return w
@@ -309,9 +316,9 @@ def test_a_merge_without_its_commit_is_not_known_yet(monkeypatch):
 def test_an_issue_that_is_a_persons_is_left_alone_for_good(what):
     w = waiting_world()
     if what == "label off":
-        w.label("formats", 299, FIXED, "reporter", present=False)
+        w.label("polars-bio", 299, FIXED, "reporter", present=False)
     else:
-        w.close("formats", 299, "mary" if what == "closed" else APP)
+        w.close("polars-bio", 299, "mary" if what == "closed" else APP)
     if what == "reopened":
         w.closed.clear()
     assert outcome(w, fixed_set()) == ("left", "")
@@ -376,7 +383,8 @@ def test_a_set_that_ends_with_all_prs_merged_waits_for_its_release():
     action = loop._step_action(ready, "close", "all PRs are merged", merged, CONFIG, False)
     assert action.add == ((ready.issue_repo, ready.number, FIXED),)
     text = action.comment[3]
-    assert "all PRs are merged" in text and FIXED in text and "stays open" in text and "PyPI" in text
+    assert "all PRs are merged" in text and FIXED in text and "stays open" in text and "PyPI" not in text
+    assert "the next release of datafusion-bio-functions" in text
     assert release.waits(after(ready, "close", merged, CONFIG, NOW))
     for other in (facts(prs_open=ALL_CLOSED), replace(merged, issue_open=False)):
         step, why = next_step(ready, other, CONFIG, NOW)
@@ -441,9 +449,9 @@ def test_the_app_looks_again_before_it_closes_an_issue(change):
     if change == "record":
         recorded = [fixed_set(release_seen="0.39.0")]
     elif change == "label off":
-        w.label("formats", 299, FIXED, "mary", present=False)
+        w.label("polars-bio", 299, FIXED, "mary", present=False)
     else:
-        w.close("formats", 299, "mary" if change == "closed" else APP)
+        w.close("polars-bio", 299, "mary" if change == "closed" else APP)
         if change == "reopened":
             w.closed.clear()
     before = list(w.closed)
@@ -487,7 +495,10 @@ class ReleaseSim(LandSim):
             self.scan()
         raise AssertionError(self.status())
 
-    def publish(self, version="0.39.0"):
+    def publish(self, version="0.39.0", tag="v1.17.3"):
+        """A release of polars-bio on PyPI, and one of formats, each with what is merged."""
+        merged = {r: {p.merged for (x, _), p in self.world.prs.items() if x == r and p.merged} for r in ("formats",)}
+        self.world.released["formats"], self.world.has["formats", tag] = tag, {"old", *merged["formats"]}
         self.world.tagged[version] = {"old", *(p.merged for (r, _), p in self.world.prs.items() if r == "polars-bio" and p.merged)}
         self.world.on_pypi.append(version)
 
@@ -504,20 +515,20 @@ def test_an_issue_is_closed_when_its_fix_is_released():
     told = len(sim.said(299))
     assert "approved the merge" in sim.said(299)[0]
     finished = sim.said(299)[-1]
-    assert told == 2 and FIXED in finished and "stays open" in finished and "PyPI" in finished
+    assert told == 2 and FIXED in finished and "stays open" in finished and "datafusion-bio-formats" in finished
     sim.run(2)  # no release
-    w.tagged["0.39.0"] = {"old", "merge-542"}  # a tag, but the upload waits for a person
-    w.calls.clear()
-    asked = w.asked_pypi
-    sim.run(2)
-    assert w.closed == [] and len(sim.said(299)) == 2 and w.asked_pypi == asked + 2
-    assert "tag_commit" not in w.calls
+    w.tagged["0.39.0"] = {"old", "merge-542"}  # polars-bio has the fix on PyPI: that is not the release of formats
     w.on_pypi.append("0.39.0")
+    w.calls.clear()
+    sim.run(2)
+    assert w.closed == [] and len(sim.said(299)) == 2 and w.asked_pypi == 0
+    assert "tag_commit" not in w.calls and "has_commit" not in w.calls
+    sim.publish()
     sim.run(5)
     assert w.closed == [("formats", 299)] and w.history == {("formats", 299): [APP]}
     assert fixed_labels(sim) == [(299, FIXED)] and FIXED not in w.labels_on["formats", 299]
     assert len(sim.said(299)) == 3  # the approval, and the two of the end
-    assert "polars-bio 0.39.0" in sim.said(299)[-1] and "@" not in sim.said(299)[-1]
+    assert "datafusion-bio-formats v1.17.3" in sim.said(299)[-1] and "@" not in sim.said(299)[-1]
     assert not any(release.waits(s) for s in sim.sets if s.number == 299)
 
 
@@ -530,7 +541,7 @@ def test_sets_that_ended_before_this_rule_are_closed_without_a_second_comment_ab
     for n in (299, 301, 302):
         w.label("formats", n, FIXED, "mary")
     sim.run(3)
-    assert w.closed == [] and w.talk == {} and {s.release_seen for s in sim.sets} == {"0.38.0"}
+    assert w.closed == [] and w.talk == {} and {s.release_seen for s in sim.sets} == {""}
     sim.publish()
     sim.run(3)
     assert sorted(w.closed) == [("formats", n) for n in (299, 301, 302)]
@@ -590,7 +601,8 @@ def test_an_issue_that_github_refuses_to_close_goes_to_a_person_after_6_hours(st
         return
     text = sim.said(299)[3]
     assert len(sim.said(299)) == 4 and said in text and "closing the issue" in text
-    assert "https://pypi.org/project/polars-bio/0.39.0/" in text and not release.waits(sim.set_of(299))
+    url = "https://github.com/biodatageeks/datafusion-bio-formats/releases/tag/v1.17.3"
+    assert url in text and not release.waits(sim.set_of(299))
 
 
 def test_a_landing_whose_last_label_is_refused_ends_when_a_maintainer_lets_it_go_on():
@@ -655,7 +667,7 @@ def test_from_pypi_to_the_closed_issue_with_the_commands(commands):
     assert c.find() == {"due": "true"}
     assert [s.release_done for s in c.sets] == [False, True]
     c.steps()
-    assert c.world.closed == [("formats", 299)]
+    assert c.world.closed == [("polars-bio", 299)]
     c.record()
     assert [s.release_done for s in c.sets] == [True, True]
     shutil.rmtree(c.dir / "steps")
@@ -669,7 +681,7 @@ def test_the_commands_do_nothing_while_the_pipeline_is_off(commands, monkeypatch
 
 def test_a_record_that_cannot_be_saved_costs_no_issue_its_closing(commands, monkeypatch):
     c = commands
-    c.world.close("formats", 301, "mary")
+    c.world.close("polars-bio", 301, "mary")
 
     def broken(env, change):
         raise GhError(1, "PUT sets.json", 502)
@@ -678,7 +690,7 @@ def test_a_record_that_cannot_be_saved_costs_no_issue_its_closing(commands, monk
     with pytest.raises(GhError):
         c.find()
     c.steps()
-    assert ("formats", 299) in c.world.closed
+    assert ("polars-bio", 299) in c.world.closed
 
 
 @pytest.mark.parametrize("text", ["", "[1]", "{}"])
@@ -719,3 +731,116 @@ def test_the_release_comment_says_change_and_feature_for_a_feature_set():
     assert "If the feature still does not work in that version, reopen the issue" in feat
     stopped = replace(CLOSE, step="stop", set=replace(CLOSE.set, kind="feature", land_error="x"))
     assert "The change is in polars-bio" in release.comment(stopped)[1]
+
+
+# --- an issue of formats or functions: a release of its own repo closes it ---
+
+OWN = {"formats": (299, 306, "v1.17.3"), "functions": (345, 351, "v0.27.6")}
+
+
+def own_world(repo):
+    """The PRs of the set are merged: one in the repo of the issue, one in polars-bio, and polars-bio 0.39.0 has both."""
+    number, pr, tag = OWN[repo]
+    w = Releases()
+    w.merge(repo, pr, f"m{pr}")
+    w.merge("polars-bio", 540, "m540")
+    w.label(repo, number, FIXED, "mary")
+    w.on_pypi.append("0.39.0")
+    w.tagged["0.39.0"] = {"old", "m540"}
+    w.locks["0.39.0"] = {repo: tag}
+    return w, fixed_set(number, {repo: pr, "polars-bio": 540}, repo, release_seen="0.38.0")
+
+
+@pytest.mark.parametrize("repo", OWN)
+def test_an_upstream_issue_closes_on_a_release_of_its_own_repo_with_the_fix(repo):
+    w, s = own_world(repo)
+    tag = OWN[repo][2]
+    w.released[repo], w.has[repo, tag] = tag, {"old", f"m{OWN[repo][1]}"}
+    assert outcome(w, s) == ("close", tag)  # also when the version of polars-bio that was seen is higher
+    assert w.asked_pypi == 0
+
+
+@pytest.mark.parametrize("repo", OWN)
+def test_an_upstream_issue_stays_open_on_a_release_of_its_own_repo_without_the_fix(repo):
+    w, s = own_world(repo)
+    tag = OWN[repo][2]
+    w.released[repo], w.has[repo, tag] = tag, {"old"}
+    assert outcome(w, s) == ("seen", tag)
+    w.calls.clear()
+    assert outcome(w, replace(s, release_seen=tag)) == ("nothing", "")  # that release is looked at once
+    assert w.calls == ["newest_release"]
+
+
+@pytest.mark.parametrize("repo", OWN)
+def test_an_upstream_issue_does_not_close_on_a_release_of_polars_bio_alone(repo):
+    w, s = own_world(repo)
+    assert outcome(w, s) == ("nothing", "")  # the repo has no release yet
+    w.released[repo], w.has[repo, "v0.0.1"] = "v0.0.1", {"old"}
+    assert outcome(w, s) == ("seen", "v0.0.1")
+    assert w.asked_pypi == 0
+
+
+def test_a_polars_bio_issue_still_waits_for_pypi_and_not_for_an_upstream_release():
+    w, s = own_world("formats")
+    s = replace(s, issue_repo="polars-bio")
+    w.label("polars-bio", 299, FIXED, "mary")
+    w.released["formats"], w.has["formats", "v1.17.3"] = "v1.17.3", {"old", "m306"}
+    w.tagged["0.39.0"] = {"old"}
+    assert outcome(w, s) == ("seen", "0.39.0")
+    w.tagged["0.39.0"] = {"old", "m540"}
+    assert outcome(w, s) == ("close", "0.39.0")
+    assert "newest_release" not in w.calls
+
+
+def test_an_upstream_issue_without_a_pr_in_its_own_repo_waits_for_polars_bio():
+    w, s = own_world("formats")
+    s = replace(s, prs={"polars-bio": 540}, heads={"polars-bio": sha("540")})
+    w.released["formats"], w.has["formats", "v1.17.3"] = "v1.17.3", {"old", "m306"}
+    assert outcome(w, s) == ("close", "0.39.0")
+
+
+def test_the_waiting_text_names_the_repo_whose_release_closes_the_issue():
+    old = (
+        "The issue has the label `fixed-on-master` now: it is fixed, and waits for the next release. It stays open "
+        "until a release of polars-bio with the fix is on PyPI, and then the pipeline closes it. If somebody takes the "
+        "label off, the pipeline leaves the issue alone."
+    )
+    assert release.waiting_text() == release.waiting_text("bug", "polars-bio") == old
+    assert "is done," in release.waiting_text("feature") and "with the change" in release.waiting_text("feature")
+    for repo, name in (("formats", "datafusion-bio-formats"), ("functions", "datafusion-bio-functions")):
+        bug, feature = release.waiting_text("bug", repo), release.waiting_text("feature", repo)
+        assert f"the next release of {name}" in bug and f"a release of {name} with the fix" in bug
+        assert "PyPI" not in bug and "polars-bio" not in bug
+        assert "is done," in feature and f"a release of {name} with the change" in feature
+
+
+def test_the_close_text_of_an_upstream_set_waits_for_its_own_release():
+    s = fixed_set(345, {"functions": 351, "polars-bio": 540}, "functions")
+    assert release.waiting_text("bug", "functions") in loop.close_text(s, "all PRs are merged", fixed=True)
+    s = fixed_set()
+    assert release.waiting_text() in loop.close_text(s, "all PRs are merged", fixed=True)
+
+
+def test_the_comment_names_the_release_of_the_own_repo():
+    s = fixed_set(299, {"formats": 306, "polars-bio": 540}, "formats")
+    key, text = release.comment(ReleaseAction(s, "close", "v1.17.3"))
+    assert key == "released"
+    assert text.startswith(
+        "The fix is in datafusion-bio-formats v1.17.3, which is released: "
+        "https://github.com/biodatageeks/datafusion-bio-formats/releases/tag/v1.17.3\n\n"
+        "So the pipeline closes this issue."
+    )
+    _, text = release.comment(ReleaseAction(fixed_set(), "close", "0.39.0"))
+    assert text.startswith("The fix is in polars-bio 0.39.0, which is on PyPI: https://pypi.org/project/polars-bio/0.39.0/")
+
+
+def test_a_step_with_the_tag_of_an_upstream_release_survives_its_file():
+    s = replace(fixed_set(299, {"formats": 306}, "formats"), release_seen="v1.17.2")
+    assert from_json(to_json(s)) == s
+    actions = [ReleaseAction(s, "close", "v1.17.3")]
+    assert release.actions_from_json(release.actions_json(actions)) == actions
+    for bad in ([ReleaseAction(fixed_set(), "close", "v0.39.0")], [ReleaseAction(s, "close", "1.17.3")]):
+        with pytest.raises(ValueError):
+            release.actions_from_json(release.actions_json(bad))
+    with pytest.raises(ValueError):
+        from_json(to_json(replace(fixed_set(), release_seen="v0.39.0")))

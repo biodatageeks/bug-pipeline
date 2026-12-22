@@ -157,7 +157,7 @@ class FixSet:
     conflicts: tuple[str, ...] = ()
     push_refused: str = ""  # why the last run could not push, a name in PUSH_REFUSALS
     # Of a closed set: its issue stays open until a release of polars-bio has the fix, see release.py.
-    release_seen: str = ""  # the newest version on PyPI that was looked at; it does not have the fix
+    release_seen: str = ""  # the newest version on PyPI, or tag of the own repo, that was looked at; it lacks the fix
     release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
     release_refused: datetime | None = None  # when GitHub refused first to close it; why: `land_error`
     kind: SetKind = "bug"  # what the set is for; a feature request needs the label `approved:feature`
@@ -1120,7 +1120,10 @@ def _fix_set(item: Any) -> FixSet:
         kind=_one_of(get_args(SetKind), item["kind"]),
         open_ids=tuple(tuple(_text(id) for id in _list(found)) for found in _list(item["open_ids"])),
     )
-    if s.release_seen and not RELEASE.fullmatch(s.release_seen):
+    # The tag of a release, such as v1.17.3, only for a set that waits for its own repo (release.own_repo).
+    own = s.issue_repo in ("formats", "functions") and s.issue_repo in s.prs
+    seen = s.release_seen.removeprefix("v") if own else s.release_seen
+    if s.release_seen and not RELEASE.fullmatch(seen):
         raise ValueError("a version has an unknown form")
     if not s.tags.keys() <= {"formats", "functions"}:
         raise ValueError("a tag is of a repository without releases")

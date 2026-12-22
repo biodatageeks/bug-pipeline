@@ -1207,7 +1207,7 @@ def _sets_checks(args: argparse.Namespace, env: Env) -> None:
 
 
 def _sets_released(args: argparse.Namespace, env: Env) -> None:
-    """find the fixed issues to close, because a release on PyPI has the fix"""
+    """find the fixed issues to close, because a release has the fix"""
     # A command of its own, as `sets-checks`: PyPI may hang, and no other step may be lost then.
     if not _switched_on():
         print("Nothing done: the pipeline is switched off.")

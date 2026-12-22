@@ -1170,7 +1170,9 @@ def hand_over_text(s: FixSet, reason: str, f: Facts, config: Config, result: str
         if _finished(s, f.land, s.updated):
             ways = [
                 "- Everything is merged and released. Do by hand what is left, then remove the label needs-human, "
-                "which ends the set. The issue stays open until a release of polars-bio has the fix."
+                "which ends the set. The issue stays open until a release of "
+                + (config.repos[own] if (own := release.own_repo(s)) != "polars-bio" else "polars-bio")
+                + " has the fix."
             ]
     parts.append("\n".join(["**Ways on:**", *ways]))
     parts.append(DISCLAIMER)
@@ -1203,7 +1205,7 @@ def finish_text(s: FixSet, f: Facts, config: Config) -> str:
         f"The {change_word(s)} is merged:",
         _pr_list(s, config, merged),
         "\n".join(["These releases have it:", *releases]) if releases else "",
-        release.waiting_text(s.kind) if f.issue_open else "",
+        release.waiting_text(s.kind, release.own_repo(s)) if f.issue_open else "",
         DISCLAIMER,
     ] if p) + "\n"  # fmt: skip
 
@@ -1258,7 +1260,7 @@ def close_text(s: FixSet, reason: str, fixed: bool = False) -> str:
     return "\n\n".join([
         set_marker(comment_key(s, "close")),
         f"The automatic {change_word(s)} for this issue has ended: {free_text(reason, 500)}.",
-        *([release.waiting_text(s.kind)] if fixed else []),
+        *([release.waiting_text(s.kind, release.own_repo(s))] if fixed else []),
         DISCLAIMER,
     ]) + "\n"  # fmt: skip
 
@@ -1908,28 +1910,77 @@ class ReleaseSeen:
 
 
 def look_for_release(r: Reader, sets: Sequence[FixSet], config: Config, now: datetime) -> ReleaseSeen:
-    """The issues whose fix is in the newest version on PyPI. What cannot be read changes nothing.
-
-    Calls: 1 to PyPI if an issue waits, and nothing more without a new version. With one, 1 or 2 for its
-    tag, and for each set 2 for the issue, 1 for each PR whose merge is not recorded, and 1 to compare. A
-    set without a PR in polars-bio needs 1 for each repo in the lockfile, and 1 for each to compare.
-    """
+    """The issues whose fix is released: of polars-bio in the newest version on PyPI, of formats and
+    functions in the newest release of their own repo (`release.own_repo`). What cannot be read changes
+    nothing."""
     out = ReleaseSeen()
-    if not any(release.waits(s) for s in sets):
-        return out
+    _look_on_pypi(r, sets, config, now, out)
+    for repo in release.UPSTREAM_REPOS:
+        _look_at_own_release(r, sets, repo, config, now, out)
+    return out
+
+
+def _look_at_own_release(
+    r: Reader, sets: Sequence[FixSet], repo: str, config: Config, now: datetime, out: ReleaseSeen
+) -> None:
+    """The issues of `repo` whose fix is in its newest release on GitHub.
+
+    Calls: none if no issue of the repo waits. Else 1 for its newest release, and nothing more without a
+    new one. With one, for each set 2 for the issue, 1 for each PR whose merge is not recorded, and 1 to
+    compare.
+    """
+    if not any(release.waits(s) and release.own_repo(s) == repo for s in sets):
+        return
+    try:
+        tag = r.newest_release(repo)
+    except (GhError, KeyError, TypeError) as e:
+        out.lines.append(f"No release of {repo} was looked at: {_error(e)}")
+        return
+    if tag is None:
+        return
+    for s in release.to_look_at_own(sets, repo, tag):
+        about = f"{s.issue_repo} {s.number}"
+        try:
+            why = release.left_alone(_issue_state(r, s, config))
+            commits = {} if why else _merge_commits(r, s)
+            there = bool(commits) and r.has_commit(repo, commits[repo], tag)
+        except (GhError, KeyError, TypeError, ValueError, AttributeError) as e:
+            out.lines.append(f"{about}: not known whether {repo} {tag} has the fix: {_error(e)}")
+            continue
+        if not commits:
+            out.notes.append((s, replace(s, release_done=True, updated=now)))
+            out.lines.append(f"{about}: left alone, {why or 'its PRs were not all merged'}.")
+        elif there:
+            step = release.next_step(s, now)
+            out.actions.append(ReleaseAction(s, step, tag))
+            out.lines.append(f"{about}: {step}, {repo} {tag} has the fix.")
+        else:
+            out.notes.append((s, replace(s, release_seen=tag, updated=now)))
+            out.lines.append(f"{about}: {repo} {tag} does not have the fix.")
+
+
+def _look_on_pypi(r: Reader, sets: Sequence[FixSet], config: Config, now: datetime, out: ReleaseSeen) -> None:
+    """The issues that wait for polars-bio, whose fix is in the newest version on PyPI.
+
+    Calls: 1 to PyPI if such an issue waits, and nothing more without a new version. With one, 1 or 2 for
+    its tag, and for each set 2 for the issue, 1 for each PR whose merge is not recorded, and 1 to compare.
+    A set without a PR in polars-bio needs 1 for each repo in the lockfile, and 1 for each to compare.
+    """
+    if not any(release.waits(s) and release.own_repo(s) == "polars-bio" for s in sets):
+        return
     try:
         newest = release.newest_version(r.pypi())
     except (OSError, http.client.HTTPException, ValueError) as e:
         out.lines.append(f"No release was looked at: PyPI did not answer as expected ({type(e).__name__}).")
-        return out
+        return
     due = release.to_look_at(sets, newest)
     if not due:
-        return out
+        return
     try:
         tag = r.tag_commit("polars-bio", newest)
     except (GhError, KeyError, TypeError) as e:
         out.lines.append(f"The tag of polars-bio {newest} was not found: {_error(e)}")
-        return out
+        return
     for s in due:
         about = f"{s.issue_repo} {s.number}"
         try:
@@ -1949,7 +2000,6 @@ def look_for_release(r: Reader, sets: Sequence[FixSet], config: Config, now: dat
         else:
             out.notes.append((s, replace(s, release_seen=newest, updated=now)))
             out.lines.append(f"{about}: polars-bio {newest} does not have the fix.")
-    return out
 
 
 def _error(e: Exception) -> str:

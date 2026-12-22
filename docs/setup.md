@@ -159,9 +159,14 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
   set that is ready already.
 - When a set ends, the App deletes its branch `bugfix/<repo>-<number>` in each repo, so that a later set for the issue
   can push. A branch stays if its PR is still open, or if its newest commit is not the pipeline's.
-- If all PRs of the set were merged, the issue gets `fixed-on-master` and stays open. When the newest version of polars-bio
-  on PyPI has the fix, the pipeline closes the issue with a comment and takes the label off. It leaves an issue alone that
-  somebody closed, reopened after that, or took the label off.
+- If all PRs of the set were merged, the issue gets `fixed-on-master` and stays open. The pipeline closes the issue with a
+  comment and takes the label off when the newest release has the fix:
+  - an issue of polars-bio: the newest version of polars-bio on PyPI;
+  - an issue of formats or functions: the newest GitHub release (no draft, no pre-release) of that same repo, which must
+    have the merge commit of the set's PR there. A release of polars-bio alone does not close it. A set without a PR in
+    the issue's own repo waits for polars-bio as above.
+
+  It leaves an issue alone that somebody closed, reopened after that, or took the label off.
 
 ## Landing
 
@@ -332,8 +337,9 @@ Then this happens, without another approval:
 4. `land.yml` gives the next PR a landing commit: it merges `master` into the PR and moves the pins to the releases. The
    proof and CI run again on it, and the evidence comment says "Run again after the pins moved to ...". Then this PR
    goes into the queue. A PR without a release to pin goes there as it is.
-5. After the last merge the issue gets the label `fixed-on-master` and stays open. It is closed when the polars-bio
-   version with the fix is on PyPI.
+5. After the last merge the issue gets the label `fixed-on-master` and stays open. An issue of polars-bio is closed when
+   the polars-bio version with the fix is on PyPI; an issue of formats or functions when a release of its own repo has
+   the fix.
 
 The pipeline never releases polars-bio.
 

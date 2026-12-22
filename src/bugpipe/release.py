@@ -1,8 +1,12 @@
-"""After a set has ended: its issue stays open until the fix is in a release of polars-bio on PyPI.
+"""After a set has ended: its issue stays open until the fix is in a release.
+
+An issue of polars-bio waits for a release of polars-bio on PyPI. An issue of formats or functions
+waits for a release of its own repo on GitHub that has the merge of its PR there (`own_repo`).
 
 Every closed set may have an issue that waits. `FixSet.release_done` says that nothing is left to do,
-and `release_seen` up to which version PyPI was looked at, so that a version is looked at once. What
-must be known for that is read in `look_for_release` of loop.py. No network here.
+and `release_seen` up to which version was looked at, so that a version is looked at once: a version
+of polars-bio, or the tag of a release of the own repo, such as v1.17.3. What must be known for that
+is read in `look_for_release` of loop.py. No network here.
 """
 
 import json
@@ -15,9 +19,14 @@ from bugpipe.comment import DISCLAIMER
 from bugpipe.fix_answer import free_text
 from bugpipe.github import PIPELINE_REPO
 from bugpipe.sets import RELEASE, FixSet, SetKind, from_json, to_json
+from bugpipe.verdict import IssueRepo
 
 FIXED = "fixed-on-master"
 PROJECT = "https://pypi.org/project/polars-bio"
+UPSTREAM_REPOS: dict[IssueRepo, str] = {  # the repos with releases of their own on GitHub
+    "formats": "biodatageeks/datafusion-bio-formats",
+    "functions": "biodatageeks/datafusion-bio-functions",
+}
 REFUSED_TIME = timedelta(hours=6)  # after that a person has to close the issue
 
 WAITING_TEXT = (
@@ -27,11 +36,35 @@ WAITING_TEXT = (
 )
 
 
-def waiting_text(kind: SetKind = "bug") -> str:
-    """What the issue is told about the label: the same words for a feature, but for what is fixed."""
+def waiting_text(kind: SetKind = "bug", repo: str = "polars-bio") -> str:
+    """What the issue is told about the label: the same words for a feature, but for what is fixed.
+    `repo`: the one whose release closes the issue, see `own_repo`."""
+    text = WAITING_TEXT
+    if repo in UPSTREAM_REPOS:
+        name = _name(repo)
+        text = text.replace("for the next release.", f"for the next release of {name}.").replace(
+            "a release of polars-bio with the fix is on PyPI", f"a release of {name} with the fix is published"
+        )
     if kind == "feature":
-        return WAITING_TEXT.replace("it is fixed,", "it is done,").replace("with the fix", "with the change")
-    return WAITING_TEXT
+        return text.replace("it is fixed,", "it is done,").replace("with the fix", "with the change")
+    return text
+
+
+def own_repo(s: FixSet) -> str:
+    """The repo whose release closes the issue of the set: formats or functions for an issue there
+    whose fix has a PR there, else polars-bio."""
+    return s.issue_repo if s.issue_repo in UPSTREAM_REPOS and s.issue_repo in s.prs else "polars-bio"
+
+
+def _name(repo: str) -> str:
+    return UPSTREAM_REPOS[repo].split("/")[1]  # type: ignore[index]
+
+
+def _valid_version(s: FixSet, version: str) -> bool:
+    """A version of polars-bio, or the tag of a release of the own repo."""
+    if own_repo(s) == "polars-bio":
+        return bool(RELEASE.fullmatch(version))
+    return version.startswith("v") and bool(RELEASE.fullmatch(version[1:]))
 
 
 Step = Literal["close", "stop"]  # "stop": GitHub refuses to close the issue, so a person has to
@@ -89,8 +122,18 @@ def waits(s: FixSet) -> bool:
 
 
 def to_look_at(sets: Iterable[FixSet], newest: str) -> list[FixSet]:
-    """The sets for which this version is a new one."""
-    return [s for s in sets if waits(s) and _numbers(newest) > _numbers(s.release_seen)]
+    """The sets of polars-bio for which this version is a new one."""
+    return [s for s in sets if waits(s) and own_repo(s) == "polars-bio" and _numbers(newest) > _numbers(s.release_seen)]
+
+
+def to_look_at_own(sets: Iterable[FixSet], repo: str, tag: str) -> list[FixSet]:
+    """The sets that wait for a release of `repo`, and for which its release `tag` is a new one. A
+    version of polars-bio that was seen before this rule does not count: only a tag is of the repo."""
+    return [
+        s for s in sets
+        if waits(s) and own_repo(s) == repo
+        and (not s.release_seen.startswith("v") or _numbers(tag[1:]) > _numbers(s.release_seen[1:]))
+    ]  # fmt: skip
 
 
 def left_alone(i: IssueState) -> str:
@@ -137,7 +180,11 @@ def comment(a: ReleaseAction) -> tuple[str, str]:
     """The key of the comment and its text, without the marker."""
     feature = a.set.kind == "feature"
     done = "The change" if feature else "The fix"
-    there = f"polars-bio {a.version}, which is on PyPI: {PROJECT}/{a.version}/"
+    if (repo := own_repo(a.set)) in UPSTREAM_REPOS:
+        url = f"https://github.com/{UPSTREAM_REPOS[repo]}/releases/tag/{a.version}"  # type: ignore[index]
+        there = f"{_name(repo)} {a.version}, which is released: {url}"
+    else:
+        there = f"polars-bio {a.version}, which is on PyPI: {PROJECT}/{a.version}/"
     if a.step == "close":
         parts = [
             f"{done} is in {there}",
@@ -169,9 +216,9 @@ def actions_from_json(text: str) -> list[ReleaseAction]:
     for x in _items(text):
         if x.keys() != {"set", "step", "version"} or x["step"] not in get_args(Step):
             raise ValueError("a step has an unknown form")
-        if not isinstance(x["version"], str) or not RELEASE.fullmatch(x["version"]):
-            raise ValueError("a version has an unknown form")
         s = from_json(x["set"])
+        if not isinstance(x["version"], str) or not _valid_version(s, x["version"]):
+            raise ValueError("a version has an unknown form")
         if not waits(s):
             raise ValueError("the set waits for no release")
         found.append(ReleaseAction(s, x["step"], x["version"]))

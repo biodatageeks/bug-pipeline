@@ -10,8 +10,8 @@ name: scan
 # release, hand a set over or close it. After a release of formats they do the same for the bump,
 # a PR in functions that moves its pins (bump.yml, src/bugpipe/bump.py). They also report the two
 # checks of the App on all open PRs, which the rulesets of the three repos ask for
-# (src/bugpipe/merge_checks.py), and close fixed issues once a release of polars-bio on PyPI has
-# the fix (src/bugpipe/release.py).
+# (src/bugpipe/merge_checks.py), and close fixed issues once a release has the fix: for polars-bio
+# a version on PyPI, for formats and functions a release of their own repo (src/bugpipe/release.py).
 #
 # The job `backfill` gives old entries of triage.json their kind and outcome, from the
 # artifacts of their triage. It cannot disturb the scan either.
@@ -109,7 +109,7 @@ jobs:
         run: uv run --no-sync --project bug-pipeline bugpipe sets-checks --out "$RUNNER_TEMP/steps/checks.json"
       # On its own too: if PyPI or GitHub does not answer here, the next scan looks again.
       - id: released
-        name: Find the fixed issues whose fix is in a release on PyPI
+        name: Find the fixed issues whose fix is in a release
         continue-on-error: true
         timeout-minutes: 3
         env:
