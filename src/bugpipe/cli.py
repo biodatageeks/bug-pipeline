@@ -1205,7 +1205,8 @@ def _sets_checks(args: argparse.Namespace, env: Env) -> None:
         print(line)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(loop.reports_json(checks), encoding="utf-8")
-    args.out.with_name(QUEUE_FILE).write_text(loop.queue_json(queue), encoding="utf-8")
+    if queue:
+        args.out.with_name(QUEUE_FILE).write_text(loop.queue_json(queue), encoding="utf-8")
     _output(due=_true_or_false(bool(checks or queue)))
 
 
