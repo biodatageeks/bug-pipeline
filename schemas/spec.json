@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["change", "files"],
+  "properties": {
+    "change": {"type": "string"},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "markdown"],
+        "properties": {
+          "path": {"type": "string"},
+          "markdown": {"type": "string"}
+        }
+      }
+    }
+  }
+}

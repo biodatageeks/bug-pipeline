@@ -115,10 +115,18 @@ def is_bump(p: OpenPull, bump: "Bump | None", config: Config) -> bool:
     )
 
 
+def managed(p: OpenPull, config: Config) -> bool:
+    # Maintainers can seed a proposal. Reserve the same-repo branch for the whole
+    # life of that PR, including the time before an implementation set exists.
+    return p.author == config.app or (
+        p.repo == "polars-bio" and re.fullmatch(r"spec/polars-bio-[1-9][0-9]{0,9}", p.branch or "") is not None
+    )
+
+
 def _approval(
     p: OpenPull, sets: "Sequence[FixSet]", config: Config, bump: "Bump | None", exact: bool | None
 ) -> tuple[bool | None, str]:
-    if p.author == config.app:
+    if managed(p, config):
         if is_bump(p, bump, config):
             if exact is None:
                 return None, "The commit could not be checked in this scan"
@@ -154,7 +162,7 @@ def by_label(p: OpenPull, config: Config) -> tuple[bool | None, str] | None:
     an approval of the head if it was added after the head was pushed. Its newest `labeled` event
     decides, so somebody else adding it again takes it away.
     """
-    if p.draft or LABEL not in p.labels or p.author == config.app:
+    if p.draft or LABEL not in p.labels or managed(p, config):
         return None
     if p.label_unread:
         return None, f"The events of {LABEL} could not be read in this scan"
@@ -173,7 +181,7 @@ def by_label(p: OpenPull, config: Config) -> tuple[bool | None, str] | None:
 def to_queue(p: OpenPull, config: Config) -> bool:
     """Whether the App puts this PR into the merge queue: it is not the pipeline's, it is green by
     LABEL, and it is not in the queue yet. A set's PRs and the bump have their own steps."""
-    if p.author == config.app or p.base != BASE or p.queue_commit or p.draft:
+    if managed(p, config) or p.base != BASE or p.queue_commit or p.draft:
         return False
     return _approval(p, (), config, None, False)[0] is True and (by_label(p, config) or (False,))[0] is True
 
@@ -280,7 +288,7 @@ def wanted_reports(
                 by_commit.setdefault((p.repo, commit), []).append(p)
     out: list[Report] = []
     for (repo, commit), group in by_commit.items():
-        ours = [p for p in group if p.author == config.app]
+        ours = [p for p in group if managed(p, config)]
         judged = [_approval(p, sets, config, bump, exact) for p in ours or group]
         ok = all(g for g, _ in judged) if ours else any(g for g, _ in judged)
         why = next((w for g, w in judged if g == ok), judged[0][1])
