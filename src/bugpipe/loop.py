@@ -24,7 +24,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
 
-from bugpipe import bump, release
+from bugpipe import bump, release, specs
 from bugpipe.bump import Bump, BumpAction, BumpFacts
 from bugpipe.codex import read_codex, threads_to_resolve
 from bugpipe.comment import DISCLAIMER
@@ -69,6 +69,7 @@ from bugpipe.land import (
 )
 from bugpipe.evidence import landing_state, load_proof, proof_state
 from bugpipe.merge_checks import (
+    managed,
     APPROVAL_CHECK,
     BASE,
     PINS_CHECK,
@@ -723,7 +724,7 @@ def read_facts(
         issue_labels=frozenset(issue.labels),
         heads=heads,
         prs_open={repo: p.open for repo, p in pulls.items()},
-        other_fix_prs=fix_prs,
+        other_fix_prs=tuple(n for n in fix_prs if not s.proposal or n != s.prs.get(s.issue_repo)),
         ci=ci,
         evidence=s.evidence,
         claude=review,
@@ -1438,13 +1439,16 @@ def _step_action(
     raise ValueError(f"{step} is not done by the App")
 
 
+Candidate = tuple[str, int, str, SetKind] | tuple[str, int, str, SetKind, specs.Proposal]
+
+
 def plan(
     sets: list[FixSet],
     seen: Mapping[tuple[str, int], tuple[FixSet, Seen]],
     ended: Mapping[tuple[str, int], Ended],
     config: Config,
     now: datetime,
-    new: Sequence[tuple[str, int, str, SetKind]] = (),
+    new: Sequence[Candidate] = (),
     base: Mapping[str, str] | None = None,
     landing: bool = False,
     with_bump: BumpSeen | None = None,
@@ -1566,10 +1570,16 @@ def plan(
         pair = (after_bump, with_bump.facts) if with_bump and after_bump else None
         _ask_for_releases(out, seen, idle, config, now, pair)
     out.sets.sort(key=lambda s: places[_key(s)])
-    for repo, number, size, kind in new:
+    for repo, number, size, kind, *proposal in new:
+        if (repo, number) in places:
+            continue
         if base is None:
             break
         made = new_set(repo, number, size, base, now, kind)
+        if proposal:
+            pr = proposal[0]
+            made = replace(made, proposal=pr.change, proposal_head=pr.head,
+                           prs={repo: pr.number}, heads={repo: pr.head})
         if not _may_start(out.sets, config, now):
             break
         out.sets.append(made)
@@ -1649,13 +1659,13 @@ def _may_start(sets: list[FixSet], config: Config, now: datetime) -> bool:
 
 def new_candidates(
     r: Reader, issues: list[OpenIssue], sets: list[FixSet], config: Config, now: datetime
-) -> list[tuple[str, int, str, SetKind]]:
+) -> list[Candidate]:
     """The issues that may get a set now, after their labels were read with REST.
 
     GraphQL does not tell a label of the Codex request App from one of the maintainer. An
     issue whose events cannot be read gets no set.
     """
-    found = []
+    found: list[Candidate] = []
     for candidate in sets_to_start(issues, sets, config, now):
         (issue,) = [i for i in issues if (i.repo, i.number) == (candidate.repo, candidate.number)]
         try:
@@ -1673,6 +1683,19 @@ def new_candidates(
             print(f"Left out {issue.repo} {issue.number}: a label was set or removed by somebody else.")
             continue
         found.append((issue.repo, issue.number, size, kind_of(checked)))
+    # A large design gets the same bounded implementation budget and proof as an M feature.
+    seen = {_key(s) for s in sets}
+    for issue in sorted(issues, key=lambda i: i.arrived):
+        if (issue.repo != specs.REPO or specs.SPEC not in issue.labels
+                or (issue.repo, issue.number) in seen or not _may_start(sets, config, now)):
+            continue
+        try:
+            change = specs.Proposals(config, r.runner).implementation(issue, now)
+        except (GhError, Unreadable, ValueError, KeyError, TypeError):
+            print(f"Cannot verify the proposal for {issue.repo} {issue.number}.")
+            continue
+        if change:
+            found.append((issue.repo, issue.number, "M", "feature", change))
     return found
 
 
@@ -1758,7 +1781,7 @@ def due_checks(
 def _read_label_of(r: Reader, p: OpenPull, config: Config) -> OpenPull:
     """The PR with who added `approved:merge` last and when its head was pushed, if the label is
     on a PR that is not the pipeline's. If that cannot be read, its label decides nothing new."""
-    if APPROVE not in p.labels or p.draft or p.author == config.app or p.base != BASE:
+    if APPROVE not in p.labels or p.draft or managed(p, config) or p.base != BASE:
         return p
     try:
         events = r.labels(p.repo, p.number)

@@ -160,7 +160,9 @@ class FixSet:
     release_seen: str = ""  # the newest version on PyPI, or tag of the own repo, that was looked at; it lacks the fix
     release_done: bool = False  # the issue was closed for a release, or the pipeline leaves it alone
     release_refused: datetime | None = None  # when GitHub refused first to close it; why: `land_error`
-    kind: SetKind = "bug"  # what the set is for; a feature request needs the label `approved:feature`
+    proposal_head: str = ""  # the approved commit, kept across implementation rounds
+    proposal: str = ""  # validated change id for a spec-backed implementation
+    kind: SetKind = "bug"  # direct feature approval or a PR with an approved proposal
     # The ids of the findings that `open_findings` counts, round by round. Codex's keep theirs while
     # the thread is open, and Claude's review keeps the id of one of its own that is still open. A
     # record from before the ids were kept has fewer: the rounds without them count as progress.
@@ -217,7 +219,8 @@ class Facts:
 
 def branch(s: FixSet) -> str:
     """The branch of the set, with the same name in every repository."""
-    return f"bugfix/{s.issue_repo}-{s.number}"
+    prefix = "spec" if s.proposal else "bugfix"
+    return f"{prefix}/{s.issue_repo}-{s.number}"
 
 
 def comment_key(s: FixSet, step: Step, at: datetime | None = None) -> str:
@@ -915,17 +918,23 @@ def _why(kind: SetKind, size: Size) -> str:
     return f"it is {what} and has the size {size}"
 
 
-def size_to_fix(issue: OpenIssue, config: Config) -> Size | None:
-    """The size of an issue that the pipeline may fix or build by itself, or None."""
+def may_start(issue: OpenIssue, config: Config) -> bool:
     if issue.is_locked or issue.fix_prs:
-        return None
+        return False
     # Other people can set and remove labels in these repositories too.
     trusted = {config.app, *config.approvers}
     for label in STOP_LABELS:
         # A triage removes all labels of triage. That counts only for the App's own ones.
         own = issue.labelled_by.get(label) == config.app
         if _in_force(label, issue, trusted if own else set(config.approvers)):
-            return None
+            return False
+    return True
+
+
+def size_to_fix(issue: OpenIssue, config: Config) -> Size | None:
+    """The size of an issue that the pipeline may fix or build by itself, or None."""
+    if not may_start(issue, config) or "approved:spec" in issue.labels:
+        return None
     sizes = [label for label in issue.labels if label.startswith("size:")]
     if sizes not in (["size:S"], ["size:M"]):
         return None
@@ -941,6 +950,7 @@ def size_to_fix(issue: OpenIssue, config: Config) -> Size | None:
         needed = ("confirmed", *sizes)
     else:
         return None
+    trusted = {config.app, *config.approvers}
     if not all(issue.labelled_by.get(label) in trusted for label in needed):
         return None
     return "S" if sizes == ["size:S"] else "M"
@@ -1004,7 +1014,7 @@ _LANDING_FIELDS = frozenset({
 
 
 # A bug's JSON stays as it was before kinds, and one without findings as before their ids.
-_OMITTED_AT_DEFAULT = _LANDING_FIELDS | {"kind", "open_ids"}
+_OMITTED_AT_DEFAULT = _LANDING_FIELDS | {"kind", "open_ids", "proposal", "proposal_head"}
 
 
 def _default_of(f: Any) -> Any:
@@ -1117,9 +1127,16 @@ def _fix_set(item: Any) -> FixSet:
         release_seen=_string(item["release_seen"]),
         release_done=_bool(item["release_done"]),
         release_refused=None if item["release_refused"] is None else _time(item["release_refused"]),
+        proposal=_string(item["proposal"]),
+        proposal_head=_string(item["proposal_head"]),
         kind=_one_of(get_args(SetKind), item["kind"]),
         open_ids=tuple(tuple(_text(id) for id in _list(found)) for found in _list(item["open_ids"])),
     )
+    if s.proposal or s.proposal_head:
+        if (s.kind != "feature" or s.issue_repo != "polars-bio" or set(s.prs) != {"polars-bio"}
+                or not re.fullmatch(r"[a-z][a-z0-9-]{1,79}", s.proposal)
+                or not re.fullmatch(r"[0-9a-f]{40}", s.proposal_head)):
+            raise ValueError("invalid proposal")
     # The tag of a release, such as v1.17.3, only for a set that waits for its own repo (release.own_repo).
     own = s.issue_repo in ("formats", "functions") and s.issue_repo in s.prs
     seen = s.release_seen.removeprefix("v") if own else s.release_seen

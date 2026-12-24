@@ -45,7 +45,7 @@ other way round, see [Landing](#the-release-app).
 
 - Labels, the same in all three: `confirmed`, `needs-info`, `fixed-on-master`, `needs-human`, `pipeline:skip`,
   `size:S`, `size:M`, `size:L`, `size:XL`, `repo:polars-bio`, `repo:formats`, `repo:functions`. Also `accept:review` and
-  `approved:merge` and `approved:feature`, see [Landing](#the-labels) and [Fixes](#fixes).
+  `approved:merge`, `approved:feature` and, on polars-bio, `approved:spec` and `approved:implementation`, see [Landing](#the-labels) and [Fixes](#fixes).
 - `master` is protected in all three: one approval, no force push, and only admins may push. In formats and functions
   the release App may push too. The [rulesets](#rulesets-and-the-merge-queue) replace this.
 - No workflow of the pipeline is stored there. Issues and new commits are found by `scan.yml` in this repository.
@@ -122,7 +122,7 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
   by default it is a dry run, which shows the PRs in its summary and pushes nothing.
 - A feature request of size S or M gets a set too, if all of this holds: the issue has `enhancement` and `size:S` or
   `size:M`, set by the App or an approver, and no `confirmed` (an issue with `confirmed` is always a bug); and it has
-  `approved:feature`, set by a name in `approvers`. The label of the App never counts. L and XL features get no set.
+  `approved:feature`, set by a name in `approvers`. The label of the App never counts. L and XL features use [OpenSpec proposals](#openspec-proposals).
   A set keeps the kind it started with. If an approved feature is later confirmed as a bug, the feature set keeps
   refusing. A maintainer can then build it by hand, or close the issue's set.
 - **The proof of a feature.** A feature set starts only if the newest readable triage of the issue judged it
@@ -167,6 +167,36 @@ step, starts `fix.yml` and `review.yml`, and the jobs after it mark PRs as ready
     the issue's own repo waits for polars-bio as above.
 
   It leaves an issue alone that somebody closed, reopened after that, or took the label off.
+
+### OpenSpec proposals
+
+Create `approved:spec` and `approved:implementation` on polars-bio. Set both
+`PIPELINE_ENABLED` and `FIXES_ENABLED` to `true`. The usual App, Claude and
+Codex credentials suffice. Only direct label events by configured approvers count.
+
+1. Add `approved:spec` to an open, unlocked polars-bio enhancement with a trusted
+   `size:L` or `size:XL` label. The normal stop labels, a competing fix PR or
+   `confirmed` prevent admission. The issue form may have set `enhancement`.
+2. Run `gh workflow run spec.yml` on main or wait for the half-hourly schedule.
+   Each run advances one proposal. Only Markdown for a single new change is
+   allowed. Generated documents must pass strict OpenSpec validation. To seed a
+   proposal yourself, validate it with `openspec validate <change> --strict --no-interactive`
+   and open one non-draft PR from `spec/polars-bio-<issue>` to master in the same
+   repository. Use `Refs #<issue>` in the description so the issue stays open.
+3. Review the proposal and add `approved:implementation` on that PR. Leave
+   `approved:spec` on the issue. The scan verifies the label after the last push,
+   the original PR, a clean Codex review and a spec-only diff. Reapply the PR
+   label after any proposal revision. An ambiguous or closed PR, an orphaned
+   branch, a missing review or the configured commit limit requires inspection.
+   Check the spec workflow log. A missing Codex request is retried automatically.
+4. The normal scan records the PR number and approved commit in the feature set.
+   Implementation uses the ordinary triage proof and M budget of 400 changed lines
+   excluding tests, pins and lockfiles. The issue retains its L or XL label.
+   Changes requiring another repository or a larger patch need a maintainer.
+   Each push preserves the approved files. Claude and Codex review the implementation.
+   Add `approved:merge` only after the PR is ready. The usual landing and release
+   process follows. Do not downgrade the pipeline while proposal sets are active,
+   since older versions discard the proposal commit and branch information.
 
 ## Landing
 
@@ -307,6 +337,8 @@ approver in person: a label that was set through an App, also with the maintaine
 | Label | Where | What it does |
 | --- | --- | --- |
 | `approved:merge` | the first PR of a ready set, in the order formats, functions, polars-bio | Approves the merge of the whole set, at its newest commits. It must be newer than these commits. It does nothing while `LANDING_ENABLED` is not `true` |
+| `approved:spec` | polars-bio issue | Authorizes a proposal for a size L or XL enhancement |
+| `approved:implementation` | Open proposal PR | Approves the current proposal for implementation on the same PR |
 | `approved:feature` | the issue | Lets the pipeline build this feature request (size S or M), if triage also proved on master that the feature is missing, see [Fixes](#fixes). It does not approve a merge |
 | `accept:review` | the issue | Overrules the findings of Claude and Codex for the newest commits. It must be newer than these commits. CI and the proof must still be green. It does not approve the merge |
 

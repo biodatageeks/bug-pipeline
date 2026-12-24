@@ -469,9 +469,11 @@ def test_finish_gets_kind_and_outcome_from_publish():
 def test_the_timers_avoid_the_busy_minutes():
     """GitHub delays or skips timers, above all those at a full hour."""
     timers = [t for name in WORKFLOWS for t in (triggers(name).get("schedule") or [])]
-    ((minutes, *rest),) = [t["cron"].split() for t in timers]  # that of scan.yml
-    assert rest == ["*", "*", "*", "*"]
-    assert all(m.isdigit() and int(m) % 2 and 5 < int(m) < 58 for m in minutes.split(","))
+    assert len(timers) == 2  # scan.yml and spec.yml
+    for timer in timers:
+        minutes, *rest = timer["cron"].split()
+        assert rest == ["*", "*", "*", "*"]
+        assert all(m.isdigit() and int(m) % 2 and 5 < int(m) < 58 for m in minutes.split(","))
 
 
 # --- wheels.yml ---
@@ -1619,17 +1621,18 @@ def test_each_kind_is_where_it_belongs():
         for k in ks:
             by_kind.setdefault(k, set()).add(name)
     assert by_kind == {
-        "claude": {"triage.yml:read", "triage.yml:judge", "fix.yml:write", "review.yml:claude"},
+        "claude": {"triage.yml:read", "triage.yml:judge", "fix.yml:write", "review.yml:claude", "spec.yml:claude"},
         "code of a fix": {
             "triage.yml:run", "prove.yml:build", "prove.yml:prove", "fix.yml:lock-1", "fix.yml:lock-2",
             "land.yml:merge", "bump.yml:merge",
         },
         "PR App": {
+            "spec.yml:publish",
             "fix.yml:admit", "triage.yml:publish", "triage.yml:give-up", "scan.yml:sets-steps", "fix.yml:push-1",
             "fix.yml:push-2", "fix.yml:push-3", "fix.yml:evidence", "fix.yml:tell", "fix.yml:refuse",
             "review.yml:publish", "land.yml:push", "land.yml:evidence", "bump.yml:push",
         },
-        "Codex request": {"review.yml:codex"},
+        "Codex request": {"review.yml:codex", "spec.yml:codex"},
     }  # fmt: skip
 
 
@@ -1661,10 +1664,11 @@ def test_the_app_token_of_admit_only_reads_actions():
     assert admit["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
-def test_the_codex_token_is_in_one_job_that_checks_out_nothing():
+@pytest.mark.parametrize("workflow", ["review.yml", "spec.yml"])
+def test_the_codex_token_is_in_isolated_jobs_that_check_out_nothing(workflow):
     text = {name: json.dumps(job) for name, job in ALL_JOBS.items()}
-    assert [name for name, t in text.items() if "CODEX_REQUEST_TOKEN" in t] == ["review.yml:codex"]
-    job = review()["codex"]
+    assert [name for name, t in text.items() if "CODEX_REQUEST_TOKEN" in t] == ["review.yml:codex", "spec.yml:codex"]
+    job = WORKFLOWS[workflow]["jobs"]["codex"]
     assert not any("uses" in s for s in job["steps"])  # no checkout, no action at all
     (step,) = job["steps"]
     assert step["env"]["GH_TOKEN"] == "${{ secrets.CODEX_REQUEST_TOKEN }}"
@@ -1672,7 +1676,11 @@ def test_the_codex_token_is_in_one_job_that_checks_out_nothing():
     from bugpipe.codex import REQUEST
 
     assert step["env"]["REQUEST"] == REQUEST
-    assert step["run"].count("gh ") == 1 and "for pr in $PRS" in step["run"]
+    assert step["run"].count("gh ") == 1
+    if workflow == "review.yml":
+        assert "for pr in $PRS" in step["run"]
+    else:
+        assert '[[ $PR =~ ^[1-9][0-9]*$ ]]' in step["run"]
     assert '-f body="$REQUEST"' in step["run"]
     assert job["permissions"] == {}
 

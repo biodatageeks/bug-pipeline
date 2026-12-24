@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
-from bugpipe import alert, bump, loop, proof, release, rounds
+from bugpipe import alert, bump, loop, proof, release, rounds, specs
 from bugpipe import status as dashboard
 from bugpipe.codex import answer_marker
 from bugpipe.review_answer import require_diffs
@@ -1111,7 +1111,7 @@ def _sets(args: argparse.Namespace, env: Env) -> None:
         if found:
             ended[s.issue_repo, s.number] = found
         seen[s.issue_repo, s.number] = (s, facts)
-    new: list[tuple[str, int, str, SetKind]] = []
+    new: list[loop.Candidate] = []
     base = None
     if _fixes_enabled():
         issues = [i for repo in config.repos for i in r.open_issues(repo)]
@@ -1355,6 +1355,17 @@ def _fix_admit(args: argparse.Namespace, env: Env) -> None:
     size = sizes[0] if len(sizes) == 1 else None
     loaded = Sets(runner=env.runner).load_sets()
     own = [s for s in loaded if (s.issue_repo, s.number) == (args.repo, args.number)]
+    if own and own[0].proposal and own[0].heads[args.repo] == own[0].proposal_head:
+        proposals = specs.Proposals(config, env.runner)
+        checked = proposals.implementation(hub.open_issue(args.repo, args.number), env.now)
+        if not checked or (checked.head, checked.number) != (own[0].proposal_head, own[0].prs[args.repo]):
+            _output(start="false")
+            print("Not started: the proposal or its implementation approval could not be verified.")
+            return
+    elif not own and (specs.SPEC in issue.labels or specs.BUILD in issue.labels):
+        _output(start="false")
+        print("Only the scan may start an implementation from a proposal.")
+        return
     manual = args.manual or args.dry_run
     kind = kind_of(issue)  # the kind of a set that a person starts
     if args.update:
@@ -1583,6 +1594,9 @@ def _fix_inputs(
     for c in report["comments"]:
         c["body"] = rounds.lines(c["body"])
     _write_json(out / "case" / "issue.json", report)
+    if s.proposal:
+        contract = specs.Proposals(config, env.runner).contract(s.proposal_head, s.proposal)
+        _write_json(out / "case" / "proposal.json", contract)
     judged = _triage_files(env, args.repo, args.number, out, s.kind)
     moved = None
     with tempfile.TemporaryDirectory() as temp:
@@ -1759,7 +1773,7 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
     s = from_json(json.loads((args.round / "set.json").read_text(encoding="utf-8")))
     w = loop.Writer(config, args.login, env.runner)
     told = False
-    if args.result == "fix":
+    if args.result == "fix" and not s.proposal:
         label = f"size:{s.size}"
         w.add_labels(s.issue_repo, s.number, [label])
         w.remove_label(s.issue_repo, s.number, "size:S" if s.size == "M" else "size:M")
@@ -1782,7 +1796,8 @@ def _fix_tell(args: argparse.Namespace, env: Env) -> None:
             reason = f"Claude found no fix of size {s.size}: {answer.give_up}"
         else:
             reason = "the fix needs more than 400 changed lines, which is size L"
-            w.add_labels(s.issue_repo, s.number, ["size:L"])
+            if not s.proposal:
+                w.add_labels(s.issue_repo, s.number, ["size:L"])
             for label in ("size:S", "size:M"):
                 w.remove_label(s.issue_repo, s.number, label)
         labels = [(s.issue_repo, s.number)] + ([(lead, s.prs[lead])] if (lead := loop.lead(s)) else [])
@@ -1907,7 +1922,10 @@ def _review_inputs(args: argparse.Namespace, env: Env, r: "loop.Reader", hub: Gi
     for c in report["comments"]:
         c["body"] = rounds.lines(c["body"])
     _write_json(out / "case" / "issue.json", report)
-    _write_json(out / "case" / "set.json", {"repos": [x for x in loop.ORDER if x in s.prs], "size": s.size, "kind": s.kind})
+    case = {"repos": [x for x in loop.ORDER if x in s.prs], "size": s.size, "kind": s.kind}
+    if s.proposal:
+        case["proposal"] = s.proposal
+    _write_json(out / "case" / "set.json", case)
     if not s.fix_run:
         raise CommandError("the set has no fix run whose artifacts could be read")
     with tempfile.TemporaryDirectory() as temp:

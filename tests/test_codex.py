@@ -889,3 +889,22 @@ def test_no_thread_is_resolved_in_any_other_case(change, head, now, left):
 
     found = threads_to_resolve(repaired(change), head, CONFIG, now)
     assert len(found) == left and "PRRT_kwDOWWMVXM7F-Sdv" not in found
+
+
+def test_standalone_confirmation_needs_an_older_commit_and_a_clean_receipt():
+    from bugpipe.codex import older_standalone
+
+    base = repaired()
+    base = replace(base, threads=(), reviews=())
+    for commit in (OLD, REPAIRED, None):
+        seen = replace(base, reviews=(in_review(commit=commit),))
+        result = read_codex(seen, "polars-bio", REPAIRED, CONFIG, LATE)
+        assert result.status == "done" and len(result.findings) == 1
+        assert older_standalone(seen, REPAIRED, CONFIG, LATE, result.findings) == (commit == OLD)
+    seen = replace(base, comments=base.comments + (in_comment(OLD),))
+    result = read_codex(seen, "polars-bio", REPAIRED, CONFIG, LATE)
+    assert older_standalone(seen, REPAIRED, CONFIG, LATE, result.findings)
+    missing = replace(seen, comments=tuple(c for c in seen.comments if "codex-review-receipt" not in c.body))
+    assert not older_standalone(missing, REPAIRED, CONFIG, LATE, result.findings)
+    done = replace(seen, comments=seen.comments + (answer(id="codex-comment-6"),))
+    assert read_codex(done, "polars-bio", REPAIRED, CONFIG, LATE) == Review("done", {"polars-bio": REPAIRED}, ())

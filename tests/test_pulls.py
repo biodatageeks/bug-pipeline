@@ -1096,3 +1096,42 @@ def test_the_comments_of_a_pull_request_say_feature_and_change_for_a_feature_set
     assert "The automatic change is ready for a maintainer" in pulls.ready_text(feat, CONFIG)
     assert "The automatic fix stopped" in pulls.hand_over_text(bug, "why", CONFIG)
     assert "The automatic change stopped" in pulls.hand_over_text(feat, "why", CONFIG)
+
+
+def test_implementation_extends_the_approved_proposal_on_the_same_pr(world):
+    repo, name, change = "polars-bio", "spec/polars-bio-7", "add-selection"
+    tree = world.clone(repo, world.base[repo])
+    root = f"openspec/changes/{change}"
+    for path in ["proposal.md", "tasks.md", "specs/vcf/spec.md"]:
+        file = tree / root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("Approved contract\n")
+    git("add", "--all", cwd=tree)
+    git("commit", "-qm", "Propose the change", cwd=tree)
+    git("push", "origin", f"HEAD:refs/heads/{name}", cwd=tree)
+    head = git("rev-parse", "HEAD", cwd=tree).strip()
+    s = replace(a_set(world), kind="feature", proposal=change, proposal_head=head,
+                prs={repo: 556}, heads={repo: head})
+    label = {"name": "approved:implementation"}
+    person = {"login": CONFIG.approvers[0]}
+    world.hub.pulls[repo, 556] = {
+        "number": 556, "node_id": "PR_pb_556", "state": "open", "draft": False,
+        "head": {"ref": name, "repo": {"full_name": CONFIG.repos[repo]}}, "base": {"ref": "master"},
+        "user": person, "labels": [label],
+    }
+    patches = {repo: world.patch(repo, FIXES[repo])}
+    with pytest.raises(PublishError, match="withdrawn"):
+        publish(world, s, answer(patches), patches)
+    assert not world.pushes()
+    world.hub.label_events[repo, 556] = [
+        {"event": "labeled", "label": label, "actor": person, "created_at": NOW.isoformat()}
+    ]
+    first = publish(world, s, answer(patches), patches)
+    assert world.parents(repo, first.heads[repo]) == [head]
+    assert world.hub.pulls[repo, 556]["draft"]
+    second = publish(world, replace(first, round=2), answer(patches), patches)
+    assert second.prs == s.prs and len(world.hub.pulls) == 1
+    assert world.parents(repo, second.heads[repo]) == [first.heads[repo]]
+    assert world.bare_git(repo, "rev-parse", name) == second.heads[repo]
+    assert world.bare_git(repo, "diff", head, second.heads[repo], "--", "openspec") == ""
+    assert world.show(repo, second.heads[repo], "tests/test_new.py") == FIXES[repo]["tests/test_new.py"]

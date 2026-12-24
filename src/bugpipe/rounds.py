@@ -223,7 +223,7 @@ def round_findings(r: Reader, s: FixSet, config: Config, now: datetime, temp: Pa
 
     `s` is the set before the round was started, with the heads of the last one.
     """
-    if not s.prs:
+    if not s.prs or (s.proposal and s.heads[s.issue_repo] == s.proposal_head):
         return []
     seen = read_facts(r, replace(s, status="reviewing"), config, now)  # with Codex
     f = seen.facts
@@ -267,7 +267,12 @@ def case_set(s: FixSet, judged: Sequence[str]) -> dict[str, Any]:
     """case/set.json: one file for both prompts."""
     repos = [r for r in ORDER if r in s.prs] or [r for r in ORDER if r in judged] or [s.issue_repo]
     marked = [dict(zip(("repo", "file"), x.split(" ", 1), strict=True)) for x in s.conflicts]
-    return {"repos": repos, "size": s.size, "kind": s.kind, "local": local_repos(s, judged)} | ({"conflicts": marked} if marked else {})
+    case = {"repos": repos, "size": s.size, "kind": s.kind, "local": local_repos(s, judged)}
+    if marked:
+        case["conflicts"] = marked
+    if s.proposal:
+        case["proposal"] = s.proposal
+    return case
 
 
 def judge_file(raw: str) -> dict[str, Any]:
@@ -344,6 +349,8 @@ def check_fix(
             if patches:
                 raise InvalidAnswer("give_up is set, but there is a patch")
             return Checked("give_up", "Claude gave up", s.size, answer)
+        if s.proposal and set(patches) != {s.issue_repo}:
+            raise InvalidPatch("an approved proposal requires one implementation PR in polars-bio")
         if hidden:
             raise InvalidPatch(f"{hidden} new files are ignored by .gitignore, so the patch would miss them")
         lock = clean / "polars-bio"

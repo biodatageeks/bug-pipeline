@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import quote
 
-from bugpipe import bump, cargo_lock
+from bugpipe import bump, cargo_lock, specs
 from bugpipe import merge_tree as merging
 from bugpipe.codex import Answer, answer_marker
 from bugpipe.comment import DISCLAIMER, block, clean_output, fit
@@ -433,6 +433,10 @@ def publish_set(
     if missing := [r for r in repos if r not in s.base]:
         raise PublishError(f"the set has no starting point in {', '.join(missing)}")
     name = branch(s)
+    if s.proposal:
+        if repos != [specs.REPO]:
+            raise InvalidPatch("an approved proposal requires exactly one polars-bio patch")
+        _check_proposal_pr(gh, s)
     data = {r: patches[r].read_bytes() for r in repos}
     digest = patch_digest(data)  # what the proof must have tested
 
@@ -462,6 +466,8 @@ def publish_set(
         trees[r] = git.build(s.base[r], [data[r]])
         if trees[r] != facts.tree:
             raise InvalidPatch("the patch gives another tree than when it was checked")
+        if s.proposal:
+            trees[r] = _keep_proposal(git, s, trees[r])
         check_markers(r, data[r], s.conflicts)
         if s.updating:
             _check_update(git, r, found[r], s.base[r], trees[r])
@@ -529,6 +535,36 @@ def publish_set(
         gh.edit_pull(r, prs[r], answer.prs[r].title, pr_text(done, r, answer, gh.config))
     _record(gh, done, digest, complete=True)
     return done
+
+
+def _check_proposal_pr(gh: Pulls, s: FixSet) -> None:
+    repo = s.issue_repo
+    n = s.prs[repo]
+    pr = gh.pull(repo, n)
+    if (pr["state"] != "open" or pr["head"]["ref"] != branch(s) or pr["base"]["ref"] != BASE
+            or pr["head"]["repo"]["full_name"] != gh.config.repos[repo]
+            or pr["user"]["login"] not in {*gh.config.approvers, gh.login}):
+        raise PublishError("the proposal PR changed", cause="pull")
+    if s.heads[repo] == s.proposal_head:
+        events = gh.hub.label_events(repo, n)
+        if (events.labelled_by.get(specs.BUILD) not in gh.config.approvers
+                or specs.BUILD in events.removed_by
+                or not any(label["name"] == specs.BUILD for label in pr["labels"])):
+            raise PublishError("implementation approval was withdrawn", cause="pull")
+
+
+def _keep_proposal(git: _Git, s: FixSet, tree: str) -> str:
+    """Implementation patches are relative to master. Restore only the approved Markdown subtree."""
+    git.fetch(s.proposal_head)
+    prefix = f"openspec/changes/{s.proposal}"
+    approved = f"{s.proposal_head}:{prefix}"
+    entries = merging.entries(git._git, approved)
+    if (not specs.allowed(s.proposal, set(entries)) or any(mode != "100644" for mode, _ in entries.values())
+            or git._out("ls-tree", tree, "--", prefix)):
+        raise InvalidPatch("the approved proposal must be a new directory of ordinary Markdown files")
+    git._git("read-tree", tree)
+    git._git("read-tree", f"--prefix={prefix}/", approved)
+    return git._out("write-tree")
 
 
 def _pinned(repo: str, repos: Sequence[str]) -> list[str]:
@@ -890,7 +926,7 @@ def _pull_request(gh: Pulls, s: FixSet, repo: str, answer: FixAnswer) -> int:
         pr.get("state") != "open"
         or head.get("ref") != name
         or str((head.get("repo") or {}).get("full_name", "")).lower() != gh.config.repos[repo].lower()
-        or (pr.get("user") or {}).get("login") != gh.login
+        or (pr.get("user") or {}).get("login") not in ({gh.login, *gh.config.approvers} if s.proposal else {gh.login})
     ):
         raise PublishError(f"the PR in {repo} is not the open PR of the pipeline for this set", cause="pull")
     if not pr.get("draft"):
@@ -1300,6 +1336,10 @@ def pr_text(s: FixSet, repo: str, answer: FixAnswer, config: Config) -> str:
     """The description of the set's PR in this repo: Claude's text as fix_answer.py renders it,
     the other PRs of the set, and what happens next."""
     parts = [PR_MARKER, render_pr_body(answer, repo, f"{config.repos[s.issue_repo]}#{s.number:d}").rstrip("\n")]
+    if s.proposal:
+        parts.append(f"Approved [OpenSpec proposal](https://github.com/{config.repos[repo]}/blob/"
+                     f"{s.proposal_head}/openspec/changes/{s.proposal}/proposal.md) "
+                     f"at `{s.proposal_head[:12]}`. The implementation continues on this PR.")
     if listed := _pr_list(s, config, repo):
         parts.append("\n".join(["The PRs of this set, in the order in which they merge:", *listed]))
     parts.append(

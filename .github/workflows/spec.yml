@@ -1,0 +1,176 @@
+name: spec
+
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: spec
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && vars.PIPELINE_ENABLED == 'true' && vars.FIXES_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      step: ${{ steps.plan.outputs.step }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-sync --project bug-pipeline python -m bugpipe.spec_workflow plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.step && fromJSON(steps.plan.outputs.step).action == 'write'
+        with:
+          name: issue
+          path: case.json
+          retention-days: 1
+          if-no-files-found: error
+
+  claude:
+    needs: plan
+    if: needs.plan.outputs.step && fromJSON(needs.plan.outputs.step).action == 'write'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: issue
+      - name: Read the admitted commit without links or credentials
+        env:
+          HEAD: ${{ fromJSON(needs.plan.outputs.step).head }}
+        run: |
+          [[ $HEAD =~ ^[0-9a-f]{40}$ ]]
+          bug-pipeline/scripts/get_source.sh source polars-bio "$HEAD"
+      - id: input
+        name: Write the prompt
+        run: bug-pipeline/scripts/claude_input.sh bug-pipeline/prompts/spec.md bug-pipeline/schemas/spec.json
+      - id: claude
+        uses: anthropics/claude-code-action@6ecb39ef105a633e22b4d25fe2739fa3dcad4367
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: github-actions[bot]
+          show_full_output: "false"
+          display_report: "false"
+          settings: ${{ github.workspace }}/bug-pipeline/config/claude-settings.json
+          prompt: ${{ steps.input.outputs.prompt }}
+          claude_args: |
+            --model opus
+            --max-turns 50
+            --tools "Read,Grep,Glob"
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+            --json-schema '${{ steps.input.outputs.schema }}'
+      - id: answer
+        name: Take the answer out of the log
+        if: ${{ !cancelled() && steps.claude.outcome != 'skipped' }}
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" "$RUNNER_TEMP/spec.json"
+      - name: Validate the complete proposal without tokens
+        env:
+          STEP: ${{ needs.plan.outputs.step }}
+          OPENSPEC_TELEMETRY: "0"
+        run: |
+          change=$(uv run --no-sync --project bug-pipeline python -m bugpipe.spec_workflow validate "$RUNNER_TEMP/spec.json")
+          cd source/polars-bio
+          npx --yes --package=@fission-ai/openspec@1.2.0 openspec validate "$change" --strict --no-interactive
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/spec.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, claude]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.step &&
+      (needs.claude.result == 'success' || fromJSON(needs.plan.outputs.step).action != 'write')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      pr: ${{ steps.publish.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bug-pipeline
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # On its own, because it builds the package and no token may be around then.
+      - name: Install bugpipe
+        run: uv sync --locked --no-dev --project bug-pipeline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.claude.result == 'success'
+        with:
+          name: proposal
+          path: answer
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PR_APP_ID }}
+          private-key: ${{ secrets.PR_APP_KEY }}
+          owner: biodatageeks
+          repositories: polars-bio
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - id: publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          STEP: ${{ needs.plan.outputs.step }}
+        run: uv run --no-sync --project bug-pipeline python -m bugpipe.spec_workflow publish
+
+  codex:
+    needs: publish
+    if: "!cancelled() && needs.publish.result == 'success' && needs.publish.outputs.pr != ''"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Ask for a review of the proposal
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_REQUEST_TOKEN }}
+          PR: ${{ needs.publish.outputs.pr }}
+          REQUEST: "@codex review"
+        run: |
+          [[ $PR =~ ^[1-9][0-9]*$ ]]
+          gh api --method POST "repos/biodatageeks/polars-bio/issues/$PR/comments" -f body="$REQUEST" --silent

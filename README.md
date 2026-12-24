@@ -55,7 +55,7 @@ For a confirmed issue of size S or M, the job `sets` of `scan.yml` starts a set 
 2. `review.yml`: Claude reviews the PRs with tools that only read, and Codex is asked on each PR. The App answers Codex where Claude found its finding fixed, shows Claude's review on the first PR, and updates the evidence comment with the gates of that moment.
 3. The scan starts the next round while there are findings, a failed proof or failed CI. Notes of a review count like blocking findings: a set is ready only when a review has neither. When all is green it marks the PRs as ready, which starts the full CI of polars-bio, and then tells the maintainer on the issue. A maintainer reviews them, and merges by hand or lets the pipeline do it, see [Landing](#landing). When the set ends (its PRs merged or closed, or its issue closed), the App deletes its branches, unless a PR is still open or somebody else pushed to them. If all PRs were merged, the issue gets `fixed-on-master` and stays open; the pipeline closes it when a release has the fix. For an issue of polars-bio that is a version of polars-bio on PyPI; for an issue of formats or functions, a release of that repo on GitHub (a tag such as v1.17.3) that has the merge of its PR there.
 
-A feature request of size S or M can get a set too. The issue needs `enhancement` and `size:S` or `size:M` (both set by the App or an approver), no `confirmed`, and the label `approved:feature`, set by a name in `approvers`; the label of the App never counts. An issue with `confirmed` is always a bug, and a feature of size L or XL gets no set. The set starts only if the newest readable triage judged the issue `feature_new`, with a script, and that script ended `present` on master (exit 42: the feature is missing). Otherwise the set is handed over once, with a comment that says the triage could not show on master that the feature is missing, and no round runs. Feature requests in formats and functions are refused as before, because their Rust scripts cannot prove a feature. The limits are those of bugs, the branch is `bugfix/<repo>-<number>`, and the comments say "feature" and "change".
+A feature request of size S or M can get a set too. The issue needs `enhancement` and `size:S` or `size:M` (both set by the App or an approver), no `confirmed`, and the label `approved:feature`, set by a name in `approvers`; the label of the App never counts. An issue with `confirmed` is always a bug, and a feature of size L or XL needs the proposal flow below. The set starts only if the newest readable triage judged the issue `feature_new`, with a script, and that script ended `present` on master (exit 42: the feature is missing). Otherwise the set is handed over once, with a comment that says the triage could not show on master that the feature is missing, and no round runs. Feature requests in formats and functions are refused as before, because their Rust scripts cannot prove a feature. The limits are those of bugs, the branch is `bugfix/<repo>-<number>`, and the comments say "feature" and "change".
 
 A set that cannot go on gets `needs-human`, with one comment that says why: after 5 rounds, if a finding is still open after 2 more rounds, if the fix disputes all findings, if somebody else pushed, or if Claude gave up. Commits that the pipeline pushed in a run whose end was not recorded do not count as somebody else's: the next round pushes on top of them. See [docs/setup.md](docs/setup.md#fixes) for what a maintainer can do then.
 
@@ -64,6 +64,21 @@ Try a fix on an issue without pushing anything (the PRs are in the summary of th
 ```
 gh workflow run fix.yml -f repo=polars-bio -f number=535
 ```
+
+## One PR from proposal to implementation
+
+For a polars-bio enhancement of size L or XL, use these labels in order.
+
+| Label | Where | What happens |
+| --- | --- | --- |
+| `approved:spec` | Issue | Claude drafts an OpenSpec change on `spec/polars-bio-<number>`. Strict validation runs before publication. Codex reviews the PR and Claude revises it when there are findings. |
+| `approved:implementation` | Same PR | A maintainer accepts the current proposal. After a clean Codex review the scan starts the ordinary feature flow. The first implementation push converts the PR to draft and keeps the approved spec and discussion. |
+| `approved:merge` | Same PR, once ready | The normal landing checks and merge queue run on the completed feature. |
+
+Leave the issue and PR open throughout. Keep `approved:spec` on the issue. If the
+proposal changes before implementation starts, review the new commit and remove
+and reapply `approved:implementation`. A proposal alone cannot pass the pipeline
+merge check. See [setup](docs/setup.md#openspec-proposals) for limits and recovery.
 
 ## Landing
 
