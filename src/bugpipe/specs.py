@@ -62,7 +62,7 @@ class Proposals:
     def __init__(self, config: Config, runner: Runner):
         self.config = config
         self.runner = runner
-        self.hub = GitHub(config, runner=runner)
+        self.hub = GitHub(config, config.app, runner=runner)
         self.repo = config.repos[REPO]
 
     def call(self, method, path, data=None):

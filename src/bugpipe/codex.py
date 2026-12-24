@@ -120,29 +120,45 @@ def threads_to_resolve(talk: PrTalk, head: str, config: Config, now: datetime) -
 
     Threads that somebody else began, or that were found on `head`, are never resolved.
     """
-    try:
-        if talk.head != head or talk.committed is None:
-            return ()
-        _refuse_strangers(talk, talk.committed, config)
-        summary = _summary(talk.comments)
-        running, has_any, has_open = _state(summary, head)
-        asked = _require_own(summary, talk, talk.committed, config)
-    except _Unreadable:
-        return ()
-    if running or has_any or has_open or now < asked + WAIT_TIME:
-        return ()
-    receipts = [c for c in talk.comments if c.author == LOGIN and c.body.startswith(_RECEIPT)]
-    last = max(receipts, key=lambda c: c.created, default=None)
-    if last is None or last.created < asked or not _unchanged(last) or _NO_ISSUES not in last.body:
-        return ()
-    named = _REVIEWED.findall(last.body)
-    if len(named) != 1 or not head.startswith(named[0]):
+    if not _clean_receipt(talk, head, config, now):
         return ()
     return tuple(
         t.id
         for t in talk.threads
         if t.id and t.resolved_by is None and t.comments[0].author == LOGIN and t.commit not in (None, head)
     )
+
+
+def _clean_receipt(talk: PrTalk, head: str, config: Config, now: datetime) -> bool:
+    """A trusted, finished review and its clean receipt for exactly this commit."""
+    try:
+        if talk.head != head or talk.committed is None:
+            return False
+        _refuse_strangers(talk, talk.committed, config)
+        summary = _summary(talk.comments)
+        running, has_any, has_open = _state(summary, head)
+        asked = _require_own(summary, talk, talk.committed, config)
+    except _Unreadable:
+        return False
+    if running or has_any or has_open or now < asked + WAIT_TIME:
+        return False
+    receipts = [c for c in talk.comments if c.author == LOGIN and c.body.startswith(_RECEIPT)]
+    last = max(receipts, key=lambda c: c.created, default=None)
+    if last is None or last.created < asked or not _unchanged(last) or _NO_ISSUES not in last.body:
+        return False
+    named = _REVIEWED.findall(last.body)
+    if len(named) != 1 or not head.startswith(named[0]):
+        return False
+    return True
+
+
+def older_standalone(talk: PrTalk, head: str, config: Config, now: datetime, findings: Sequence[Finding]) -> bool:
+    """Only these findings may go to an independent Claude check without another edit."""
+    if not findings or not _clean_receipt(talk, head, config, now):
+        return False
+    commits = {f"codex-review-{r.text.id}": r.commit for r in talk.reviews if r.text.author == LOGIN}
+    commits.update({f"codex-comment-{c.id}": _place(c.body)[0] for c in talk.comments if c.author == LOGIN})
+    return all(commits.get(f.id) not in (None, head) for f in findings)
 
 
 def _summary(comments: tuple[PrComment, ...]) -> PrComment:

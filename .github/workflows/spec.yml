@@ -104,6 +104,7 @@ jobs:
         run: bug-pipeline/scripts/claude_answer.sh "$OUTCOME" "$LOG" "$RUNNER_TEMP/spec.json"
       - name: Validate the complete proposal without tokens
         env:
+          STEP: ${{ needs.plan.outputs.step }}
           OPENSPEC_TELEMETRY: "0"
         run: |
           change=$(uv run --no-sync --project bug-pipeline python -m bugpipe.spec_workflow validate "$RUNNER_TEMP/spec.json")
@@ -150,7 +151,7 @@ jobs:
           owner: biodatageeks
           repositories: polars-bio
           permission-contents: write
-          permission-issues: read
+          permission-issues: write
           permission-pull-requests: write
       - id: publish
         env:

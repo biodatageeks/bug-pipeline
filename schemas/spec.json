@@ -3,6 +3,7 @@
   "additionalProperties": false,
   "required": ["change", "files"],
   "properties": {
+    "confirmed": {"type": "array", "items": {"type": "string"}},
     "change": {"type": "string"},
     "files": {
       "type": "array",

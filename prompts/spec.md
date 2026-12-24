@@ -13,3 +13,10 @@ files relative to that change. Include proposal.md, tasks.md and specs/<capabili
 for each affected capability. Include design.md only when needed. Use OpenSpec delta headings,
 normative SHALL requirements and a #### Scenario: for every requirement. At most 12 files,
 64 KB per file and 200 KB total. No source changes or other files.
+
+When `verify` in case.json lists finding IDs, independently check each older finding against
+the current proposal and code. Codex may overlook a previously reported problem. If every
+listed finding is already fixed, return the existing change id, an empty files array and
+`confirmed` containing exactly those IDs. If any finding still applies, return the complete
+revised documents and an empty `confirmed` array. Always leave `confirmed` empty when
+`verify` is empty.

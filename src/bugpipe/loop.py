@@ -1691,7 +1691,7 @@ def new_candidates(
             continue
         try:
             change = specs.Proposals(config, r.runner).implementation(issue, now)
-        except (GhError, ValueError, KeyError, TypeError):
+        except (GhError, Unreadable, ValueError, KeyError, TypeError):
             print(f"Cannot verify the proposal for {issue.repo} {issue.number}.")
             continue
         if change:

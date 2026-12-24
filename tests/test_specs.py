@@ -184,3 +184,23 @@ def test_publish_validates_branch_and_reuses_the_pr(store, tmp_path, monkeypatch
     with pytest.raises(ValueError, match="changed"):
         workflow.publish(store, replace(step, head="b" * 40), NOW, answer)
     store.call.assert_not_called()
+
+
+def test_standalone_confirmation_posts_only_for_the_reviewed_finding(store, tmp_path, monkeypatch):
+    store.hub.issue.return_value = Mock(is_open=True, is_moved=False, is_pull_request=False)
+    store.hub.open_issue.return_value = ISSUE
+    store.hub.branch_head.return_value = HEAD
+    store.call = Mock()
+    finding = Finding("codex-review-9", REPO, "", None, "blocking", "Missing case")
+    step = workflow.Step("write", 537, HEAD, 557, finding.id)
+    monkeypatch.setattr(workflow, "next_step", lambda *args: (step, (finding,)))
+    answer = tmp_path / "answer.json"
+    answer.write_text(json.dumps({"change": CHANGE, "files": [], "confirmed": [finding.id]}))
+    with pytest.raises(ValueError):
+        workflow.documents(answer)
+    with pytest.raises(ValueError):
+        workflow.documents(answer, "codex-review-8")
+    assert workflow.publish(store, step, NOW, answer) is None
+    store.hub.post_comment.assert_called_once()
+    assert store.hub.post_comment.call_args.args[:3] == (REPO, 557, "<!-- bug-pipeline:answer codex-review-9 confirmed -->")
+    store.call.assert_not_called()

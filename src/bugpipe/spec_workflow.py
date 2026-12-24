@@ -10,11 +10,11 @@ from pathlib import Path
 
 import jsonschema
 
-from bugpipe.codex import REQUEST, read_codex, threads_to_resolve
+from bugpipe.codex import REQUEST, answer_marker, older_standalone, read_codex, threads_to_resolve
 from bugpipe.config import load_config
 from bugpipe.github import GhError, OpenIssue, run_gh
 from bugpipe.sets import Sets
-from bugpipe.specs import REPO, SPEC, Proposals, allowed, approved, branch
+from bugpipe.specs import CHANGE, REPO, SPEC, Proposals, allowed, approved, branch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,6 +25,7 @@ class Step:
     number: int
     head: str
     pr: int = 0
+    verify: str = ""  # the precise older findings Claude may confirm on this head
 
 
 def next_step(store: Proposals, issue: OpenIssue, now: datetime):
@@ -48,6 +49,9 @@ def next_step(store: Proposals, issue: OpenIssue, now: datetime):
         return Step("resolve", n, pr.head, pr.number), resolved
     review = read_codex(talk, REPO, pr.head, config, now)
     if review.status == "done" and review.findings:
+        if older_standalone(talk, pr.head, config, now, review.findings):
+            ids = ",".join(sorted(f.id for f in review.findings))
+            return Step("write", n, pr.head, pr.number, ids), review.findings
         if pr.commits >= config.rounds:
             raise ValueError("round limit reached")
         return Step("write", n, pr.head, pr.number), review.findings
@@ -74,7 +78,7 @@ def plan(store, now):
             if step.action == "write":
                 current = store.hub.issue(REPO, issue.number)
                 data = {"number": issue.number, "title": current.title, "body": current.body,
-                        "findings": [asdict(x) for x in findings]}
+                        "verify": step.verify, "findings": [asdict(x) for x in findings]}
                 Path("case.json").write_text(json.dumps(data, indent=2))
             output("step", asdict(step))
             return
@@ -82,12 +86,17 @@ def plan(store, now):
             print(f"::warning::Cannot advance proposal for issue {issue.number}. Check the PR, branch and round limit.")
 
 
-def documents(path: Path) -> tuple[str, dict[str, str]]:
+def documents(path: Path, verify: str = "") -> tuple[str, dict[str, str]]:
     if path.is_symlink() or path.stat().st_size > 500000:
         raise ValueError("invalid answer")
     answer = json.loads(path.read_bytes())
     jsonschema.validate(answer, json.loads((ROOT / "schemas/spec.json").read_text()))
     change = answer["change"]
+    if answer.get("confirmed"):
+        if (not verify or sorted(answer["confirmed"]) != verify.split(",") or answer["files"]
+                or not CHANGE.fullmatch(change) or len(change) > 80):
+            raise ValueError("unexpected confirmation")
+        return change, {}
     files = {f["path"]: f["markdown"] for f in answer["files"]}
     if len(files) != len(answer["files"]) or not allowed(change, set(files)):
         raise ValueError("unexpected proposal paths")
@@ -98,8 +107,8 @@ def documents(path: Path) -> tuple[str, dict[str, str]]:
     return change, files
 
 
-def materialize(path: Path, root: Path) -> str:
-    change, files = documents(path)
+def materialize(path: Path, root: Path, verify: str = "") -> str:
+    change, files = documents(path, verify)
     for name, body in files.items():
         dest = root / "openspec" / "changes" / change / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -122,13 +131,21 @@ def publish(store, expected, now, answer):
         return
     if step.action == "ask":
         return step.pr
-    change, files = documents(answer)
+    change, files = documents(answer, step.verify)
     name = branch(n)
     if step.pr:
         pr = store.find(n)
-        if (not pr or pr.head != step.head or pr.change != change or not pr.files.keys() <= files.keys()
+        if (not pr or pr.head != step.head or pr.change != change
                 or store.hub.branch_head(REPO, name) != step.head):
-            raise ValueError("revision must preserve the change and all files")
+            raise ValueError("revision must preserve the change")
+        if not files:
+            for finding in details:
+                marker = answer_marker(finding.id, "confirmed")
+                body = f"{marker}\nClaude verified {finding.id} against `{pr.head}` after a clean Codex review."
+                store.hub.post_comment(REPO, pr.number, marker, body)
+            return
+        if pr.commits >= store.config.rounds or not pr.files.keys() <= files.keys():
+            raise ValueError("revision exceeds round limit or drops files")
     elif store.files_at(step.head, change):
         raise ValueError("change already exists")
     parent = store.call("GET", f"git/commits/{step.head}")["tree"]["sha"]
@@ -152,7 +169,8 @@ def publish(store, expected, now, answer):
 def main():
     command = sys.argv[1]
     if command == "validate":
-        print(materialize(Path(sys.argv[2]), Path("source/polars-bio")))
+        verify = json.loads(os.environ["STEP"])["verify"]
+        print(materialize(Path(sys.argv[2]), Path("source/polars-bio"), verify))
         return
     store = Proposals(load_config(ROOT / "config/pipeline.toml"), run_gh)
     now = datetime.now(UTC)
